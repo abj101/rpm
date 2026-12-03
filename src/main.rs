@@ -1,9 +1,13 @@
 #![windows_subsystem = "windows"]
 
+mod audio;
 mod config;
+mod dsp;
 mod fan_test;
 mod gpu_test;
 mod hw;
+mod load;
+mod model;
 mod shell;
 mod ui;
 mod watchdog;

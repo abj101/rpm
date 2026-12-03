@@ -1,5 +1,8 @@
 //! Placeholder window: plain text readings once per second. T10 and T11 replace the drawing.
 
+mod draw;
+mod font;
+
 use crate::{
     config::Config,
     hw::{Hw, Real, Snapshot},
