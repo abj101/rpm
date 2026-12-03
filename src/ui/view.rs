@@ -714,7 +714,8 @@ impl View {
             self.open_mode_menu();
             return vec![];
         }
-        if TAB_CPU.contains(x, y) || TAB_GPU.contains(x, y) {
+        // The slider takes their place in the other modes.
+        if self.curve().is_some() && (TAB_CPU.contains(x, y) || TAB_GPU.contains(x, y)) {
             self.set_tab(if TAB_CPU.contains(x, y) { Tab::Cpu } else { Tab::Gpu });
             return vec![];
         }
@@ -2589,6 +2590,31 @@ mod tests {
         v.saved(config_of(&acts).unwrap());
         assert!(!v.dirty());
         validate(&v.stored).unwrap();
+    }
+
+    #[test]
+    fn slider_follows_the_mouse_over_its_whole_length() {
+        let same = Drive::Same { fan: "ite/0".into(), offset: 0.0 };
+        for (drive, low, high) in [(Drive::Manual(50.0), 0.0, 100.0), (same, -50.0, 50.0)] {
+            // Press in several places: the hidden temperature tabs lie under most of the slider.
+            for start in [SLIDER.x + 8, SLIDER.x + 60, SLIDER.x + 118, SLIDER.x + SLIDER.w - 8] {
+                let mut v = view();
+                select_row(&mut v, "ite/1");
+                v.set_drive(&["ite/1".to_string()], drive.clone());
+                let y = SLIDER.y + 8;
+                let value = |v: &View| match v.drive("ite/1") {
+                    Drive::Manual(p) => p,
+                    Drive::Same { offset, .. } => offset,
+                    d => panic!("{d:?}"),
+                };
+                v.input(Input::Down(start, y));
+                v.input(Input::Move(SLIDER.x, y));
+                assert_eq!(value(&v), low, "pressed at {start}");
+                v.input(Input::Move(SLIDER.x + SLIDER.w, y + 40));
+                assert_eq!(value(&v), high, "pressed at {start}");
+                assert!(matches!(v.input(Input::Up(0, 0)).as_slice(), [Action::Apply(_)]));
+            }
+        }
     }
 
     #[test]
