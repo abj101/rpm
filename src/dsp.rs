@@ -134,18 +134,28 @@ impl Spectrum {
         out.sort_by(|a, b| b.prominence.total_cmp(&a.prominence));
         out
     }
+
+    /// The tones that are not the room's: at least 6 dB above it. Where a fan is no louder than the room,
+    /// subtracting the room leaves only random spikes, so `minus` is no use here.
+    pub fn tones_above(&self, room: &Spectrum) -> Vec<Tone> {
+        let around = |s: &Spectrum, t: &Tone| {
+            let k = (f64::from(t.hz) / BIN_HZ).round() as usize;
+            s.0[k - 2..=(k + 2).min(s.0.len() - 1)].iter().sum::<f32>()
+        };
+        self.tones().into_iter().filter(|t| around(self, t) >= 4.0 * around(room, t)).collect()
+    }
 }
 
-/// Blades (3-13) that best explain the peaks in spectra of one fan at several RPMs. `None` if nothing fits clearly.
+/// Blades (3-13) that best explain the tones of one fan at several RPMs. `None` if nothing fits clearly.
 ///
 /// Each candidate is scored by coverage (share of the detected tones that are some harmonic of it) times
 /// precision (share of its predicted harmonics, up to the fan's highest tone, that are present). A multiple
 /// covers only part of the tones, a divisor predicts harmonics that are absent, so the true count scores highest.
-pub fn blades(at: &[(f32, &Spectrum)]) -> Option<u8> {
+pub fn blades(at: &[(f32, Vec<Tone>)]) -> Option<u8> {
     if at.len() < 2 {
         return None;
     }
-    let tones: Vec<Vec<Tone>> = at.iter().map(|(_, s)| s.tones()).collect();
+    let tones: Vec<&Vec<Tone>> = at.iter().map(|(_, t)| t).collect();
     let total: usize = tones.iter().map(|t| t.len()).sum();
     if total == 0 {
         return None;
@@ -154,7 +164,7 @@ pub fn blades(at: &[(f32, &Spectrum)]) -> Option<u8> {
     for n in 3..=13u8 {
         let mut covered = 0usize;
         let (mut hits, mut predicted) = (0usize, 0usize);
-        for ((rpm, _), ts) in at.iter().zip(&tones) {
+        for (rpm, ts) in at {
             let rpm = *rpm as f64;
             covered += ts.iter().filter(|t| is_harmonic(t.hz as f64, n, rpm)).count();
             let Some(top) = ts.iter().map(|t| t.hz as f64).reduce(f64::max) else {
@@ -180,10 +190,10 @@ pub fn blades(at: &[(f32, &Spectrum)]) -> Option<u8> {
 }
 
 /// Frequencies that peak at one place while the RPM changes: the case resonates there.
-pub fn resonances(at: &[(f32, &Spectrum)]) -> Vec<f32> {
-    let tones: Vec<Vec<Tone>> = at.iter().map(|(_, s)| s.tones()).collect();
+pub fn resonances(at: &[(f32, Vec<Tone>)]) -> Vec<f32> {
+    let tones: Vec<&Vec<Tone>> = at.iter().map(|(_, t)| t).collect();
     let mut out: Vec<f64> = Vec::new();
-    for ts in &tones {
+    for &ts in &tones {
         for t in ts {
             let f = t.hz as f64;
             let width = (0.015 * f).max(2.0 * BIN_HZ);
@@ -434,12 +444,26 @@ mod tests {
     }
 
     #[test]
+    fn room_tones_and_leftovers_are_not_the_fans() {
+        let hum = |seed: u64, loud: f64| add(&noise(seed, 0.05), &sines(&[(741.0, 0.02 * loud, 0.0)]));
+        let room = Spectrum::of(&hum(1, 1.0));
+        for seed in 2..6 {
+            // A fan that nobody can hear in this room.
+            let raw = Spectrum::of(&hum(seed, 1.0));
+            assert!(!raw.minus(&room).tones().is_empty(), "the trap this test is about");
+            assert_eq!(raw.tones_above(&room), [], "seed {seed}");
+            let found = Spectrum::of(&hum(seed, 4.0)).tones_above(&room);
+            assert!(found.len() == 1 && (found[0].hz - 741.0).abs() < 2.0, "{found:?}");
+        }
+    }
+
+    #[test]
     fn finds_blade_count_in_noise() {
         let rpms = [600.0, 800.0, 1000.0, 1200.0];
         for seed in 1..=2 {
             for n in [5u8, 7, 9, 11] {
                 let spectra: Vec<Spectrum> = rpms.iter().map(|&r| Spectrum::of(&fan(seed, n, r))).collect();
-                let at: Vec<(f32, &Spectrum)> = rpms.iter().map(|&r| r as f32).zip(&spectra).collect();
+                let at: Vec<_> = rpms.iter().map(|&r| r as f32).zip(spectra.iter().map(Spectrum::tones)).collect();
                 assert_eq!(blades(&at), Some(n), "seed {seed}, {n} blades");
             }
         }
@@ -449,7 +473,7 @@ mod tests {
     fn no_blades_in_pure_noise() {
         let rpms = [600.0, 800.0, 1000.0, 1200.0];
         let spectra: Vec<Spectrum> = (0..4).map(|i| Spectrum::of(&noise(i + 7, 0.05))).collect();
-        let at: Vec<(f32, &Spectrum)> = rpms.iter().map(|&r| r as f32).zip(&spectra).collect();
+        let at: Vec<_> = rpms.iter().map(|&r| r as f32).zip(spectra.iter().map(Spectrum::tones)).collect();
         assert_eq!(blades(&at), None);
     }
 
@@ -466,7 +490,7 @@ mod tests {
                 Spectrum::of(&add(&noise(3, 0.05), &sines(&parts)))
             })
             .collect();
-        let at: Vec<(f32, &Spectrum)> = rpms.iter().map(|&r| r as f32).zip(&spectra).collect();
+        let at: Vec<_> = rpms.iter().map(|&r| r as f32).zip(spectra.iter().map(Spectrum::tones)).collect();
         let found = resonances(&at);
         assert!(found.iter().any(|&f| (f - 430.0).abs() <= 430.0 * 0.015), "found {found:?}");
         for &f in &found {
@@ -511,19 +535,20 @@ mod tests {
             pc.advance(30.0);
             let room = Spectrum::of(&pc.record(6.0));
             for (fan, want) in [("ite/1", 7), ("ite/2", 7), ("ite/3", 9), ("ite/4", 7)] {
-                let sweep: Vec<(f32, Spectrum)> = [100.0, 75.0, 50.0, 42.0]
+                let sweep: Vec<(f32, f32, Vec<Tone>)> = [100.0, 75.0, 50.0, 42.0]
                     .iter()
                     .map(|&duty| {
                         pc.set(fan, duty).unwrap();
                         pc.advance(15.0);
                         let rpm = pc.read().fans.iter().find(|f| f.id == fan).unwrap().rpm.unwrap();
-                        (rpm, Spectrum::of(&pc.record(6.0)).minus(&room))
+                        let raw = Spectrum::of(&pc.record(6.0));
+                        (rpm, raw.minus(&room).level(), raw.tones_above(&room))
                     })
                     .collect();
                 pc.set(fan, 0.0).unwrap();
                 pc.advance(30.0);
-                let at: Vec<(f32, &Spectrum)> = sweep.iter().map(|(r, s)| (*r, s)).collect();
-                let points: Vec<[f32; 2]> = sweep.iter().map(|(r, s)| [*r, s.level()]).collect();
+                let points: Vec<[f32; 2]> = sweep.iter().map(|(r, level, _)| [*r, *level]).collect();
+                let at: Vec<(f32, Vec<Tone>)> = sweep.into_iter().map(|(r, _, t)| (r, t)).collect();
                 let law = NoiseLaw::fit(&points).unwrap();
                 println!(
                     "seed {seed} {fan}: blades {:?}, k {:.1}, resonances {:?}",

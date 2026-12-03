@@ -326,8 +326,8 @@ struct Unit {
     stop: f32,
     /// `[rpm, dB]` of the fan alone, from recordings clearly above the room.
     pts: Vec<[f32; 2]>,
-    /// Recordings at each duty: `(rpm, minus-room spectrum)`.
-    spectra: Vec<(f32, dsp::Spectrum)>,
+    /// Tones at each duty, with the RPM.
+    tones: Vec<(f32, Vec<dsp::Tone>)>,
 }
 
 struct Held {
@@ -663,7 +663,7 @@ impl Cal<'_, '_> {
                 start: 0.0,
                 stop: 0.0,
                 pts: Vec::new(),
-                spectra: Vec::new(),
+                tones: Vec::new(),
             };
             let group = group_key(&f.id);
             if let Some(first) = units.iter_mut().find(|u| group_key(&u.id) == group) {
@@ -896,7 +896,7 @@ impl Cal<'_, '_> {
                         if above >= 3.0 {
                             u.pts.push([rpm, alone.level()]);
                         }
-                        u.spectra.push((rpm, alone));
+                        u.tones.push((rpm, raw.tones_above(r)));
                         self.p.level = Some(above.max(0.0));
                     }
                     None => *room = None,
@@ -935,7 +935,7 @@ impl Cal<'_, '_> {
             // Measured and guessed levels do not mix.
             units.iter_mut().for_each(|u| {
                 u.pts.clear();
-                u.spectra.clear();
+                u.tones.clear();
             });
         }
         Ok(())
@@ -1113,16 +1113,14 @@ fn fan_model(u: &Unit, room: Option<f32>) -> FanModel {
     let noise = NoiseLaw::fit(&u.pts)
         // Never above the room: at most as loud as the room at full speed. Without usable sound: 50 dB there.
         .unwrap_or(NoiseLaw { a: room.unwrap_or(50.0) - 50.0 * u.max_rpm.max(1.0).log10(), k: 50.0 });
-    let at: Vec<(f32, &dsp::Spectrum)> = u.spectra.iter().map(|(r, s)| (*r, s)).collect();
-    let blades = dsp::blades(&at);
-    let resonances = dsp::resonances(&at);
+    let blades = dsp::blades(&u.tones);
+    let resonances = dsp::resonances(&u.tones);
     // Tones: blade-pass harmonics and the resonances, less the 6 dB allowance of `model::cost`.
     let mut tones: Vec<[f32; 2]> = u
-        .spectra
+        .tones
         .iter()
         .map(|(rpm, s)| {
             let db = s
-                .tones()
                 .iter()
                 .filter(|t| {
                     let blade = blades.is_some_and(|n| {
@@ -1768,7 +1766,7 @@ mod tests {
             start: 25.0,
             stop: 20.0,
             pts: vec![],
-            spectra: vec![],
+            tones: vec![],
         };
         assert!(fan_model(&u, Some(-60.0)).db(1500.0).unwrap() < -59.9);
     }

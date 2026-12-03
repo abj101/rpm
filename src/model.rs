@@ -397,7 +397,26 @@ pub fn settle(runs: &[Vec<[f32; 2]>]) -> Result<(f32, Vec<f32>), String> {
             lo = c;
         }
     }
-    let tau = (lo + hi) / 2.0;
+    let mut tau = (lo + hi) / 2.0;
+    // Readings that jump about hardly tell one `tau` from another, and a long one then invents temperatures that were
+    // never near. So the shortest that the data cannot tell from the best (2 sigma). Neighbouring errors that are
+    // alike, with correlation `rho`, count as fewer samples.
+    let (best, tinf) = fit_tau(tau);
+    let (mut same, mut all, mut n) = (0.0, 0.0, 0.0);
+    for (r, t0) in runs.iter().zip(&tinf) {
+        let e: Vec<f64> = r.iter().map(|p| (-f64::from(p[0]) / tau).exp()).collect();
+        let d: Vec<f64> = r.iter().map(|p| f64::from(p[1]) - t0).collect();
+        let c = e.iter().zip(&d).map(|(e, d)| e * d).sum::<f64>() / e.iter().map(|e| e * e).sum::<f64>();
+        let res: Vec<f64> = e.iter().zip(&d).map(|(e, d)| d - c * e).collect();
+        same += res.windows(2).map(|w| w[0] * w[1]).sum::<f64>();
+        all += res.iter().map(|v| v * v).sum::<f64>();
+        n += res.len() as f64;
+    }
+    let rho = if all > 0.0 { (same / all).clamp(0.0, 0.99) } else { 0.0 };
+    let enough = best * (1.0 + 4.0 * (1.0 + rho) / (n * (1.0 - rho)));
+    if let Some(&short) = grid.iter().find(|&&t| fit_tau(t).0 <= enough) {
+        tau = tau.min(short);
+    }
     let (_, tinf) = fit_tau(tau);
     Ok((tau as f32, tinf.into_iter().map(|v| v as f32).collect()))
 }
@@ -601,6 +620,20 @@ mod tests {
         }
         assert!((tinf[8] - 40.0).abs() < 0.5);
         assert!(settle(&[vec![[1.0, 40.0]; 4]]).is_err());
+    }
+
+    #[test]
+    fn settle_does_not_dream_up_temperatures() {
+        // CPU of the dev PC in two cooling runs, every 4 s from second 12. The load was constant.
+        let runs: Vec<Vec<[f32; 2]>> = [
+            [76, 76, 76, 75, 75, 75, 74, 73, 73, 73, 73, 72, 72, 74, 74, 74],
+            [74, 75, 75, 74, 74, 74, 75, 75, 75, 75, 78, 78, 78, 79, 79, 79],
+        ]
+        .iter()
+        .map(|r| r.iter().enumerate().map(|(i, &t)| [12.0 + 4.0 * i as f32, t as f32]).collect())
+        .collect();
+        let (_, tinf) = settle(&runs).unwrap();
+        assert!((70.0..75.0).contains(&tinf[0]) && (76.0..82.0).contains(&tinf[1]), "{tinf:?}");
     }
 
     #[test]
