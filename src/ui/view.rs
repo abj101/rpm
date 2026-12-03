@@ -576,7 +576,12 @@ impl View {
         Some(if self.tab == Tab::Cpu { cpu } else { gpu })
     }
 
+    /// Length of a row's bar, 0-1: the percent shown next to it, or the speed when the percent is not known.
     fn fraction(&self, row: &Row) -> f32 {
+        if let Some(d) = row.duty {
+            return d / 100.0;
+        }
+        // ponytail: 2000 RPM is a guess for fans that rpm does not drive and that are not calibrated yet.
         let max = self.model_fan(row.key()).map_or(2000.0, FanModel::max_rpm).max(1.0);
         row.rpm.map_or(0.0, |r| r / max)
     }
@@ -1828,7 +1833,8 @@ impl View {
             let y = LIST_Y + n as i32 * ROW_H;
             let selected = self.sel.as_deref() == Some(row.key());
             c.text_in(Rect::new(14, y, 94, ROW_H), &self.name_of(row.key()), Align::Left);
-            c.bar(Rect::new(112, y + 4, 160, 12), self.fraction(row));
+            let bar = Rect::new(112, y + 4, 160, 12);
+            c.bar(bar, self.fraction(row));
             c.text_in(Rect::new(280, y, 112, ROW_H), &rpm_text(row.rpm), Align::Right);
             c.text_in(Rect::new(398, y, 98, ROW_H), &duty_text(row), Align::Right);
             if selected {
@@ -1837,6 +1843,8 @@ impl View {
                     dotted(c, Rect::new(10, y + 1, 492, ROW_H - 2));
                 }
                 c.fill(Rect::new(9, y, 494, ROW_H), Ink::Invert);
+                // Back to normal: inverted, the filled part of the bar looks like the empty part.
+                c.fill(bar, Ink::Invert);
             }
         }
     }
@@ -2615,6 +2623,16 @@ mod tests {
                 assert!(matches!(v.input(Input::Up(0, 0)).as_slice(), [Action::Apply(_)]));
             }
         }
+    }
+
+    #[test]
+    fn bar_matches_the_percent_next_to_it() {
+        let v = view();
+        let row = |duty, rpm| Row { ids: vec!["nvml0/0".into()], rpm: Some(rpm), mode: Mode::Software, duty };
+        for rpm in [0.0, 1500.0, 3000.0] {
+            assert_eq!(v.fraction(&row(Some(50.0), rpm)), 0.5);
+        }
+        assert!(v.fraction(&row(None, 1500.0)) > v.fraction(&row(None, 500.0)));
     }
 
     #[test]
