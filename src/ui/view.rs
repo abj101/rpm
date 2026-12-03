@@ -357,12 +357,7 @@ impl View {
     pub fn summary(&self) -> String {
         let name = if self.running.is_empty() { &self.cfg.active } else { &self.running };
         let state = if self.idle { "not controlling" } else { name };
-        format!(
-            "rpm: {state}
-CPU {}°  GPU {}°",
-            temp_text(self.temps[0]),
-            temp_text(self.temps[1])
-        )
+        format!("rpm: {state}\nCPU {}°  GPU {}°", temp_text(self.temps[0]), temp_text(self.temps[1]))
     }
 
     /// For the tray menu: name and whether it is the chosen one.

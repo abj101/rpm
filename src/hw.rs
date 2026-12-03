@@ -135,15 +135,7 @@ impl Real {
             if self.taken.is_empty() {
                 return fs::remove_file(p);
             }
-            let text: String = self
-                .taken
-                .values()
-                .map(|t| {
-                    t.to_text()
-                        + "
-"
-                })
-                .collect();
+            let text: String = self.taken.values().map(|t| t.to_text() + "\n").collect();
             let mut f = fs::File::create(p)?;
             f.write_all(text.as_bytes())?;
             f.sync_all()
