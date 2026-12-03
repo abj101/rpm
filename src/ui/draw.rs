@@ -342,15 +342,9 @@ impl Canvas {
         for y in 0..13i32 {
             for x in 0..13i32 {
                 let d2 = (2 * x - 12).pow(2) + (2 * y - 12).pow(2);
-                let ink = if d2 > 169 {
-                    Ink::White
-                } else if d2 > 121 {
-                    Ink::Black
-                } else if on && d2 <= 25 {
-                    Ink::Black
-                } else {
-                    Ink::White
-                };
+                let inside_ring = d2 <= 169 && d2 > 121;
+                let dot = on && d2 <= 25;
+                let ink = if inside_ring || dot { Ink::Black } else { Ink::White };
                 self.paint(bx.x + x, bx.y + y, ink);
             }
         }
@@ -630,7 +624,6 @@ mod tests {
         for (i, label) in ["100", "0"].iter().enumerate() {
             c.text(ox + 16, if i == 0 { g.y } else { g.y + g.h - 16 }, label);
         }
-        c.text(ox + 16, oy + 220, "");
         for (i, label) in ["30", "50", "70", "90 °C"].iter().enumerate() {
             c.text(g.x + 20 + 80 * i as i32, g.y + g.h + 4, label);
         }
@@ -696,7 +689,7 @@ mod tests {
         let all: Vec<char> = (32u8..=126).map(char::from).collect();
         for (i, chunk) in all.chunks(32).enumerate() {
             let s: String = chunk.iter().collect();
-            c.text(16, 430 + 20 * i as i32 + 0, &s);
+            c.text(16, 430 + 20 * i as i32, &s);
         }
         c.text(16, 500, "The quick brown fox jumps over the lazy dog 0123456789");
         c.text(16, 520, "Il1 O0 rn m WW  ° … – ×  ");

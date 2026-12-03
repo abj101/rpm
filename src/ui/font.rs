@@ -130,10 +130,8 @@ fn build(top: usize, art: &[&str]) -> Glyph {
         width = width.max(line.len());
         for (x, b) in line.bytes().enumerate() {
             // Bad art would fail the glyph test; here it is dropped rather than panicking.
-            if let (b'#', Some(row)) = (b, rows.get_mut(top + i)) {
-                if x < 16 {
-                    *row |= 1 << (15 - x);
-                }
+            if let (b'#', Some(row), true) = (b, rows.get_mut(top + i), x < 16) {
+                *row |= 1 << (15 - x);
             }
         }
     }
