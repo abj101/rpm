@@ -112,7 +112,7 @@ pub fn run(sim: bool, hidden: bool) {
             lpfnWndProc: Some(wndproc),
             hInstance: inst,
             lpszClassName: class,
-            hIcon: shell::icon(),
+            hIcon: shell::icon(SM_CXICON),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
             ..Default::default()
         };

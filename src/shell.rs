@@ -22,6 +22,7 @@ use windows::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
             },
+            LibraryLoader::GetModuleHandleW,
             Threading::CREATE_NO_WINDOW,
         },
         UI::{
@@ -29,10 +30,13 @@ use windows::{
                 IsUserAnAdmin, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
                 Shell_NotifyIconW, ShellExecuteW,
             },
-            WindowsAndMessaging::{CreateIcon, HICON, SW_SHOWNORMAL},
+            WindowsAndMessaging::{
+                GetSystemMetrics, HICON, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXSMICON, SW_SHOWNORMAL,
+                SYSTEM_METRICS_INDEX,
+            },
         },
     },
-    core::{BOOL, HSTRING, w},
+    core::{BOOL, HSTRING, PCWSTR, w},
 };
 
 const TASK: &str = "rpm";
@@ -155,7 +159,7 @@ impl Tray {
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: message,
-            hIcon: icon(),
+            hIcon: icon(SM_CXSMICON),
             ..Default::default()
         };
         put(&mut data.szTip, tip);
@@ -192,32 +196,15 @@ fn put(to: &mut [u16], text: &str) {
     to[..room].iter_mut().zip(text.encode_utf16()).for_each(|(t, c)| *t = c);
 }
 
-/// A four-blade fan, black on white, 16x16.
-pub fn icon() -> HICON {
-    const ROWS: [u16; 16] = [
-        0b0000011111100000,
-        0b0001100000011000,
-        0b0010001111000100,
-        0b0100011111000010,
-        0b0100011110000010,
-        0b1000011100110001,
-        0b1011001101111001,
-        0b1011111111111101,
-        0b1011111111111101,
-        0b1001111011001101,
-        0b1000110011100001,
-        0b0100000111100010,
-        0b0100001111100010,
-        0b0010001111000100,
-        0b0001100000011000,
-        0b0000011111100000,
-    ];
-    // White inside the ring, see-through outside it.
-    let mask = ROWS.map(|r| !(u16::MAX >> r.leading_zeros() & u16::MAX << r.trailing_zeros()));
-    let color = std::array::from_fn::<u16, 16, _>(|i| !ROWS[i] & !mask[i]);
-    let bytes = |rows: [u16; 16]| rows.map(u16::to_be_bytes).concat();
-    let (mask, color) = (bytes(mask), bytes(color));
-    unsafe { CreateIcon(None, 16, 16, 1, 1, mask.as_ptr(), color.as_ptr()) }.unwrap_or_default()
+/// The icon in the exe, in the size `SM_CXICON` or `SM_CXSMICON`. Windows 11 shows an icon without an alpha channel,
+/// as `CreateIcon` makes them, as an empty place in the taskbar.
+pub fn icon(size: SYSTEM_METRICS_INDEX) -> HICON {
+    unsafe {
+        let exe = GetModuleHandleW(None).ok().map(Into::into);
+        let n = GetSystemMetrics(size);
+        LoadImageW(exe, PCWSTR(std::ptr::without_provenance(1)), IMAGE_ICON, n, n, LR_SHARED)
+            .map_or_else(|_| HICON::default(), |h| HICON(h.0))
+    }
 }
 
 /// Programs that write to fans. Compared with the start of the lower-case executable name.
@@ -259,6 +246,11 @@ pub fn processes() -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exe_has_an_icon() {
+        assert!(!icon(SM_CXSMICON).is_invalid());
+    }
 
     #[test]
     fn long_tray_tips_are_cut() {
