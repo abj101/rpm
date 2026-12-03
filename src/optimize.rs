@@ -172,19 +172,25 @@ fn unstop(m: &Model, sets: &[FanSet], drives: &mut BTreeMap<String, Drive>) {
 
 /// What the curves do at a steady heat: settled CPU and GPU temperature and percent per fan, found by
 /// iterating model and curves until they agree. `None` if they never settle, which means that the fans would hunt.
+/// It warms up from a cold PC, and a fan that has started keeps turning: the control loop's run time and stop
+/// hysteresis do the same. Otherwise every stopping fan would look like hunting, as starting it cools its sensor.
 pub fn settle(m: &Model, drives: &BTreeMap<String, Drive>, p_cpu: f32, p_gpu: f32) -> Option<(f32, f32, Vec<f32>)> {
     // Damped by half: a loop gain above 1 still settles, and a fixed point is the same either way.
     let room = m.thermal.room;
     let mut t = (room, room);
+    let mut on = vec![false; m.fans.len()];
     for _ in 0..500 {
         let mut pcts = Vec::with_capacity(m.fans.len());
-        for f in &m.fans {
-            pcts.push(match drives.get(&f.id)? {
+        for (f, on) in m.fans.iter().zip(&mut on) {
+            let want = match drives.get(&f.id)? {
                 Drive::Curve { cpu, gpu } => interp(cpu, t.0).max(interp(gpu, t.1)),
                 Drive::Manual(v) => *v,
                 // solve never makes these, so they cannot be settled here.
                 Drive::Firmware | Drive::Same { .. } => return None,
-            });
+            };
+            *on |= want >= lowest(f);
+            // Below its lowest speed a fan is stopped, whatever the curve says between its points.
+            pcts.push(if *on { want.max(lowest(f)) } else { 0.0 });
         }
         let speeds: Vec<f32> = m.fans.iter().zip(&pcts).map(|(f, &p)| f.rpm(p) / f.max_rpm()).collect();
         let (nc, ng) = m.thermal.temps(p_cpu, p_gpu, &speeds);
@@ -210,6 +216,15 @@ fn check_model(m: &Model) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Lowest percent at which the fan may turn.
+fn lowest(f: &FanModel) -> f32 {
+    match f.role {
+        Role::Case => f.stop,
+        Role::Gpu => f.stop.max(MIN_GPU_PCT),
+        Role::Cpu | Role::Pump | Role::Unknown => f.stop.max(MIN_PCT),
+    }
 }
 
 /// Only case and GPU fans may stop, and only if the profile lets them.
@@ -383,11 +398,7 @@ fn sets_of(m: &Model, p: &Profile) -> Result<Vec<FanSet>, String> {
     m.fans
         .iter()
         .map(|f| {
-            let lo = match f.role {
-                Role::Case => f.stop,
-                Role::Gpu => f.stop.max(MIN_GPU_PCT),
-                Role::Cpu | Role::Pump | Role::Unknown => f.stop.max(MIN_PCT),
-            };
+            let lo = lowest(f);
             let mut pcts: Vec<f32> = (0..9).map(|i| lo + (100.0 - lo) * i as f32 / 8.0).collect();
             if may_stop(f, p) && lo > 0.0 {
                 pcts.insert(0, 0.0);
@@ -434,7 +445,10 @@ fn tidy(pts: &mut Vec<[f32; 2]>, f: &FanModel, lo: f32) {
         // Right to left, so each raise is seen by the points before it.
         for i in (0..pts.len().saturating_sub(1)).rev() {
             let need = pts[i + 1][1] - MAX_SLOPE * (pts[i + 1][0] - pts[i][0]);
-            pts[i][1] = pts[i][1].max(need);
+            // Starting a fan is a step from 0 to `lo`, not a slope. Without this no fan could ever stop.
+            if pts[i][1] > 0.0 || need > lo {
+                pts[i][1] = pts[i][1].max(need);
+            }
         }
         if *pts == before {
             break;
@@ -723,7 +737,8 @@ mod tests {
         for w in c.windows(2) {
             let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
             assert!(dx > 0.0 && dy >= 0.0, "not rising or not monotone: {c:?}");
-            assert!(dy <= MAX_SLOPE * dx + 1e-3, "slope above {MAX_SLOPE} per C: {c:?}");
+            let step = if w[0][1] == 0.0 { lo } else { 0.0 };
+            assert!(dy <= step + MAX_SLOPE * dx + 1e-3, "slope above {MAX_SLOPE} per C: {c:?}");
         }
     }
 
@@ -844,7 +859,7 @@ mod tests {
         gains.sort_by(|a, b| a.total_cmp(b));
         let mean = gains.iter().sum::<f32>() / gains.len() as f32;
         println!(
-            "dB quieter than best equal speed, {} cases: median {:.2}, mean {mean:.2}",
+            "cost below the best equal speed in dB, penalties included, {} cases: median {:.2}, mean {mean:.2}",
             gains.len(),
             gains[gains.len() / 2]
         );
@@ -930,6 +945,19 @@ mod tests {
             for &[_, y] in cpu.iter().chain(gpu.iter()) {
                 assert!(band_top(f, f.rpm(y)).is_none(), "{} curve point {y} is in a band", f.id);
             }
+        }
+    }
+
+    /// Balanced lets the GPU fan stop. An idle GPU must really get that, and case fans must not stop.
+    #[test]
+    fn idle_gpu_fan_stays_stopped_in_balanced() {
+        let mut rng = Rng(77);
+        for _ in 0..20 {
+            let m = random_model(&mut rng, 6);
+            let sol = solve(&m, &profile(1), HEAT).unwrap();
+            let (_, _, pct) = settle(&m, &sol.drives, HEAT.cpu[0], HEAT.gpu[0]).unwrap();
+            assert_eq!(pct[5], 0.0);
+            assert!(pct[..5].iter().all(|&p| p > 0.0), "{pct:?}");
         }
     }
 }
