@@ -42,6 +42,10 @@ features = [
   "Win32_UI_WindowsAndMessaging",
 ]
 
+# The signal and solver tests are slow without it.
+[profile.dev]
+opt-level = 1
+
 # panic stays "unwind": guards that restore fans must run.
 [profile.release]
 opt-level = "z"

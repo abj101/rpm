@@ -495,4 +495,59 @@ mod tests {
             assert_eq!(beat(&noise(seed, 0.1)), None, "seed {seed}");
         }
     }
+
+    /// The simulator was written independently, so its sounds are a fair test of the thresholds here.
+    #[test]
+    fn measures_the_simulated_pc() {
+        use crate::{
+            hw::{Hw, sim::Sim},
+            model::NoiseLaw,
+        };
+        let case = ["ite/1", "ite/2", "ite/3", "ite/4"];
+        for seed in 1..=3 {
+            let mut pc = Sim::new(seed);
+            pc.set("ite/0", 20.0).unwrap();
+            case.iter().for_each(|f| pc.set(f, 0.0).unwrap());
+            pc.advance(30.0);
+            let room = Spectrum::of(&pc.record(6.0));
+            for (fan, want) in [("ite/1", 7), ("ite/2", 7), ("ite/3", 9), ("ite/4", 7)] {
+                let sweep: Vec<(f32, Spectrum)> = [100.0, 75.0, 50.0, 42.0]
+                    .iter()
+                    .map(|&duty| {
+                        pc.set(fan, duty).unwrap();
+                        pc.advance(15.0);
+                        let rpm = pc.read().fans.iter().find(|f| f.id == fan).unwrap().rpm.unwrap();
+                        (rpm, Spectrum::of(&pc.record(6.0)).minus(&room))
+                    })
+                    .collect();
+                pc.set(fan, 0.0).unwrap();
+                pc.advance(30.0);
+                let at: Vec<(f32, &Spectrum)> = sweep.iter().map(|(r, s)| (*r, s)).collect();
+                let points: Vec<[f32; 2]> = sweep.iter().map(|(r, s)| [*r, s.level()]).collect();
+                let law = NoiseLaw::fit(&points).unwrap();
+                println!(
+                    "seed {seed} {fan}: blades {:?}, k {:.1}, resonances {:?}",
+                    blades(&at),
+                    law.k,
+                    resonances(&at)
+                );
+                assert_eq!(blades(&at), Some(want), "seed {seed} {fan}");
+                // The truth is 50 for unweighted noise. A-weighting also lifts the tone as it rises in pitch.
+                assert!((45.0..=62.0).contains(&law.k), "seed {seed} {fan}: k {}", law.k);
+                assert_eq!(resonances(&at), [], "seed {seed} {fan}");
+            }
+            // 7 blades at 1000 and 1031 RPM: 3.6 Hz.
+            pc.set("ite/2", 50.0).unwrap();
+            pc.set("ite/4", 50.0).unwrap();
+            pc.advance(15.0);
+            let got = beat(&pc.record(6.0));
+            println!("seed {seed} pair: {got:?}");
+            assert!(got.is_some_and(|(hz, _)| (hz - 3.6).abs() < 0.3), "seed {seed}: {got:?}");
+            pc.set("ite/4", 0.0).unwrap();
+            pc.advance(30.0);
+            let alone = beat(&pc.record(6.0));
+            println!("seed {seed} alone: {alone:?}");
+            assert_eq!(alone, None, "seed {seed}");
+        }
+    }
 }
