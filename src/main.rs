@@ -23,7 +23,8 @@ use std::{fmt::Write, time::Duration};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] => ui::run(),
+        [] => ui::run(false),
+        ["--sim"] => ui::run(true),
         // Writes to a file because a GUI-subsystem process has no console.
         ["--probe", path] => {
             if let Err(e) = probe(path) {
