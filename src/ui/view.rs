@@ -8,6 +8,7 @@ use crate::{
     config::{Config, Drive, FanCfg, Profile, Role},
     hw::{Fan, Mode},
     model::{FanModel, Model},
+    optimize::interp,
 };
 use std::sync::Arc;
 
@@ -79,6 +80,8 @@ const VISIBLE: usize = 6;
 const MODE: Rect = Rect::new(12, 184, 170, 22);
 const TAB_CPU: Rect = Rect::new(192, 184, 92, 22);
 const TAB_GPU: Rect = Rect::new(290, 184, 92, 22);
+/// Which sensor sets the speed of the selected fan.
+const LEADER: Rect = Rect::new(388, 184, 114, 22);
 const SLIDER: Rect = Rect::new(192, 186, 236, 18);
 const SLIDER_VALUE: Rect = Rect::new(432, 184, 68, 22);
 const PLOT: Rect = Rect::new(52, 212, 452, 92);
@@ -537,10 +540,7 @@ impl View {
     }
 
     fn select(&mut self, key: String) {
-        // Card fans have no CPU curve, so their editor opens on the GPU tab.
-        if key.starts_with("nvml") {
-            self.tab = Tab::Gpu;
-        }
+        self.tab = self.leader(&key);
         self.sel = Some(key);
         self.point = 0;
         self.scroll();
@@ -567,6 +567,20 @@ impl View {
         let j = (i + d).clamp(0, self.rows.len() as i32 - 1) as usize;
         let key = self.rows[j].key().to_string();
         self.select(key);
+    }
+
+    /// The sensor that sets this fan's speed: with two curves the one that asks for more right now, as in
+    /// `control`. A sensor without a reading counts as full speed, also as in `control`.
+    fn leader(&self, key: &str) -> Tab {
+        let gpu_leads = match self.drive(key) {
+            Drive::Curve { cpu, gpu } if !cpu.is_empty() && !gpu.is_empty() => {
+                let asks = |c: &[[f32; 2]], t: Option<f32>| t.map_or(100.0, |t| interp(c, t));
+                asks(&gpu, self.temps[1]) > asks(&cpu, self.temps[0])
+            }
+            Drive::Curve { cpu, gpu } if cpu.len() + gpu.len() > 0 => cpu.is_empty(),
+            _ => is_card(key),
+        };
+        if gpu_leads { Tab::Gpu } else { Tab::Cpu }
     }
 
     /// The curve shown for the selected row and tab, if the row is in curve mode.
@@ -966,7 +980,10 @@ impl View {
         self.drag = None;
         let keep = self.sel.as_ref().is_some_and(|k| self.rows.iter().any(|r| r.key() == k));
         if !keep {
-            self.sel = self.rows.first().map(|r| r.key().to_string());
+            self.sel = None;
+            if let Some(k) = self.rows.first().map(|r| r.key().to_string()) {
+                self.select(k);
+            }
         }
         vec![self.apply()]
     }
@@ -1145,15 +1162,14 @@ impl View {
                     return vec![];
                 }
                 let role = self.role_of(row.key());
-                let curve = if row.card() {
+
+                if row.card() {
                     Drive::Curve { cpu: vec![], gpu: GPU_CURVE.to_vec() }
                 } else if role == Role::Cpu {
                     Drive::Curve { cpu: CPU_CURVE.to_vec(), gpu: vec![] }
                 } else {
                     Drive::Curve { cpu: CPU_CURVE.to_vec(), gpu: CASE_GPU_CURVE.to_vec() }
-                };
-                self.tab = if row.card() { Tab::Gpu } else { Tab::Cpu };
-                curve
+                }
             }
             Choice::Fixed => {
                 if matches!(cur, Drive::Manual(_)) {
@@ -1175,6 +1191,7 @@ impl View {
             }
         };
         self.set_drive(&row.ids, d);
+        self.tab = self.leader(row.key());
         vec![self.apply()]
     }
 
@@ -1854,11 +1871,15 @@ impl View {
         let d = self.drive(row.key());
         c.popup(MODE, &self.mode_label(row), f == Focus::Mode);
         match &d {
-            Drive::Curve { .. } => {
+            Drive::Curve { cpu, gpu } => {
                 let on =
                     |t: Tab, focus: Focus| Button { pressed: self.tab == t, focus: f == focus, ..Button::default() };
                 c.button(TAB_CPU, "CPU temp", on(Tab::Cpu, Focus::CpuTab));
                 c.button(TAB_GPU, "GPU temp", on(Tab::Gpu, Focus::GpuTab));
+                let name = if self.leader(row.key()) == Tab::Gpu { "GPU" } else { "CPU" };
+                let both = !cpu.is_empty() && !gpu.is_empty();
+                let text = if both { format!("Now: {name}") } else { format!("{name} only") };
+                c.text_in(LEADER, &text, Align::Right);
             }
             Drive::Manual(v) => {
                 c.slider(SLIDER, v / 100.0, f == Focus::Slider);
@@ -2530,6 +2551,26 @@ mod tests {
     fn point_px(v: &View, i: usize) -> (i32, i32) {
         let list = v.curve().unwrap();
         (x_of(PLOT.inset(PLOT_PAD), list[i][0]), y_of(PLOT.inset(PLOT_PAD), list[i][1]))
+    }
+
+    #[test]
+    fn tab_follows_the_fan() {
+        let mut v = view();
+        let both = Drive::Curve { cpu: CPU_CURVE.to_vec(), gpu: CASE_GPU_CURVE.to_vec() };
+        let gpu = Drive::Curve { cpu: vec![], gpu: GPU_CURVE.to_vec() };
+        v.cfg.profiles[1].fans.insert("ite/1".into(), both);
+        v.cfg.profiles[1].fans.insert("nvml0/0".into(), gpu);
+        for (temps, case) in [([54.0, 36.0], Tab::Cpu), ([45.0, 70.0], Tab::Gpu)] {
+            v.temps = temps.map(Some);
+            for (key, tab) in [("nvml0/0", Tab::Gpu), ("ite/0", Tab::Cpu), ("ite/1", case)] {
+                select_row(&mut v, key);
+                assert!(v.tab == tab, "{key} at {temps:?}");
+            }
+        }
+        // The user's own choice of tab stays until another fan is selected.
+        v.set_tab(Tab::Gpu);
+        v.update(&pc());
+        assert!(v.tab == Tab::Gpu && v.leader("ite/1") == Tab::Cpu);
     }
 
     #[test]

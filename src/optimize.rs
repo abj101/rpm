@@ -295,7 +295,7 @@ struct Ctx<'a> {
 }
 
 /// Value on the points of a profile, in the spirit of `model::lerp`: linear between points, flat outside.
-fn interp(c: &[[f32; 2]], t: f32) -> f32 {
+pub fn interp(c: &[[f32; 2]], t: f32) -> f32 {
     let (Some(first), Some(last)) = (c.first(), c.last()) else { return 0.0 };
     if t <= first[0] {
         return first[1];
