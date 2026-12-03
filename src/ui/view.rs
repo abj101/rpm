@@ -2,9 +2,9 @@
 
 use super::draw::{Align, Button, Canvas, Ink, Rect, text_width};
 use crate::{
-    app::Shared,
+    app::{Calibration, Shared},
     audio::Mic,
-    calibrate::Report,
+    calibrate::{Progress, Report},
     config::{Config, Drive, FanCfg, Profile, Role},
     hw::{Fan, Mode},
     model::{FanModel, Model},
@@ -91,6 +91,38 @@ const SAVE: Rect = Rect::new(420, 358, 80, 24);
 const FAN_DLG: Rect = Rect::new(40, 40, 432, 300);
 const PROFILE_DLG: Rect = Rect::new(40, 24, 432, 352);
 
+// Calibration panel, from y 178 down. Its buttons sit on one row, y 368.
+const CAL_WIDTH: i32 = 480;
+const CAL_TEXT_Y: i32 = 184;
+const CAL_MIC_LABEL: Rect = Rect::new(16, 260, 90, 22);
+const CAL_MIC: Rect = Rect::new(110, 260, 300, 22);
+const CAL_HINT: Rect = Rect::new(16, 292, 480, 16);
+const CAL_STEP: Rect = Rect::new(16, 186, 480, 16);
+const CAL_BAR: Rect = Rect::new(16, 210, 480, 14);
+const CAL_LEFT: Rect = Rect::new(16, 240, 480, 16);
+const CAL_LEVEL: Rect = Rect::new(16, 260, 480, 16);
+const CAL_CAPTION: Rect = Rect::new(16, 180, 480, 16);
+const CAL_HEAD_Y: i32 = 196;
+const CAL_ROW_Y: i32 = 212;
+const CAL_ROWS: usize = 6;
+const CAL_CHECK: Rect = Rect::new(16, 312, 480, 16);
+const CAL_NOTE_Y: i32 = 332;
+const NOTE_LINES: usize = 2;
+const CAL_FAIL_LINES: usize = 8;
+const CAL_CANCEL: Rect = Rect::new(328, 368, 80, 24);
+const CAL_START: Rect = Rect::new(420, 368, 80, 24);
+const CAL_STOP: Rect = Rect::new(420, 368, 80, 24);
+const CAL_DISCARD: Rect = Rect::new(16, 368, 80, 24);
+const CAL_MORE: Rect = Rect::new(108, 368, 80, 24);
+const CAL_COMPARE: Rect = Rect::new(308, 368, 100, 24);
+const CAL_USE: Rect = Rect::new(420, 368, 80, 24);
+const CAL_OK: Rect = Rect::new(420, 368, 80, 24);
+/// Updates without an answer to Start before the panel gives up.
+const WAIT_UPDATES: u8 = 10;
+/// Longest microphone name in the popup, in characters.
+const MAX_MIC: usize = 40;
+const ASK_TEXT: &str = "This takes about 14 minutes. The fans will get loud and the PC hot. Put the microphone where your head is, close other programs and keep the room quiet.";
+
 // Starting curves for a fan that leaves BIOS control (PLAN section 8 and the task brief).
 const CPU_CURVE: [[f32; 2]; 4] = [[40.0, 30.0], [60.0, 45.0], [75.0, 75.0], [85.0, 100.0]];
 const CASE_GPU_CURVE: [[f32; 2]; 3] = [[45.0, 25.0], [60.0, 45.0], [75.0, 80.0]];
@@ -135,6 +167,16 @@ enum Focus {
     Apps,
     Ok,
     Cancel,
+    // Calibration panel.
+    CalMic,
+    CalCancel,
+    CalStart,
+    CalStop,
+    CalMore,
+    CalDiscard,
+    CalCompare,
+    CalUse,
+    CalOk,
 }
 
 /// One fan on screen. A card with two fans is one row. `ids` lists every fan of the row.
@@ -182,6 +224,8 @@ enum Pick {
     Pause,
     Mode(Choice),
     Role(Role),
+    /// Index into the usable microphones, `None` for "No microphone".
+    Mic(Option<usize>),
 }
 
 #[derive(Clone, Debug)]
@@ -227,6 +271,35 @@ enum Step {
     Pick(Pick),
 }
 
+/// The calibration panel. Everything but `Off` replaces the lower half of the window.
+#[derive(Clone, Debug)]
+enum Cal {
+    Off,
+    /// The question. `mics` are the usable ones, `pick` the chosen one, `reason` why none is usable.
+    Ask {
+        mics: Vec<Mic>,
+        pick: Option<usize>,
+        reason: Option<String>,
+    },
+    /// Start was pressed; counts the updates that came without an answer.
+    Starting {
+        ticks: u8,
+    },
+    Running {
+        p: Progress,
+        stopping: bool,
+    },
+    /// `old` is the config before calibration. `hear_old` says which one is applied now.
+    Done {
+        report: Arc<Report>,
+        old: Box<Config>,
+        old_model: Option<Model>,
+        hear_old: bool,
+        page: usize,
+    },
+    Failed(String),
+}
+
 pub struct View {
     /// What is shown and edited.
     cfg: Config,
@@ -252,6 +325,13 @@ pub struct View {
     running: String,
     /// Set when a click closed a menu: the second click of a double click is then ignored.
     swallow_double: bool,
+    cal: Cal,
+    /// Set when a calibration state appeared by itself or by a press: key presses are ignored until
+    /// the next update, so that a key held down cannot start or stop anything by surprise.
+    guard: bool,
+    /// Use, Discard or OK was pressed: a calibration result that `Shared` still has is hidden until
+    /// `Shared` has none.
+    dismissed: bool,
 }
 
 impl View {
@@ -277,11 +357,16 @@ impl View {
             idle: false,
             running: String::new(),
             swallow_double: false,
+            cal: Cal::Off,
+            guard: false,
+            dismissed: false,
         }
     }
 
-    /// New readings, once per second. Must not disturb what the user is doing.
-    pub fn update(&mut self, s: &Shared) {
+    /// New readings, once per second. Must not disturb what the user is doing. Returns the actions that a
+    /// calibration change needs (the report opens with its config applied).
+    pub fn update(&mut self, s: &Shared) -> Vec<Action> {
+        self.guard = false;
         let snap = &s.status.snapshot;
         for f in &snap.fans {
             if !self.cfg.fans.iter().any(|c| c.id == f.id) {
@@ -301,12 +386,28 @@ impl View {
             self.sel = self.rows.first().map(|r| r.key().to_string());
         }
         self.scroll();
+        let seen = match &s.calibration {
+            None => {
+                self.dismissed = false;
+                None
+            }
+            Some(Calibration::Running(p)) => {
+                self.dismissed = false;
+                Some(Calibration::Running(p.clone()))
+            }
+            Some(_) if self.dismissed => None,
+            Some(c) => Some(c.clone()),
+        };
+        self.cal_update(seen)
     }
 
     pub fn input(&mut self, i: Input) -> Vec<Action> {
         // Any press or key dismisses a message, so it stays until the user has seen it.
         if matches!(i, Input::Down(..) | Input::Key(_)) {
             self.message = None;
+        }
+        if self.guard && matches!(i, Input::Key(_)) {
+            return vec![];
         }
         if self.menu.is_some() {
             return self.menu_input(i);
@@ -320,6 +421,9 @@ impl View {
                 Input::Double(x, y) => Input::Down(x, y),
                 i => i,
             });
+        }
+        if self.cal_active() {
+            return self.cal_input(i);
         }
         self.main_input(i)
     }
@@ -342,10 +446,16 @@ impl View {
         self.message = Some(text.into());
     }
 
-    /// Answer to `Action::ListMics`.
+    /// Answer to `Action::ListMics`: opens the question with the usable microphones, the default preselected.
     pub fn mics(&mut self, mics: Vec<Mic>) {
-        let _ = mics;
-        self.message("Calibration is not built yet.");
+        if self.cal_active() {
+            return;
+        }
+        let reason = mics.iter().find_map(|m| m.refuse.clone());
+        let usable: Vec<Mic> = mics.into_iter().filter(|m| m.refuse.is_none()).collect();
+        let pick = usable.iter().position(|m| m.default).or((!usable.is_empty()).then_some(0));
+        let reason = if usable.is_empty() { reason } else { None };
+        self.enter(Cal::Ask { mics: usable, pick, reason });
     }
 
     /// These settings are on disk now.
@@ -570,8 +680,7 @@ impl View {
 
     fn main_down(&mut self, x: i32, y: i32) -> Vec<Action> {
         if y < TITLE_H {
-            let close = Canvas::close_box(Rect::new(0, 0, WIDTH, TITLE_H)).inset(-2);
-            return vec![if close.contains(x, y) { Action::Close } else { Action::MoveWindow }];
+            return vec![title_action(x, y)];
         }
         if PROFILE.contains(x, y) {
             self.focus = Focus::Profile;
@@ -618,7 +727,7 @@ impl View {
     fn buttons_at(&mut self, x: i32, y: i32) -> Vec<Action> {
         if CALIBRATE.contains(x, y) {
             self.focus = Focus::Calibrate;
-            return vec![Action::ListMics];
+            return self.ask();
         }
         if INFO.contains(x, y) {
             self.focus = Focus::Info;
@@ -775,7 +884,7 @@ impl View {
                 self.set_tab(Tab::Gpu);
                 vec![]
             }
-            Focus::Calibrate => vec![Action::ListMics],
+            Focus::Calibrate => self.ask(),
             Focus::Info => self.open_fan_dialog(),
             Focus::Revert => self.revert(),
             Focus::Save => self.save(),
@@ -970,6 +1079,12 @@ impl View {
                 vec![self.apply(), Action::Save(Box::new(Config { scale: self.cfg.scale, ..self.stored.clone() }))]
             }
             Pick::Pause => vec![if self.idle { Action::Resume } else { Action::Pause }],
+            Pick::Mic(i) => {
+                if let Cal::Ask { pick, .. } = &mut self.cal {
+                    *pick = i;
+                }
+                vec![]
+            }
             Pick::Mode(c) => self.set_mode(c),
             Pick::Role(r) => {
                 if let Some(Dialog::Fan { role, .. }) = &mut self.dialog {
@@ -1317,6 +1432,266 @@ impl View {
         }
     }
 
+    // ----- calibration ---------------------------------------------------------------------
+
+    fn cal_active(&self) -> bool {
+        !matches!(self.cal, Cal::Off)
+    }
+
+    /// Changes the panel by itself (`Shared` or the start timeout) or by a press. Focus goes to the default
+    /// button, and key presses wait for the next update.
+    fn enter(&mut self, cal: Cal) {
+        self.cal = cal;
+        self.focus = self.cal_default();
+        self.guard = true;
+        self.menu = None;
+        self.dialog = None;
+    }
+
+    fn leave(&mut self) {
+        self.dismissed = true;
+        self.focus = Focus::Calibrate;
+    }
+
+    fn cal_default(&self) -> Focus {
+        match self.cal {
+            Cal::Ask { .. } => Focus::CalStart,
+            Cal::Running { .. } => Focus::CalStop,
+            Cal::Done { .. } => Focus::CalUse,
+            Cal::Failed(_) => Focus::CalOk,
+            Cal::Off | Cal::Starting { .. } => Focus::Calibrate,
+        }
+    }
+
+    /// The buttons and popups of the panel that can be pressed now, with their rects.
+    fn cal_controls(&self) -> Vec<(Focus, Rect)> {
+        match &self.cal {
+            Cal::Off | Cal::Starting { .. } => vec![],
+            Cal::Ask { .. } => {
+                vec![(Focus::CalMic, CAL_MIC), (Focus::CalCancel, CAL_CANCEL), (Focus::CalStart, CAL_START)]
+            }
+            Cal::Running { stopping: true, .. } => vec![],
+            Cal::Running { .. } => vec![(Focus::CalStop, CAL_STOP)],
+            Cal::Done { report, .. } => {
+                let mut v = vec![(Focus::CalDiscard, CAL_DISCARD)];
+                if note_lines(&report.notes).len() > NOTE_LINES {
+                    v.push((Focus::CalMore, CAL_MORE));
+                }
+                v.push((Focus::CalCompare, CAL_COMPARE));
+                v.push((Focus::CalUse, CAL_USE));
+                v
+            }
+            Cal::Failed(_) => vec![(Focus::CalOk, CAL_OK)],
+        }
+    }
+
+    /// Follows `Shared::calibration`. The question and the result stay with the user until they press.
+    fn cal_update(&mut self, seen: Option<Calibration>) -> Vec<Action> {
+        match (std::mem::replace(&mut self.cal, Cal::Off), seen) {
+            (c @ (Cal::Ask { .. } | Cal::Done { .. } | Cal::Failed(_)), _) => {
+                self.cal = c;
+                vec![]
+            }
+            (Cal::Running { stopping, .. }, Some(Calibration::Running(p))) => {
+                self.cal = Cal::Running { p, stopping };
+                vec![]
+            }
+            (c @ Cal::Off, None) => {
+                self.cal = c;
+                vec![]
+            }
+            (Cal::Starting { ticks }, None) if ticks + 1 < WAIT_UPDATES => {
+                self.cal = Cal::Starting { ticks: ticks + 1 };
+                vec![]
+            }
+            (Cal::Starting { .. }, None) => {
+                self.message("Calibration did not start.");
+                vec![]
+            }
+            (Cal::Running { .. }, None) => {
+                self.message("Calibration stopped.");
+                vec![]
+            }
+            (_, Some(Calibration::Running(p))) => {
+                self.enter(Cal::Running { p, stopping: false });
+                vec![]
+            }
+            (_, Some(Calibration::Done(r))) => self.open_report(r),
+            (_, Some(Calibration::Failed(text))) => {
+                self.enter(Cal::Failed(text));
+                vec![]
+            }
+        }
+    }
+
+    /// The report opens with its new config applied, and the old one kept for Compare and Discard.
+    fn open_report(&mut self, report: Arc<Report>) -> Vec<Action> {
+        let acts = vec![Action::Apply(Box::new(report.config.clone()))];
+        let old = Box::new(self.stored.clone());
+        let old_model = self.model.clone();
+        self.cfg = report.config.clone();
+        self.model = Some(report.model.clone());
+        self.enter(Cal::Done { report, old, old_model, hear_old: false, page: 0 });
+        acts
+    }
+
+    fn cal_input(&mut self, i: Input) -> Vec<Action> {
+        match i {
+            Input::Down(x, y) | Input::Double(x, y) => {
+                if y < TITLE_H {
+                    return vec![title_action(x, y)];
+                }
+                match self.cal_controls().into_iter().find(|(_, r)| r.contains(x, y)) {
+                    Some((f, _)) => self.cal_press(f),
+                    None => vec![],
+                }
+            }
+            Input::Key(Key::Escape) => {
+                let f = match self.cal {
+                    Cal::Ask { .. } => Focus::CalCancel,
+                    Cal::Running { .. } => Focus::CalStop,
+                    Cal::Done { .. } => Focus::CalDiscard,
+                    Cal::Failed(_) => Focus::CalOk,
+                    Cal::Off | Cal::Starting { .. } => return vec![],
+                };
+                self.cal_press(f)
+            }
+            Input::Key(Key::Tab) => self.cal_cycle(1),
+            Input::Key(Key::BackTab) => self.cal_cycle(-1),
+            Input::Key(Key::Enter | Key::Space) => {
+                let f = self.focus;
+                let on_control = self.cal_controls().iter().any(|(g, _)| *g == f);
+                let f = if on_control { f } else { self.cal_default() };
+                self.cal_press(f)
+            }
+            _ => vec![],
+        }
+    }
+
+    fn cal_cycle(&mut self, d: i32) -> Vec<Action> {
+        let stops: Vec<Focus> = self.cal_controls().iter().map(|c| c.0).collect();
+        if stops.is_empty() {
+            return vec![];
+        }
+        let i = stops.iter().position(|&f| f == self.focus).map_or(0, |i| i as i32);
+        self.focus = stops[((i + d).rem_euclid(stops.len() as i32)) as usize];
+        vec![]
+    }
+
+    fn cal_press(&mut self, f: Focus) -> Vec<Action> {
+        self.focus = f;
+        match f {
+            Focus::CalMic => {
+                self.open_mic_menu();
+                vec![]
+            }
+            Focus::CalCancel => {
+                self.cal = Cal::Off;
+                self.focus = Focus::Calibrate;
+                vec![]
+            }
+            Focus::CalStart => self.start(),
+            Focus::CalStop => self.stop(),
+            Focus::CalMore => {
+                self.next_page();
+                vec![]
+            }
+            Focus::CalDiscard => self.discard(),
+            Focus::CalCompare => self.compare(),
+            Focus::CalUse => self.use_report(),
+            Focus::CalOk => self.ok(),
+            _ => vec![],
+        }
+    }
+
+    /// Calibrate pressed: only with nothing unsaved, since the report would replace the settings.
+    fn ask(&mut self) -> Vec<Action> {
+        if self.dirty() {
+            self.message("Save or revert your changes first.");
+            return vec![];
+        }
+        vec![Action::ListMics]
+    }
+
+    fn open_mic_menu(&mut self) {
+        let Cal::Ask { mics, pick, .. } = &self.cal else { return };
+        let mut items: Vec<(String, Pick, bool)> =
+            mics.iter().enumerate().map(|(i, m)| (short(&m.name), Pick::Mic(Some(i)), *pick == Some(i))).collect();
+        items.push(("No microphone".into(), Pick::Mic(None), pick.is_none()));
+        self.menu = Some(Menu::new(CAL_MIC.x, CAL_MIC.y + CAL_MIC.h, items));
+    }
+
+    fn start(&mut self) -> Vec<Action> {
+        let Cal::Ask { mics, pick, .. } = &self.cal else { return vec![] };
+        let id = pick.and_then(|i| mics.get(i)).map(|m| m.id.clone());
+        self.enter(Cal::Starting { ticks: 0 });
+        vec![Action::Calibrate(id)]
+    }
+
+    fn stop(&mut self) -> Vec<Action> {
+        let Cal::Running { stopping, .. } = &mut self.cal else { return vec![] };
+        if *stopping {
+            return vec![];
+        }
+        *stopping = true;
+        vec![Action::StopCalibration]
+    }
+
+    fn compare(&mut self) -> Vec<Action> {
+        let Cal::Done { report, old, hear_old, .. } = &mut self.cal else { return vec![] };
+        *hear_old = !*hear_old;
+        let cfg = if *hear_old { (**old).clone() } else { report.config.clone() };
+        self.cfg = cfg.clone();
+        vec![Action::Apply(Box::new(cfg))]
+    }
+
+    fn next_page(&mut self) {
+        if let Cal::Done { report, page, .. } = &mut self.cal {
+            let pages = note_lines(&report.notes).len().div_ceil(NOTE_LINES).max(1);
+            *page = (*page + 1) % pages;
+        }
+    }
+
+    /// Discard: the old config again, and the calibration is dealt with.
+    fn discard(&mut self) -> Vec<Action> {
+        match std::mem::replace(&mut self.cal, Cal::Off) {
+            Cal::Done { old, old_model, .. } => {
+                self.cfg = (*old).clone();
+                self.model = old_model;
+                self.leave();
+                vec![Action::Apply(old), Action::DismissCalibration]
+            }
+            cal => {
+                self.cal = cal;
+                vec![]
+            }
+        }
+    }
+
+    fn use_report(&mut self) -> Vec<Action> {
+        match std::mem::replace(&mut self.cal, Cal::Off) {
+            Cal::Done { report, .. } => {
+                self.cfg = report.config.clone();
+                self.model = Some(report.model.clone());
+                self.leave();
+                vec![Action::Use(report)]
+            }
+            cal => {
+                self.cal = cal;
+                vec![]
+            }
+        }
+    }
+
+    fn ok(&mut self) -> Vec<Action> {
+        if !matches!(self.cal, Cal::Failed(_)) {
+            return vec![];
+        }
+        self.cal = Cal::Off;
+        self.leave();
+        vec![Action::DismissCalibration]
+    }
+
     // ----- drawing -------------------------------------------------------------------------
 
     fn draw_main(&self, c: &mut Canvas) {
@@ -1328,6 +1703,9 @@ impl View {
         c.text_in(TEMPS, &temps, Align::Right);
         self.draw_list(c);
         c.fill(Rect::new(1, 178, WIDTH - 2, 1), Ink::Black);
+        if self.cal_active() {
+            return self.draw_cal(c);
+        }
         if let Some(row) = self.sel_row() {
             self.draw_mode(c, row);
         }
@@ -1337,6 +1715,86 @@ impl View {
         c.button(INFO, "Info...", Button { focus: f == Focus::Info, ..Button::default() });
         c.button(REVERT, "Revert", Button { focus: f == Focus::Revert, disabled: !self.dirty(), ..Button::default() });
         c.button(SAVE, "Save", Button { default: true, focus: f == Focus::Save, ..Button::default() });
+    }
+
+    fn draw_cal(&self, c: &mut Canvas) {
+        let f = self.focus;
+        let btn = |focus: Focus| Button { focus: f == focus, ..Button::default() };
+        match &self.cal {
+            Cal::Off => {}
+            Cal::Ask { mics, pick, reason } => {
+                for (i, line) in wrap(ASK_TEXT, CAL_WIDTH).iter().enumerate() {
+                    c.text(16, CAL_TEXT_Y + 16 * i as i32, line);
+                }
+                c.text_in(CAL_MIC_LABEL, "Microphone:", Align::Left);
+                c.popup(CAL_MIC, &mic_label(mics, *pick), f == Focus::CalMic);
+                if let Some(hint) = ask_hint(mics, *pick, reason.as_deref()) {
+                    c.text_in(CAL_HINT, &hint, Align::Left);
+                }
+                c.button(CAL_CANCEL, "Cancel", btn(Focus::CalCancel));
+                c.button(CAL_START, "Start", Button { default: true, ..btn(Focus::CalStart) });
+            }
+            Cal::Starting { .. } => c.text_in(CAL_STEP, "Starting...", Align::Left),
+            Cal::Running { p, stopping } => {
+                c.text_in(CAL_STEP, &format!("Step {} of 5: {}", p.step, p.text), Align::Left);
+                c.bar(CAL_BAR, p.done);
+                let left = if *stopping { "Stopping...".to_string() } else { time_left(p.seconds_left) };
+                c.text_in(CAL_LEFT, &left, Align::Left);
+                if let Some(db) = finite(p.level) {
+                    c.text_in(CAL_LEVEL, &format!("Sound: {db:.0} dB above the room"), Align::Left);
+                }
+                let stop = Button { default: !stopping, disabled: *stopping, ..btn(Focus::CalStop) };
+                c.button(CAL_STOP, "Stop", stop);
+            }
+            Cal::Done { report, hear_old, page, .. } => {
+                c.text_in(CAL_CAPTION, "Noise: loudness alone. Cools by: degrees hotter without it.", Align::Left);
+                let head = columns(CAL_HEAD_Y);
+                c.text_in(head[0], "Fan", Align::Left);
+                c.text_in(head[1], "Noise", Align::Right);
+                c.text_in(head[2], "Cools by", Align::Left);
+                for (n, row) in report.rows.iter().take(CAL_ROWS).enumerate() {
+                    let [name, noise, cool] = columns(CAL_ROW_Y + 16 * n as i32);
+                    c.text_in(name, &row.name, Align::Left);
+                    c.text_in(noise, &noise_text(row.noise), Align::Right);
+                    let cooling =
+                        format!("CPU {}°  GPU {}°", temp_text(Some(row.cooling[0])), temp_text(Some(row.cooling[1])));
+                    c.text_in(cool, &cooling, Align::Left);
+                }
+                let [cpu, gpu] = report.check[0];
+                let [cpu_m, gpu_m] = report.check[1];
+                let check = format!(
+                    "Check: CPU {}° expected, {}° measured. GPU {}° / {}°.",
+                    temp_text(Some(cpu)),
+                    temp_text(Some(cpu_m)),
+                    temp_text(Some(gpu)),
+                    temp_text(Some(gpu_m))
+                );
+                c.text_in(CAL_CHECK, &check, Align::Left);
+                let lines = note_lines(&report.notes);
+                if lines.is_empty() {
+                    c.text_in(Rect::new(16, CAL_NOTE_Y, CAL_WIDTH, 16), "No problems found.", Align::Left);
+                }
+                for (k, line) in lines.iter().skip(page * NOTE_LINES).take(NOTE_LINES).enumerate() {
+                    c.text_in(Rect::new(16, CAL_NOTE_Y + 16 * k as i32, CAL_WIDTH, 16), line, Align::Left);
+                }
+                c.button(CAL_DISCARD, "Discard", btn(Focus::CalDiscard));
+                if lines.len() > NOTE_LINES {
+                    c.button(CAL_MORE, "More", btn(Focus::CalMore));
+                }
+                let compare = if *hear_old { "Hear new" } else { "Hear old" };
+                c.button(CAL_COMPARE, compare, btn(Focus::CalCompare));
+                c.button(CAL_USE, "Use", Button { default: true, ..btn(Focus::CalUse) });
+            }
+            Cal::Failed(text) => {
+                let lines = wrap(text, CAL_WIDTH);
+                for (i, line) in lines.iter().take(CAL_FAIL_LINES).enumerate() {
+                    c.text_in(Rect::new(16, CAL_TEXT_Y + 16 * i as i32, CAL_WIDTH, 16), line, Align::Left);
+                }
+                let after = CAL_TEXT_Y + 16 * (lines.len().min(CAL_FAIL_LINES) as i32 + 1);
+                c.text_in(Rect::new(16, after, CAL_WIDTH, 16), "The fans are back to normal.", Align::Left);
+                c.button(CAL_OK, "OK", Button { default: true, ..btn(Focus::CalOk) });
+            }
+        }
     }
 
     fn draw_list(&self, c: &mut Canvas) {
@@ -1598,6 +2056,81 @@ fn dotted(c: &mut Canvas, r: Rect) {
 }
 
 // ----- pure helpers --------------------------------------------------------------------------
+
+fn title_action(x: i32, y: i32) -> Action {
+    let close = Canvas::close_box(Rect::new(0, 0, WIDTH, TITLE_H)).inset(-2);
+    if close.contains(x, y) { Action::Close } else { Action::MoveWindow }
+}
+
+/// Name, noise and cooling rects of one line of the report table.
+fn columns(y: i32) -> [Rect; 3] {
+    [Rect::new(16, y, 176, 16), Rect::new(192, y, 88, 16), Rect::new(300, y, 196, 16)]
+}
+
+/// Greedy word wrap to `width` px. A word wider than a line is cut between characters.
+fn wrap(s: &str, width: i32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        let joined = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if text_width(&joined) <= width {
+            line = joined;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        for ch in word.chars() {
+            line.push(ch);
+            if text_width(&line) > width {
+                line.pop();
+                lines.push(std::mem::take(&mut line));
+                line.push(ch);
+            }
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// The notes of a report as lines, word-wrapped.
+fn note_lines(notes: &[String]) -> Vec<String> {
+    notes.iter().flat_map(|n| wrap(n, CAL_WIDTH)).collect()
+}
+
+fn short(name: &str) -> String {
+    name.chars().take(MAX_MIC).collect()
+}
+
+fn mic_label(mics: &[Mic], pick: Option<usize>) -> String {
+    pick.and_then(|i| mics.get(i)).map_or("No microphone".into(), |m| short(&m.name))
+}
+
+/// What the question says about the chosen microphone, or why none is usable.
+fn ask_hint(mics: &[Mic], pick: Option<usize>, reason: Option<&str>) -> Option<String> {
+    match pick.and_then(|i| mics.get(i)) {
+        Some(m) if !m.raw => Some("Windows may filter this microphone.".into()),
+        Some(_) => None,
+        None => reason.map(String::from),
+    }
+}
+
+fn time_left(seconds: f32) -> String {
+    match finite(Some(seconds)) {
+        Some(s) if s >= 60.0 => format!("About {:.0} min left", s / 60.0),
+        Some(_) => "Less than a minute left".into(),
+        None => "Time left unknown".into(),
+    }
+}
+
+fn noise_text(noise: Option<f32>) -> String {
+    match finite(noise) {
+        Some(db) => format!("{db:+.0} dB"),
+        None => "inaudible".into(),
+    }
+}
 
 fn finite(v: Option<f32>) -> Option<f32> {
     v.filter(|x| x.is_finite())
@@ -2306,9 +2839,6 @@ mod tests {
             Key::End,
         ];
         for step in 0..20_000 {
-            if step % 2_000 == 0 {
-                v.update(&pc());
-            }
             let ev = match next(6) {
                 0 => Input::Down(next(560) as i32 - 24, next(440) as i32 - 20),
                 1 => Input::Double(next(560) as i32 - 24, next(440) as i32 - 20),
@@ -2317,7 +2847,14 @@ mod tests {
                 4 => Input::Key(keys[next(keys.len() as u64) as usize]),
                 _ => Input::Char(char::from(32 + next(95) as u8)),
             };
-            let acts = v.input(ev);
+            let acts = if step % 2_000 == 0 {
+                v.update(&random_shared(&mut next))
+            } else if step % 700 == 0 {
+                v.mics(random_mics(&mut next));
+                vec![]
+            } else {
+                v.input(ev)
+            };
             for a in &acts {
                 if let Action::Apply(c) | Action::Save(c) = a
                     && !validated.contains(&**c)
@@ -2383,5 +2920,378 @@ mod tests {
         s.status.alerts.clear();
         v.update(&s);
         write_bmp("target/rpm-idle.bmp", &v.draw(), 2);
+
+        // Calibration: the question, a run, the report and a failure.
+        let mut v = view();
+        click(&mut v, 20, 363);
+        let built_in = Mic { raw: false, ..mic("Built-in microphone", true, None) };
+        v.mics(vec![built_in, mic("USB audio device", false, None)]);
+        write_bmp("target/rpm-cal-ask.bmp", &v.draw(), 2);
+        click(&mut v, CAL_START.x + 5, CAL_START.y + 5);
+        let run = Progress { step: 2, text: "Noise sweep".into(), done: 0.35, seconds_left: 690.0, level: Some(14.0) };
+        v.update(&shared_with(Some(Calibration::Running(run))));
+        write_bmp("target/rpm-cal-running.bmp", &v.draw(), 2);
+
+        let mut v = view();
+        let old = v.cfg.clone();
+        let rows = vec![
+            row("CPU Fan", Some(12.0), [3.0, 1.0]),
+            row("Front", Some(6.0), [2.0, 0.0]),
+            row("Rear", Some(3.5), [1.0, 0.0]),
+            row("Bottom 1", None, [0.0, 0.0]),
+            row("Bottom 2", None, [0.0, 0.0]),
+            row("GPU", Some(9.0), [0.0, 4.0]),
+        ];
+        let notes = [
+            "Hum at about 610 rpm on Front. Give it a lower minimum or leave it at a fixed speed.",
+            "Rear and Bottom 1 beat slightly between 800 and 900 rpm.",
+        ];
+        v.update(&shared_with(Some(Calibration::Done(report_with(new_config(&old), rows, &notes)))));
+        write_bmp("target/rpm-cal-done.bmp", &v.draw(), 2);
+
+        let mut v = view();
+        let reason = "The microphone clipped at 92 dB, so the noise readings cannot be trusted. Nothing was changed.";
+        v.update(&shared_with(Some(Calibration::Failed(reason.into()))));
+        write_bmp("target/rpm-cal-failed.bmp", &v.draw(), 2);
+    }
+
+    fn mic(name: &str, default: bool, refuse: Option<&str>) -> Mic {
+        Mic { id: format!("id-{name}"), name: name.into(), default, raw: true, refuse: refuse.map(String::from) }
+    }
+
+    fn model() -> Model {
+        let thermal = crate::model::Thermal {
+            room: 25.0,
+            c0: 1.0,
+            c: vec![],
+            a_cpu: 1.0,
+            b_cpu: 1.0,
+            w_gpu: 1.0,
+            a_gpu: 1.0,
+            b_gpu: 1.0,
+            cpu_fan: 0,
+            gpu_fan: 0,
+        };
+        Model { room_db: 30.0, fans: vec![], thermal }
+    }
+
+    fn row(name: &str, noise: Option<f32>, cooling: [f32; 2]) -> crate::calibrate::Row {
+        crate::calibrate::Row { id: name.into(), name: name.into(), noise, cooling }
+    }
+
+    fn report_with(config: Config, rows: Vec<crate::calibrate::Row>, notes: &[&str]) -> Arc<Report> {
+        let notes = notes.iter().map(|s| s.to_string()).collect();
+        Arc::new(Report { model: model(), config, rows, check: [[74.0, 66.0], [75.0, 67.0]], notes })
+    }
+
+    /// What a calibration would store: one ceiling changed, so it differs from `old`.
+    fn new_config(old: &Config) -> Config {
+        let mut c = old.clone();
+        c.profiles[1].cpu_ceiling = 62.0;
+        c
+    }
+
+    fn progress(step: u8, done: f32, seconds_left: f32) -> Progress {
+        Progress { step, text: "Noise sweep".into(), done, seconds_left, level: Some(14.0) }
+    }
+
+    fn shared_with(c: Option<Calibration>) -> Shared {
+        Shared { calibration: c, ..pc() }
+    }
+
+    /// A random calibration state: none, progress with odd numbers, a report or a failure.
+    fn random_shared(next: &mut impl FnMut(u64) -> u64) -> Shared {
+        let odd = [f32::NAN, f32::INFINITY, -1.0, 1e30, 0.5, 14.0];
+        let c = match next(4) {
+            0 => None,
+            1 => {
+                let text = "long name ".repeat(next(30) as usize);
+                let (done, seconds_left) = (odd[next(6) as usize], odd[next(6) as usize]);
+                let level = (next(2) == 0).then(|| odd[next(6) as usize]);
+                Some(Calibration::Running(Progress { step: next(7) as u8, text, done, seconds_left, level }))
+            }
+            2 => {
+                let notes: Vec<String> = (0..next(4)).map(|_| "word ".repeat(next(80) as usize)).collect();
+                let rows = (0..next(8))
+                    .map(|_| row("fan", Some(odd[next(6) as usize]), [odd[next(6) as usize], 2.0]))
+                    .collect();
+                let notes: Vec<&str> = notes.iter().map(String::as_str).collect();
+                Some(Calibration::Done(report_with(Config::default(), rows, &notes)))
+            }
+            _ => Some(Calibration::Failed("clipped ".repeat(next(40) as usize))),
+        };
+        Shared { calibration: c, ..pc() }
+    }
+
+    fn random_mics(next: &mut impl FnMut(u64) -> u64) -> Vec<Mic> {
+        (0..next(4))
+            .map(|i| {
+                let refuse = (next(3) == 0).then(|| "Virtual device".to_string());
+                Mic {
+                    id: format!("m{i}"),
+                    name: "Microphone ".repeat(next(9) as usize),
+                    default: next(2) == 0,
+                    raw: next(2) == 0,
+                    refuse,
+                }
+            })
+            .collect()
+    }
+
+    /// Clicks Calibrate, answers with one microphone and clicks Start. Returns the actions of Start.
+    fn ask_and_start(v: &mut View) -> Vec<Action> {
+        click(v, 20, 363);
+        v.mics(vec![mic("Desk", true, None)]);
+        click(v, CAL_START.x + 5, CAL_START.y + 5)
+    }
+
+    #[test]
+    fn calibrate_asks_and_starts_by_mouse() {
+        let mut v = view();
+        assert_eq!(click(&mut v, 20, 363), vec![Action::ListMics]);
+        v.mics(vec![
+            mic("Desk", false, None),
+            mic("Headset", true, None),
+            mic("Virtual", false, Some("Virtual device")),
+        ]);
+        let Cal::Ask { mics, pick, reason } = v.cal.clone() else { panic!("{:?}", v.cal) };
+        assert_eq!(mics.len(), 2, "the refused microphone is left out");
+        assert_eq!(mics[pick.unwrap()].name, "Headset", "the default is preselected");
+        assert!(reason.is_none());
+        assert_eq!(click(&mut v, CAL_START.x + 5, CAL_START.y + 5), vec![Action::Calibrate(Some("id-Headset".into()))]);
+        assert!(matches!(v.cal, Cal::Starting { ticks: 0 }));
+        let _ = v.draw();
+    }
+
+    #[test]
+    fn calibrate_by_keyboard() {
+        let mut v = view();
+        v.focus = Focus::Calibrate;
+        assert_eq!(key(&mut v, Key::Enter), vec![Action::ListMics]);
+        v.mics(vec![mic("Desk", true, None)]);
+        assert_eq!(v.focus, Focus::CalStart, "Start is the default button");
+        assert!(key(&mut v, Key::Enter).is_empty(), "the key that opened the question starts nothing");
+        v.update(&pc());
+        assert_eq!(key(&mut v, Key::Tab), vec![]);
+        assert_eq!(v.focus, Focus::CalMic);
+        key(&mut v, Key::Tab);
+        assert_eq!(v.focus, Focus::CalCancel);
+        assert_eq!(key(&mut v, Key::Enter), vec![], "Cancel only goes back");
+        assert!(!v.cal_active());
+        assert_eq!(v.focus, Focus::Calibrate);
+        // Again, and start with Enter on the default button.
+        v.focus = Focus::Calibrate;
+        key(&mut v, Key::Enter);
+        v.mics(vec![mic("Desk", true, None)]);
+        v.update(&pc());
+        assert_eq!(key(&mut v, Key::Enter), vec![Action::Calibrate(Some("id-Desk".into()))]);
+    }
+
+    #[test]
+    fn start_waits_then_runs_then_stops() {
+        let mut v = view();
+        ask_and_start(&mut v);
+        for _ in 0..9 {
+            v.update(&pc());
+            assert!(matches!(v.cal, Cal::Starting { .. }), "still waiting");
+        }
+        v.update(&pc());
+        assert!(!v.cal_active(), "gives up after ten updates");
+        assert_eq!(v.message.as_deref(), Some("Calibration did not start."));
+
+        ask_and_start(&mut v);
+        v.update(&pc());
+        v.update(&pc());
+        v.update(&shared_with(Some(Calibration::Running(progress(2, 0.4, 700.0)))));
+        assert!(matches!(v.cal, Cal::Running { stopping: false, .. }));
+        assert_eq!(v.focus, Focus::CalStop);
+        let _ = v.draw();
+        // Progress goes on; Escape stops once, then the button is disabled.
+        v.update(&shared_with(Some(Calibration::Running(progress(2, 0.5, 30.0)))));
+        assert_eq!(key(&mut v, Key::Escape), vec![Action::StopCalibration]);
+        assert!(click(&mut v, CAL_STOP.x + 5, CAL_STOP.y + 5).is_empty());
+        assert!(key(&mut v, Key::Escape).is_empty());
+        assert!(matches!(v.cal, Cal::Running { stopping: true, .. }));
+        let _ = v.draw();
+        // The end of the run comes as no result: back to the main window.
+        v.update(&pc());
+        assert!(!v.cal_active());
+    }
+
+    #[test]
+    fn stop_by_mouse() {
+        let mut v = view();
+        ask_and_start(&mut v);
+        v.update(&shared_with(Some(Calibration::Running(progress(1, 0.1, 800.0)))));
+        assert_eq!(click(&mut v, CAL_STOP.x + 5, CAL_STOP.y + 5), vec![Action::StopCalibration]);
+    }
+
+    #[test]
+    fn reopened_window_shows_the_running_calibration() {
+        let mut v = view();
+        v.update(&shared_with(Some(Calibration::Running(progress(3, 0.2, 500.0)))));
+        assert!(matches!(v.cal, Cal::Running { .. }));
+        assert_eq!(v.focus, Focus::CalStop);
+    }
+
+    #[test]
+    fn microphone_popup_and_filtered_hint() {
+        let mut v = view();
+        click(&mut v, 20, 363);
+        let raw_off = Mic { raw: false, ..mic("Desk", true, None) };
+        v.mics(vec![raw_off, mic("Headset", false, None)]);
+        let Cal::Ask { mics, pick, reason } = v.cal.clone() else { panic!() };
+        assert_eq!(ask_hint(&mics, pick, reason.as_deref()).as_deref(), Some("Windows may filter this microphone."));
+        // Open the popup with the mouse, pick the headset.
+        click(&mut v, CAL_MIC.x + 5, CAL_MIC.y + 5);
+        let menu = v.menu.clone().unwrap();
+        let k = menu.items.iter().position(|i| i.0 == "Headset").unwrap();
+        click(&mut v, menu.rect.x + 10, menu.rect.y + 1 + 18 * k as i32 + 9);
+        assert!(v.menu.is_none());
+        assert!(matches!(v.cal, Cal::Ask { pick: Some(1), .. }));
+        assert_eq!(click(&mut v, CAL_START.x + 5, CAL_START.y + 5), vec![Action::Calibrate(Some("id-Headset".into()))]);
+    }
+
+    #[test]
+    fn refused_and_missing_microphones() {
+        let mut v = view();
+        click(&mut v, 20, 363);
+        let bt = mic("Bluetooth", true, Some("Bluetooth headsets are not used."));
+        v.mics(vec![bt, mic("Virtual Cable", false, Some("Virtual device"))]);
+        let Cal::Ask { mics, pick, reason } = v.cal.clone() else { panic!() };
+        assert!(mics.is_empty());
+        assert_eq!(pick, None);
+        assert_eq!(ask_hint(&mics, pick, reason.as_deref()).as_deref(), Some("Bluetooth headsets are not used."));
+        // Without a microphone the calibration still runs, without sound.
+        assert_eq!(click(&mut v, CAL_START.x + 5, CAL_START.y + 5), vec![Action::Calibrate(None)]);
+    }
+
+    #[test]
+    fn unsaved_changes_block_calibrate() {
+        let mut v = view();
+        select_row(&mut v, "ite/0");
+        v.focus = Focus::Curve;
+        key(&mut v, Key::Up);
+        assert!(v.dirty());
+        assert!(click(&mut v, 20, 363).is_empty());
+        assert_eq!(v.message.as_deref(), Some("Save or revert your changes first."));
+        assert!(!v.cal_active());
+    }
+
+    #[test]
+    fn report_compare_twice_then_use() {
+        let mut v = view();
+        let old = v.cfg.clone();
+        let new = new_config(&old);
+        let rows = vec![row("CPU Fan", Some(12.0), [3.0, 1.0]), row("Rear", None, [0.0, 0.0])];
+        let r = report_with(new.clone(), rows, &["Hum at 610 rpm."]);
+        let shown = Some(Calibration::Done(r.clone()));
+        let acts = v.update(&shared_with(shown.clone()));
+        assert_eq!(acts, vec![Action::Apply(Box::new(new.clone()))], "the new settings apply once, when it opens");
+        assert_eq!(v.cfg, new);
+        assert!(v.update(&shared_with(shown.clone())).is_empty());
+        // Compare starts with "Hear old", then back to the new settings.
+        assert_eq!(click(&mut v, CAL_COMPARE.x + 5, CAL_COMPARE.y + 5), vec![Action::Apply(Box::new(old.clone()))]);
+        assert!(matches!(v.cal, Cal::Done { hear_old: true, .. }));
+        assert_eq!(click(&mut v, CAL_COMPARE.x + 5, CAL_COMPARE.y + 5), vec![Action::Apply(Box::new(new.clone()))]);
+        assert!(matches!(v.cal, Cal::Done { hear_old: false, .. }));
+        assert_eq!(click(&mut v, CAL_USE.x + 5, CAL_USE.y + 5), vec![Action::Use(r)]);
+        assert_eq!(v.cfg, new);
+        assert!(!v.cal_active());
+    }
+
+    #[test]
+    fn report_by_keyboard() {
+        let mut v = view();
+        let old = v.cfg.clone();
+        let r = report_with(new_config(&old), vec![], &["One note."]);
+        v.update(&shared_with(Some(Calibration::Done(r.clone()))));
+        v.update(&shared_with(Some(Calibration::Done(r.clone()))));
+        assert_eq!(v.focus, Focus::CalUse, "Use is the default");
+        key(&mut v, Key::Tab);
+        assert_eq!(v.focus, Focus::CalDiscard, "Tab wraps around");
+        key(&mut v, Key::Tab);
+        assert_eq!(key(&mut v, Key::Space), vec![Action::Apply(Box::new(old))]);
+        assert_eq!(key(&mut v, Key::Enter), vec![Action::Apply(Box::new(r.config.clone()))]);
+        key(&mut v, Key::Tab);
+        assert_eq!(key(&mut v, Key::Enter), vec![Action::Use(r)]);
+    }
+
+    #[test]
+    fn discard_gives_the_old_config_back() {
+        let mut v = view();
+        let old = v.cfg.clone();
+        let old_model = v.model.clone();
+        let r = report_with(new_config(&old), vec![], &[]);
+        v.update(&shared_with(Some(Calibration::Done(r.clone()))));
+        v.update(&shared_with(Some(Calibration::Done(r.clone()))));
+        assert_eq!(key(&mut v, Key::Escape), vec![Action::Apply(Box::new(old.clone())), Action::DismissCalibration]);
+        assert_eq!(v.cfg, old);
+        assert_eq!(v.model, old_model);
+        assert!(!v.cal_active());
+        // Shared still has the result: it must not come back. Once Shared has none, a new one shows.
+        assert!(v.update(&shared_with(Some(Calibration::Done(r.clone())))).is_empty());
+        assert!(!v.cal_active());
+        v.update(&pc());
+        v.update(&shared_with(Some(Calibration::Done(r))));
+        assert!(v.cal_active());
+    }
+
+    #[test]
+    fn failed_ok_by_keyboard_and_mouse() {
+        let mut v = view();
+        let failed = shared_with(Some(Calibration::Failed("The microphone clipped.".into())));
+        v.update(&failed);
+        assert!(matches!(v.cal, Cal::Failed(_)));
+        assert!(key(&mut v, Key::Enter).is_empty(), "ignored right after the change");
+        v.update(&pc());
+        assert_eq!(key(&mut v, Key::Enter), vec![Action::DismissCalibration]);
+        assert!(!v.cal_active());
+        v.update(&pc());
+        v.update(&failed);
+        assert_eq!(click(&mut v, CAL_OK.x + 5, CAL_OK.y + 5), vec![Action::DismissCalibration]);
+        assert!(!v.cal_active());
+    }
+
+    #[test]
+    fn long_text_and_nan_stay_inside() {
+        let long = "x".repeat(400);
+        let words = "word ".repeat(300);
+        let notes = [long.as_str(), words.as_str(), "é°… ×"];
+        let rows: Vec<_> = (0..9).map(|i| row(&long, Some(f32::NAN), [f32::NAN, i as f32 * 1e30])).collect();
+        let r = report_with(Config::default(), rows, &notes);
+        let mut v = view();
+        v.update(&shared_with(Some(Calibration::Done(r.clone()))));
+        let _ = v.draw();
+        for _ in 0..5 {
+            v.update(&shared_with(Some(Calibration::Done(r.clone()))));
+            v.focus = Focus::CalMore;
+            key(&mut v, Key::Space);
+            let _ = v.draw();
+        }
+        let nan =
+            Progress { step: 9, text: long.clone(), done: f32::NAN, seconds_left: f32::NAN, level: Some(f32::NAN) };
+        let mut v = view();
+        v.update(&shared_with(Some(Calibration::Running(nan))));
+        let _ = v.draw();
+        let mut v = view();
+        v.update(&shared_with(Some(Calibration::Failed(words.clone()))));
+        let _ = v.draw();
+        let mut v = view();
+        click(&mut v, 20, 363);
+        v.mics(vec![mic(&long, true, None)]);
+        click(&mut v, CAL_MIC.x + 5, CAL_MIC.y + 5);
+        let _ = v.draw();
+    }
+
+    #[test]
+    fn wrap_keeps_lines_inside_their_width() {
+        for line in wrap(&"Long words and short ones, ".repeat(40), CAL_WIDTH) {
+            assert!(text_width(&line) <= CAL_WIDTH, "{line:?}");
+        }
+        for line in wrap(&"x".repeat(300), 100) {
+            assert!(text_width(&line) <= 100, "{line:?}");
+        }
+        assert_eq!(wrap("", 100), vec![String::new()]);
     }
 }
