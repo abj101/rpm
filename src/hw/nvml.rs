@@ -39,6 +39,8 @@ pub struct Nvml {
     policy: GetU32At,
     /// Missing on older drivers.
     rpm: Option<GetRpm>,
+    /// Milliwatts. Missing on some cards.
+    power: Option<GetU32>,
     /// All three or nothing: a fan we cannot hand back must never be taken.
     write: Option<(SetAt, Auto, Range)>,
 }
@@ -83,6 +85,7 @@ impl Nvml {
                 target: sym(lib, c"nvmlDeviceGetTargetFanSpeed")?,
                 policy: sym(lib, c"nvmlDeviceGetFanControlPolicy_v2")?,
                 rpm: sym(lib, c"nvmlDeviceGetFanSpeedRPM").ok(),
+                power: sym(lib, c"nvmlDeviceGetPowerUsage").ok(),
                 write: sym(lib, c"nvmlDeviceSetFanSpeed_v2")
                     .and_then(|set| Ok((set, sym(lib, c"nvmlDeviceSetDefaultFanSpeed_v2")?)))
                     .and_then(|(set, auto)| Ok((set, auto, sym(lib, c"nvmlDeviceGetMinMaxFanSpeed")?)))
@@ -123,6 +126,10 @@ impl Nvml {
                 let mut v = 0;
                 (unsafe { f(gpu.dev, i, &mut v) } == 0).then_some(v)
             };
+            let mut mw = 0;
+            if s.gpu_watts.is_none() && self.power.is_some_and(|f| unsafe { f(gpu.dev, &mut mw) } == 0) {
+                s.gpu_watts = Some(mw as f32 / 1000.0);
+            }
             s.temps.push(Temp {
                 id: format!("nvml{g}"),
                 name: gpu.name.clone(),

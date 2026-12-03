@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod calibrate;
 mod config;
 mod control;
 mod dsp;
@@ -63,6 +64,7 @@ fn probe(path: &str) -> std::io::Result<()> {
             let _ = writeln!(out, "{i}\tfan\t{}\t{}\t{}\t{:?}\t{duty}", f.id, f.name, v(f.rpm), f.mode);
         }
         let _ = writeln!(out, "{i}\tpower\tcpu\tCPU package\t{}", v(s.cpu_watts));
+        let _ = writeln!(out, "{i}\tpower\tgpu\tGPU board\t{}", v(s.gpu_watts));
         std::thread::sleep(Duration::from_secs(1));
     }
     std::fs::write(path, out)

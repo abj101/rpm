@@ -134,7 +134,7 @@ impl Config {
         write().map_err(|e| e.to_string())
     }
 
-    fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), String> {
         // `contains` is false for NaN, so NaN is rejected everywhere.
         let pct = |v: f32, what: &str| ok((0.0..=100.0).contains(&v), || format!("{what}: {v} is not 0-100%"));
         ok(self.version == 1, || format!("unknown config version {}", self.version))?;
@@ -161,7 +161,7 @@ impl Config {
     }
 }
 
-fn check_drive(p: &Profile, d: &Drive) -> Result<(), String> {
+pub fn check_drive(p: &Profile, d: &Drive) -> Result<(), String> {
     let pct = |v: &f32| ok((0.0..=100.0).contains(v), || format!("{v} is not 0-100%"));
     match d {
         Drive::Firmware => Ok(()),

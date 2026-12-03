@@ -47,6 +47,8 @@ pub struct Snapshot {
     pub temps: Vec<Temp>,
     pub fans: Vec<Fan>,
     pub cpu_watts: Option<f32>,
+    /// Of the first graphics card that reports it.
+    pub gpu_watts: Option<f32>,
 }
 
 /// Call everything from one thread. Fans go back to the firmware when the value is dropped.

@@ -439,7 +439,7 @@ impl Sim {
 
 impl Hw for Sim {
     fn read(&mut self) -> Snapshot {
-        let mut s = Snapshot { cpu_watts: Some(self.cpu_w), ..Snapshot::default() };
+        let mut s = Snapshot { cpu_watts: Some(self.cpu_w), gpu_watts: Some(self.gpu_w), ..Snapshot::default() };
         for (i, &(id, name)) in SENSORS.iter().enumerate() {
             s.temps.push(Temp { id: id.into(), name: name.into(), celsius: self.reading(i) });
         }
