@@ -1,6 +1,7 @@
 //! NVIDIA GPU temperature and fans through the driver's own nvml.dll.
 
 use super::{Fan, Mode, Res, Snapshot, Temp};
+use crate::limits;
 use std::{
     ffi::{CStr, c_char, c_void},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -42,12 +43,15 @@ struct FanSpeedInfo {
     fan: u32,
     speed: u32,
 }
+/// `NVML_TEMPERATURE_THRESHOLD_GPU_MAX`: above this the card lowers its clocks.
+const THRESHOLD_GPU_MAX: u32 = 3;
 const FAN_SPEED_V1: u32 = size_of::<FanSpeedInfo>() as u32 | 1 << 24;
 
 struct Gpu {
     dev: Dev,
     name: String,
     fans: u32,
+    limit: f32,
 }
 
 pub struct Nvml {
@@ -84,6 +88,7 @@ impl Nvml {
             let handle: unsafe extern "C" fn(u32, *mut Dev) -> i32 = sym(lib, c"nvmlDeviceGetHandleByIndex_v2")?;
             let get_name: unsafe extern "C" fn(Dev, *mut c_char, u32) -> i32 = sym(lib, c"nvmlDeviceGetName")?;
             let num_fans: GetU32 = sym(lib, c"nvmlDeviceGetNumFans")?;
+            let threshold: Option<GetU32At> = sym(lib, c"nvmlDeviceGetTemperatureThreshold").ok();
             check(init(), "nvmlInit")?;
             let mut n = 0;
             check(count(&mut n), "nvmlDeviceGetCount")?;
@@ -97,7 +102,10 @@ impl Nvml {
                 if num_fans(dev, &mut fans) != 0 {
                     fans = 0; // passively cooled
                 }
-                gpus.push(Gpu { dev, name: CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned(), fans });
+                let name = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
+                let mut t = 0;
+                let own = threshold.is_some_and(|f| f(dev, THRESHOLD_GPU_MAX, &mut t) == 0).then_some(t as f32);
+                gpus.push(Gpu { dev, limit: limits::gpu(&name, own), name, fans });
             }
             Ok(Self {
                 gpus,
@@ -156,6 +164,7 @@ impl Nvml {
     }
 
     pub fn read(&self, s: &mut Snapshot) {
+        s.gpu_limit = self.gpus.first().map(|g| g.limit);
         for (g, gpu) in self.gpus.iter().enumerate() {
             let get = |f: GetU32At, i: u32| {
                 let mut v = 0;
@@ -220,7 +229,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(500));
             let mut s = Snapshot::default();
             n.read(&mut s);
-            println!("{:?} W at {:?} C", s.gpu_watts, s.temps[0].celsius);
+            println!("{:?} W at {:?} C, limit {:?} C", s.gpu_watts, s.temps[0].celsius, s.gpu_limit);
         }
     }
 

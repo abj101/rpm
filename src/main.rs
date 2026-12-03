@@ -10,6 +10,7 @@ mod dsp;
 mod fan_test;
 mod gpu_test;
 mod hw;
+mod limits;
 mod load;
 mod model;
 mod optimize;

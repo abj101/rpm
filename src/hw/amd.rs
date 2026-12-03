@@ -7,31 +7,47 @@
 //! AMD Zen temperature and package power, read-only.
 
 use super::{Res, Snapshot, Temp, pawnio::*};
-use std::time::Instant;
+use crate::limits;
+use std::{arch::x86_64::__cpuid, time::Instant};
 
 pub struct Cpu {
     io: Module,
     bus: BusLock,
     joules_per_tick: f64,
     last: Option<(Instant, u32)>,
+    limit: f32,
 }
 
 impl Cpu {
     pub fn open() -> Res<Self> {
         let io = Module::load(include_bytes!("../../modules/AMDFamily17.bin"))?;
         let unit = msr(&io, 0xC001_0299)?;
-        Ok(Self { io, bus: BusLock::new(PCI)?, joules_per_tick: 0.5f64.powi((unit >> 8 & 0x1F) as i32), last: None })
+        Ok(Self {
+            io,
+            bus: BusLock::new(PCI)?,
+            joules_per_tick: 0.5f64.powi((unit >> 8 & 0x1F) as i32),
+            last: None,
+            limit: limits::cpu(&name()),
+        })
     }
 
     pub fn read(&mut self, s: &mut Snapshot) {
         let raw = self.bus.lock().and_then(|_g| self.io.call::<1>("ioctl_read_smn", &[0x0005_9800]));
         s.temps.push(Temp { id: "cpu".into(), name: "CPU".into(), celsius: raw.ok().and_then(|r| tctl(r[0] as u32)) });
+        s.cpu_limit = Some(self.limit);
         let now = msr(&self.io, 0xC001_029B).ok().map(|e| (Instant::now(), e as u32));
         if let (Some((t0, e0)), Some((t1, e1))) = (self.last, now) {
             s.cpu_watts = watts(e0, e1, (t1 - t0).as_secs_f64(), self.joules_per_tick);
         }
         self.last = now;
     }
+}
+
+/// For example "AMD Ryzen 5 7600 6-Core Processor". Every Zen CPU has these three CPUID leaves.
+fn name() -> String {
+    let regs = (0x8000_0002..=0x8000_0004).map(__cpuid).flat_map(|r| [r.eax, r.ebx, r.ecx, r.edx]);
+    let bytes: Vec<u8> = regs.flat_map(u32::to_le_bytes).take_while(|b| *b != 0).collect();
+    String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
 fn msr(io: &Module, r: u64) -> Res<u64> {
@@ -55,6 +71,13 @@ fn watts(e0: u32, e1: u32, secs: f64, unit: f64) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test names_this_cpu -- --nocapture` shows the limit for this PC.
+    #[test]
+    fn names_this_cpu() {
+        println!("{:?}: {} C", name(), limits::cpu(&name()));
+        assert!(!name().is_empty());
+    }
 
     #[test]
     fn decodes_tctl() {

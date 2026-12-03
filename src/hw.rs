@@ -7,7 +7,7 @@ mod pawnio;
 pub mod sim;
 
 use crate::{
-    shell,
+    limits, shell,
     watchdog::{self, Taken, Watchdog},
 };
 use std::{
@@ -54,6 +54,20 @@ pub struct Snapshot {
     pub cpu_watts: Option<f32>,
     /// Of the first graphics card that reports it.
     pub gpu_watts: Option<f32>,
+    /// Limits of this CPU and of the first graphics card, from `limits`. `None` if the model is unknown.
+    pub cpu_limit: Option<f32>,
+    pub gpu_limit: Option<f32>,
+}
+
+impl Snapshot {
+    /// The highest temperature rpm allows on this sensor.
+    pub fn limit(&self, id: &str) -> f32 {
+        match id {
+            "cpu" => self.cpu_limit.unwrap_or(limits::CPU),
+            "nvml0" => self.gpu_limit.unwrap_or(limits::GPU),
+            _ => limits::VRM,
+        }
+    }
 }
 
 /// Call everything from one thread. Fans go back to the firmware when the value is dropped.

@@ -5,6 +5,7 @@ use crate::{
     config::{Config, Drive, FanCfg, Role},
     dsp,
     hw::{Fan, Hw, Mode, Res, Snapshot, sim::Sim},
+    limits,
     load::Load,
     model::{self, FanModel, Model, NoiseLaw, Run, Thermal},
     optimize,
@@ -266,8 +267,8 @@ impl Rig for LiveRig<'_> {
 type R<T> = Result<T, Stop>;
 
 const TICK_S: f32 = 0.5;
-/// Abort limits: sensor id, label, celsius. A reading at or above the limit stops the run.
-const LIMITS: [(&str, &str, f32); 3] = [("cpu", "CPU", 90.0), ("nvml0", "GPU", 83.0), ("ite/temp4", "VRM", 100.0)];
+/// Sensors with an abort limit, and their labels. A reading at or above `Snapshot::limit` stops the run.
+const LIMITS: [(&str, &str); 3] = [("cpu", "CPU"), ("nvml0", "GPU"), ("ite/temp4", "VRM")];
 /// A limit sensor without a reading for this long stops the run.
 const SENSOR_LOST_S: f32 = 2.0;
 /// A fan that should turn but reads 0 RPM this long is stalled.
@@ -291,9 +292,8 @@ const RAMP_S: f32 = 12.0;
 /// Length of the steps in seconds, for the progress bar: everything but the noise sweep, and the sweep per group.
 const FIXED_S: f32 = 860.0;
 const GROUP_S: f32 = 85.0;
-/// A cooling run stops early here and is repeated with less heat or more air. Below the limits that abort.
-const HOT_CPU_C: f32 = 87.0;
-const HOT_GPU_C: f32 = 80.0;
+/// This far below the limits that abort, a cooling run stops early and is repeated with less heat or more air.
+const HOT_MARGIN_C: f32 = 3.0;
 const LEAST_SHARE: f32 = 0.25;
 /// Lowest duty for CPU, pump and unknown fans, and for the GPU, which the card refuses below.
 const FLOOR_PCT: f32 = 20.0;
@@ -469,7 +469,8 @@ impl<'a, 'b> Cal<'a, 'b> {
     }
 
     fn check(&mut self, s: &Snapshot) -> R<()> {
-        for (id, label, limit) in LIMITS {
+        for (id, label) in LIMITS {
+            let limit = s.limit(id);
             if !self.sensors.contains(&id) {
                 continue;
             }
@@ -1002,8 +1003,7 @@ impl Cal<'_, '_> {
         }
         let t0 = self.now;
         while self.now - t0 < COOL_MAX_S
-            && (temp(&self.snap, "cpu").is_none_or(|t| t > HOT_CPU_C - 7.0)
-                || temp(&self.snap, "nvml0").is_none_or(|t| t > HOT_GPU_C - 7.0))
+            && ["cpu", "nvml0"].iter().any(|id| temp(&self.snap, id).is_none_or(|t| t > self.snap.limit(id) - 10.0))
         {
             self.tick()?;
         }
@@ -1024,11 +1024,12 @@ impl Cal<'_, '_> {
             self.tick()?;
             let t = self.now - t0;
             let temps = [temp(&self.snap, "cpu"), temp(&self.snap, "nvml0")];
-            if temps[0].is_some_and(|c| c >= HOT_CPU_C) && self.share > LEAST_SHARE {
+            let hot = ["cpu", "nvml0"].map(|id| self.snap.limit(id) - HOT_MARGIN_C);
+            if temps[0].is_some_and(|c| c >= hot[0]) && self.share > LEAST_SHARE {
                 self.share = (self.share - 0.25).max(LEAST_SHARE);
                 return Ok(None);
             }
-            if temps[1].is_some_and(|c| c >= HOT_GPU_C) && self.gpu_low < 85.0 {
+            if temps[1].is_some_and(|c| c >= hot[1]) && self.gpu_low < 85.0 {
                 self.gpu_low += 15.0;
                 return Ok(None);
             }
@@ -1294,6 +1295,11 @@ fn plan(c: &mut Cal, cfg: &Config) -> R<Report> {
     }
     c.sensors =
         ["cpu", "nvml0", "ite/temp4"].into_iter().filter(|id| c.snap.temps.iter().any(|t| t.id == *id)).collect();
+    let mut cfg = cfg.clone();
+    if limits::fit(&mut cfg, &c.snap) {
+        c.note("The temperature ceilings of the profiles were lowered to suit this CPU and graphics card.");
+    }
+    let cfg = &cfg;
     c.say(1, "Checking the fans");
     let mut units = c.preflight(cfg)?;
     let mut room = c.mic_check(&units)?;

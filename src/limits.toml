@@ -1,0 +1,132 @@
+# Highest temperature in Celsius that the makers publish, by model. rpm derives its targets from this, see limits.rs.
+# CPU: AMD's "Max. Operating Temperature (Tjmax)". GPU: NVIDIA's "Maximum GPU Temperature".
+# A model must match whole words of the name that the chip reports; the longest match wins.
+# Only models with a source are listed. Others get the cautious values in limits.rs. Collected 2026-12-03.
+# Intel CPUs and AMD or Intel graphics cards are missing because rpm cannot read their sensors.
+
+# --- AMD Ryzen -------------------------------------------------------------------------------------------------
+
+[[cpu]]
+max = 95
+models = ["7500", "7600", "7600X", "7700"]
+source = "https://www.amd.com/en/products/processors/desktops/ryzen/7000-series/amd-ryzen-5-7600x.html and the other models' pages"
+
+[[cpu]]
+max = 95
+models = ["7700X", "7900", "7900X", "7950X"]
+source = "https://wccftech.com/amd-ryzen-7000-x3d-cpus-have-a-6c-lower-tjmax-of-89c-versus-the-95c-on-non-3d-v-cache-skus/ (not AMD itself)"
+
+[[cpu]]
+max = 89
+models = ["7600X3D", "7700X3D", "7800X3D", "7900X3D", "7950X3D"]
+source = "https://www.amd.com/en/products/processors/desktops/ryzen/7000-series/amd-ryzen-7-7800x3d.html and the other models' pages"
+
+[[cpu]]
+max = 95
+models = ["9600X", "9700X", "9900X", "9950X", "9800X3D", "9900X3D", "9950X3D", "9950X3D2"]
+source = "https://www.amd.com/en/products/processors/desktops/ryzen/9000-series/amd-ryzen-7-9800x3d.html and the other models' pages"
+
+[[cpu]]
+max = 95
+models = ["8500G", "8600G", "8700G"]
+source = "https://www.amd.com/en/products/processors/desktops/ryzen/8000-series/amd-ryzen-7-8700g.html; 8500G: https://www.techpowerup.com/cpu-specs/ryzen-5-8500g.c3436"
+
+[[cpu]]
+max = 90
+models = ["5600", "5700X", "5800X", "5800XT", "5900X", "5900XT", "5950X", "5500X3D", "5700X3D", "5800X3D"]
+source = "https://www.amd.com/en/products/processors/desktops/ryzen/5000-series/amd-ryzen-7-5800x3d.html and the other models' pages"
+
+[[cpu]]
+max = 90
+models = ["5600X3D"]
+source = "https://www.techpowerup.com/cpu-specs/ryzen-5-5600x3d.c3252 (not AMD itself)"
+
+[[cpu]]
+max = 95
+models = ["5600X", "5600XT", "5700", "5700G"]
+source = "https://www.amd.com/en/products/processors/desktops/ryzen/5000-series/amd-ryzen-5-5600x.html and the other models' pages"
+
+[[cpu]]
+max = 95
+models = ["3600", "3700X", "3900", "3900X", "3900XT", "3960X", "3990X"]
+source = "https://www.amd.com/en/support/downloads/drivers.html/processors/ryzen/ryzen-3000-series/amd-ryzen-9-3900x.html and the other models' pages"
+
+[[cpu]]
+max = 95
+models = ["2600", "2600X", "2700"]
+source = "https://www.amd.com/en/support/downloads/drivers.html/processors/ryzen/ryzen-2000-series/amd-ryzen-5-2600x.html and the other models' pages"
+
+# AMD publishes 85 for this one, but its sensor reads 10 too high, and rpm compares with what the sensor reads.
+[[cpu]]
+max = 95
+models = ["2700X"]
+source = "https://www.amd.com/en/support/downloads/drivers.html/processors/ryzen/ryzen-2000-series/amd-ryzen-7-2700x.html; offset: https://lore.kernel.org/r/1524658954-5673-1-git-send-email-linux@roeck-us.net"
+
+# --- NVIDIA GeForce --------------------------------------------------------------------------------------------
+
+[[gpu]]
+max = 90
+models = ["RTX 5090"]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5090/"
+
+[[gpu]]
+max = 88
+models = ["RTX 5080", "RTX 5070 Ti"]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5080/ and rtx-5070-family/"
+
+[[gpu]]
+max = 85
+models = ["RTX 5070"]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5070-family/"
+
+[[gpu]]
+max = 89
+models = ["RTX 5060"]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5060-family/"
+
+[[gpu]]
+max = 87
+models = ["RTX 5060 Ti", "RTX 5050"]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5060-family/ and rtx-5050/"
+
+[[gpu]]
+max = 90
+models = [
+  "RTX 4090", "RTX 4080 SUPER", "RTX 4080", "RTX 4070 Ti SUPER", "RTX 4070 Ti", "RTX 4070 SUPER", "RTX 4070",
+  "RTX 4060 Ti", "RTX 4060",
+]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/compare/"
+
+[[gpu]]
+max = 92
+models = ["RTX 3090 Ti"]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/compare/"
+
+[[gpu]]
+max = 93
+models = [
+  "RTX 3090", "RTX 3080 Ti", "RTX 3080", "RTX 3070 Ti", "RTX 3070", "RTX 3060 Ti", "RTX 3060", "RTX 3050",
+  "GTX 1660 SUPER",
+]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/compare/"
+
+[[gpu]]
+max = 89
+models = ["RTX 2080 Ti", "RTX 2080 SUPER", "RTX 2070", "RTX 2060 SUPER"]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/compare/"
+
+[[gpu]]
+max = 88
+models = ["RTX 2080", "RTX 2070 SUPER", "RTX 2060"]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/compare/"
+
+[[gpu]]
+max = 95
+models = ["GTX 1660 Ti", "GTX 1660"]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/compare/"
+
+# NVIDIA gives 90 to 94 for the GTX 1650 and 1630, depending on the version. The lowest counts.
+[[gpu]]
+max = 90
+models = ["GTX 1650 SUPER", "GTX 1650", "GTX 1630"]
+source = "https://www.nvidia.com/en-us/geforce/graphics-cards/compare/"

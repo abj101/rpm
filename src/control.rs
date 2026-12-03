@@ -29,9 +29,6 @@ const HYSTERESIS_C: f32 = 3.0;
 const LOST_PERCENT: f32 = 70.0;
 
 // Abort and override (sections 5.4 and 5.8).
-const ABORT_CPU_C: f32 = 90.0;
-const ABORT_GPU_C: f32 = 83.0;
-const ABORT_VRM_C: f32 = 100.0;
 /// The abort holds until the temperatures are this far below their limits.
 const ABORT_MARGIN_C: f32 = 5.0;
 /// A profile ceiling plus this margin skips the filter and the slew for the fans that follow it.
@@ -172,12 +169,13 @@ impl Control {
         }
 
         // Abort latch: trips on a valid raw reading, clears only when every limit is 5 °C lower.
-        let trip = cpu.raw.is_some_and(|t| t >= ABORT_CPU_C)
-            || gpu.raw.is_some_and(|t| t >= ABORT_GPU_C)
-            || vrm.raw.is_some_and(|t| t >= ABORT_VRM_C);
-        let cool = cpu.raw.is_some_and(|t| t < ABORT_CPU_C - ABORT_MARGIN_C)
-            && (!gpu_present || gpu.raw.is_some_and(|t| t < ABORT_GPU_C - ABORT_MARGIN_C))
-            && (!vrm_present || vrm.raw.is_some_and(|t| t < ABORT_VRM_C - ABORT_MARGIN_C));
+        let [max_cpu, max_gpu, max_vrm] = [CPU_ID, GPU_ID, VRM_ID].map(|id| snap.limit(id));
+        let trip = cpu.raw.is_some_and(|t| t >= max_cpu)
+            || gpu.raw.is_some_and(|t| t >= max_gpu)
+            || vrm.raw.is_some_and(|t| t >= max_vrm);
+        let cool = cpu.raw.is_some_and(|t| t < max_cpu - ABORT_MARGIN_C)
+            && (!gpu_present || gpu.raw.is_some_and(|t| t < max_gpu - ABORT_MARGIN_C))
+            && (!vrm_present || vrm.raw.is_some_and(|t| t < max_vrm - ABORT_MARGIN_C));
         if trip {
             self.latched = true;
         } else if cool {
@@ -1040,8 +1038,8 @@ mod tests {
         rig.run(900);
 
         for t in &rig.ticks {
-            assert!(temp(t, CPU_ID).unwrap_or(0.0) < ABORT_CPU_C, "CPU reached the abort limit");
-            assert!(temp(t, GPU_ID).unwrap_or(0.0) < ABORT_GPU_C, "GPU reached the abort limit");
+            assert!(temp(t, CPU_ID).unwrap_or(0.0) < crate::limits::CPU, "CPU reached the abort limit");
+            assert!(temp(t, GPU_ID).unwrap_or(0.0) < crate::limits::GPU, "GPU reached the abort limit");
             // Above the override margin the case fans follow their curve at the raw reading, so 100 % at 85 C.
             if temp(t, CPU_ID).is_some_and(|c| c >= 85.0) {
                 for id in ["ite/2", "ite/3", "ite/4"] {
@@ -1357,9 +1355,9 @@ mod tests {
                 }
                 rig.step();
                 let t = rig.last().clone();
-                let hot = temp(&t, CPU_ID).is_some_and(|c| c >= ABORT_CPU_C)
-                    || temp(&t, GPU_ID).is_some_and(|c| c >= ABORT_GPU_C)
-                    || temp(&t, VRM_ID).is_some_and(|c| c >= ABORT_VRM_C);
+                let hot = temp(&t, CPU_ID).is_some_and(|c| c >= crate::limits::CPU)
+                    || temp(&t, GPU_ID).is_some_and(|c| c >= crate::limits::GPU)
+                    || temp(&t, VRM_ID).is_some_and(|c| c >= crate::limits::VRM);
                 if hot {
                     for (id, p) in &t.status.target {
                         assert_eq!(*p, 100.0, "seed {seed} t {sec}: {id} at {p} during an abort");
