@@ -52,15 +52,16 @@ impl Load {
         let gate = Arc::new(Mutex::new(Gate { until: Instant::now() + ONE_SECOND, stopped: None }));
         // Built before the threads start, so an early return from `?` below still joins them in Drop.
         let mut load = Load { gate: Arc::clone(&gate), workers: Vec::new() };
-        for _ in 0..cpu_threads {
-            let gate = Arc::clone(&gate);
-            load.workers.push(thread::spawn(move || cpu_worker(&gate)));
-        }
+        // The GPU goes first: its setup is slow and must not use up the first second.
         if gpu {
             let (ready, up) = mpsc::channel();
             let gate = Arc::clone(&gate);
             load.workers.push(thread::spawn(move || gpu_worker(&gate, ready)));
             up.recv().map_err(|_| "GPU thread ended during setup".to_string())??;
+        }
+        for _ in 0..cpu_threads {
+            let gate = Arc::clone(&gate);
+            load.workers.push(thread::spawn(move || cpu_worker(&gate)));
         }
         Ok(load)
     }
@@ -218,7 +219,7 @@ struct Gpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     cb: ID3D11Buffer,
-    query: ID3D11Query,
+    queries: [ID3D11Query; 2],
 }
 
 impl Gpu {
@@ -272,46 +273,52 @@ impl Gpu {
             device.CreateUnorderedAccessView(&out, None, Some(&mut uav as *mut _)).map_err(hr)?;
             let uavs: [Option<ID3D11UnorderedAccessView>; 1] = [uav];
 
-            let mut query = None;
-            let qdesc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
-            device.CreateQuery(&qdesc, Some(&mut query as *mut _)).map_err(hr)?;
-            let query: ID3D11Query = query.ok_or("GPU: no query")?;
+            let query = || -> Res<ID3D11Query> {
+                let mut query = None;
+                let qdesc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+                device.CreateQuery(&qdesc, Some(&mut query as *mut _)).map_err(hr)?;
+                query.ok_or_else(|| "GPU: no query".into())
+            };
+            let queries = [query()?, query()?];
 
             ctx.CSSetShader(&shader, None);
             ctx.CSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
             ctx.CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
-            Ok(Gpu { device, ctx, cb, query })
+            Ok(Gpu { device, ctx, cb, queries })
         }
     }
 
-    /// One dispatch of `iters` steps per thread, then wait for it to finish. Only one is ever in flight.
-    /// `None` means the deadline passed first.
-    fn run(&self, gate: &Mutex<Gate>, iters: u32) -> Res<Option<Duration>> {
-        let start = Instant::now();
+    /// Queues one dispatch of `iters` steps per thread, marked by query `q`.
+    fn submit(&self, q: usize, iters: u32) {
         unsafe {
             self.ctx.UpdateSubresource(&self.cb, 0, None, (&iters as *const u32).cast(), 0, 0);
             self.ctx.Dispatch(GROUPS, 1, 1);
-            self.ctx.End(&self.query);
+            self.ctx.End(&self.queries[q]);
             self.ctx.Flush();
-            let mut done = 0i32;
-            while done == 0 {
-                if !alive(gate) {
-                    return Ok(None);
-                }
-                sleep(Duration::from_millis(1));
-                // S_FALSE (not ready) is a success code, so `done` is the real signal.
-                self.ctx
-                    .GetData(
-                        &self.query,
-                        Some((&mut done as *mut i32).cast()),
-                        4,
-                        D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-                    )
-                    .map_err(hr)?;
-            }
-            self.device.GetDeviceRemovedReason().map_err(hr)?;
         }
-        Ok(Some(start.elapsed()))
+    }
+
+    /// Waits for the dispatch marked by query `q`. False means the deadline passed first.
+    fn wait(&self, q: usize, gate: &Mutex<Gate>) -> Res<bool> {
+        let mut done = 0i32;
+        while done == 0 {
+            if !alive(gate) {
+                return Ok(false);
+            }
+            sleep(Duration::from_millis(1));
+            // S_FALSE (not ready) is a success code, so `done` is the real signal.
+            unsafe {
+                self.ctx.GetData(
+                    &self.queries[q],
+                    Some((&mut done as *mut i32).cast()),
+                    4,
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                )
+            }
+            .map_err(hr)?;
+        }
+        unsafe { self.device.GetDeviceRemovedReason() }.map_err(hr)?;
+        Ok(true)
     }
 }
 
@@ -319,6 +326,7 @@ fn gpu_worker(gate: &Mutex<Gate>, ready: Sender<Res<()>>) {
     below_normal();
     let gpu = match Gpu::new() {
         Ok(gpu) => {
+            lock(gate).until = Instant::now() + ONE_SECOND;
             let _ = ready.send(Ok(()));
             gpu
         }
@@ -333,23 +341,33 @@ fn gpu_worker(gate: &Mutex<Gate>, ready: Sender<Res<()>>) {
 }
 
 /// Doubles the work until one dispatch takes about 5 ms, then keeps that count for the rest of the run.
-/// Returns the count and the last dispatch time.
-fn gpu_loop(gpu: &Gpu, gate: &Mutex<Gate>) -> Res<(u32, Duration)> {
+/// Returns the count and how many dispatches ran after that.
+fn gpu_loop(gpu: &Gpu, gate: &Mutex<Gate>) -> Res<(u32, u32)> {
     let mut iters = 1024;
     // The first dispatch pays for driver warm-up, so its time is not used.
-    gpu.run(gate, iters)?;
+    gpu.submit(0, iters);
+    gpu.wait(0, gate)?;
     loop {
-        let Some(took) = gpu.run(gate, iters)? else { return Ok((iters, Duration::ZERO)) };
-        if took >= TARGET || iters >= MAX_ITERS {
+        let start = Instant::now();
+        gpu.submit(0, iters);
+        if !gpu.wait(0, gate)? {
+            return Ok((iters, 0));
+        }
+        if start.elapsed() >= TARGET || iters >= MAX_ITERS {
             break;
         }
         iters *= 2;
     }
-    let mut last = Duration::ZERO;
-    while let Some(took) = gpu.run(gate, iters)? {
-        last = took;
+    // Two in flight, so the GPU never idles between them. Otherwise the heat would depend on `iters`.
+    gpu.submit(0, iters);
+    let mut n = 1;
+    loop {
+        gpu.submit(n % 2, iters);
+        if !gpu.wait((n + 1) % 2, gate)? {
+            return Ok((iters, n as u32 - 1));
+        }
+        n += 1;
     }
-    Ok((iters, last))
 }
 
 #[cfg(test)]
@@ -394,7 +412,8 @@ mod tests {
     fn gpu_dispatch_time() {
         let gpu = Gpu::new().unwrap();
         let gate = Mutex::new(Gate { until: Instant::now() + ONE_SECOND, stopped: None });
-        let (iters, last) = gpu_loop(&gpu, &gate).unwrap();
-        println!("GPU: {iters} steps per thread, last dispatch {last:?}");
+        let (iters, n) = gpu_loop(&gpu, &gate).unwrap();
+        println!("GPU: {iters} steps per thread, {n} dispatches");
+        assert!(n > 20);
     }
 }
