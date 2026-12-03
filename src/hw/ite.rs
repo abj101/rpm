@@ -137,6 +137,11 @@ impl Ite {
         Ok(ite)
     }
 
+    /// Keeps every other program off the bus. For the watchdog's hardware test.
+    pub fn lock(&self) -> Res<Guard<'_>> {
+        self.bus.lock()
+    }
+
     pub fn save(&self, channel: usize) -> Res<Saved> {
         let _g = self.bus.lock()?;
         save(self, channel)

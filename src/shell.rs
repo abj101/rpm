@@ -8,7 +8,7 @@ use windows::Win32::{
 };
 
 /// Programs that write to fans. Compared with the start of the lower-case executable name.
-const FAN_APPS: [&str; 5] = ["fancontrol", "speedfan", "argusmonitor", "gcc.exe", "siv.exe"];
+const FAN_APPS: [&str; 6] = ["msiafterburner", "fancontrol", "speedfan", "argusmonitor", "gcc.exe", "siv.exe"];
 
 /// The first running program that would fight over the fans.
 pub fn conflict() -> Result<Option<String>, String> {

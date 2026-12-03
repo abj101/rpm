@@ -259,9 +259,9 @@ impl Rig {
     }
 }
 
-const TOO_HOT: &str = "too hot";
+pub const TOO_HOT: &str = "too hot";
 
-fn check_limits(s: &Snapshot) -> Res<()> {
+pub fn check_limits(s: &Snapshot) -> Res<()> {
     for (id, max) in LIMITS {
         match s.temps.iter().find(|t| t.id == id).and_then(|t| t.celsius) {
             None => return Err(format!("no reading from {id}")),
@@ -276,7 +276,7 @@ fn front_rpm(s: &Snapshot) -> Option<f32> {
     s.fans.iter().find(|f| f.id == format!("ite/{FRONT}"))?.rpm
 }
 
-fn no_conflict() -> Res<()> {
+pub fn no_conflict() -> Res<()> {
     match shell::conflict()? {
         Some(p) => Err(format!("{p} is running; close it first")),
         None => Ok(()),

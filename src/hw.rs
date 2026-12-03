@@ -2,7 +2,7 @@
 
 mod amd;
 pub mod ite;
-mod nvml;
+pub mod nvml;
 mod pawnio;
 
 pub type Res<T> = Result<T, String>;
@@ -43,7 +43,7 @@ pub struct Snapshot {
 }
 
 /// Read side only. Fan writes join this trait once spikes S2 and S3 pass (docs/PLAN.md section 9).
-/// Until then only `fan_test` writes, and only to the front fan.
+/// Until then only the hardware tests write, and `watchdog` gives fans back.
 pub trait Hw {
     fn read(&mut self) -> Snapshot;
 }
@@ -51,7 +51,7 @@ pub trait Hw {
 pub struct Real {
     pub ite: Option<ite::Ite>,
     cpu: Option<amd::Cpu>,
-    gpu: Option<nvml::Nvml>,
+    pub gpu: Option<nvml::Nvml>,
     /// Why a device is missing, for the user.
     pub problems: Vec<String>,
 }

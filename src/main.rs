@@ -2,9 +2,12 @@
 
 mod config;
 mod fan_test;
+mod gpu_test;
 mod hw;
 mod shell;
 mod ui;
+mod watchdog;
+mod watchdog_test;
 
 use hw::Hw;
 use std::{fmt::Write, time::Duration};
@@ -24,6 +27,13 @@ fn main() {
         ["--fan-test", dir, "sleep"] => std::process::exit(fan_test::run(dir, true)),
         ["--fan-hold", dir] => std::process::exit(fan_test::hold(dir)),
         ["--restore", dir] => std::process::exit(fan_test::restore_only(dir)),
+        ["--gpu-test", dir] => std::process::exit(gpu_test::run(dir)),
+        ["--gpu-latch", dir] => std::process::exit(gpu_test::latch(dir)),
+        ["--gpu-hold"] => std::process::exit(gpu_test::hold()),
+        ["--gpu-restore", dir] => std::process::exit(gpu_test::restore_only(dir)),
+        ["--watchdog", pid] => std::process::exit(watchdog::run(pid)),
+        ["--watchdog-test", dir] => std::process::exit(watchdog_test::run(dir)),
+        ["--watchdog-victim", how] => std::process::exit(watchdog_test::victim(how)),
         _ => std::process::exit(2),
     }
 }

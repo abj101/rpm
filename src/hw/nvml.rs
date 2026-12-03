@@ -1,4 +1,4 @@
-//! NVIDIA GPU temperature and fans through the driver's own nvml.dll, read-only.
+//! NVIDIA GPU temperature and fans through the driver's own nvml.dll.
 
 use super::{Fan, Mode, Res, Snapshot, Temp};
 use std::ffi::{CStr, c_char, c_void};
@@ -13,6 +13,9 @@ use windows::{
 type Dev = *mut c_void;
 type GetU32 = unsafe extern "C" fn(Dev, *mut u32) -> i32;
 type GetU32At = unsafe extern "C" fn(Dev, u32, *mut u32) -> i32;
+type SetAt = unsafe extern "C" fn(Dev, u32, u32) -> i32;
+type Auto = unsafe extern "C" fn(Dev, u32) -> i32;
+type Range = unsafe extern "C" fn(Dev, *mut u32, *mut u32) -> i32;
 type GetRpm = unsafe extern "C" fn(Dev, *mut FanSpeedInfo) -> i32;
 
 #[repr(C)]
@@ -36,6 +39,8 @@ pub struct Nvml {
     policy: GetU32At,
     /// Missing on older drivers.
     rpm: Option<GetRpm>,
+    /// All three or nothing: a fan we cannot hand back must never be taken.
+    write: Option<(SetAt, Auto, Range)>,
 }
 
 /// SAFETY: `T` must be the function pointer type that nvml.h declares for `name`.
@@ -78,8 +83,38 @@ impl Nvml {
                 target: sym(lib, c"nvmlDeviceGetTargetFanSpeed")?,
                 policy: sym(lib, c"nvmlDeviceGetFanControlPolicy_v2")?,
                 rpm: sym(lib, c"nvmlDeviceGetFanSpeedRPM").ok(),
+                write: sym(lib, c"nvmlDeviceSetFanSpeed_v2")
+                    .and_then(|set| Ok((set, sym(lib, c"nvmlDeviceSetDefaultFanSpeed_v2")?)))
+                    .and_then(|(set, auto)| Ok((set, auto, sym(lib, c"nvmlDeviceGetMinMaxFanSpeed")?)))
+                    .ok(),
             })
         }
+    }
+
+    /// Lowest and highest duty the card accepts.
+    pub fn range(&self, gpu: usize) -> Res<(u32, u32)> {
+        let (dev, (_, _, range)) = self.writable(gpu, 0)?;
+        let (mut min, mut max) = (0, 0);
+        check(unsafe { range(dev, &mut min, &mut max) }, "nvmlDeviceGetMinMaxFanSpeed")?;
+        Ok((min, max))
+    }
+
+    /// Takes the fan away from the card. From here on the caller must watch the temperature.
+    pub fn set(&self, gpu: usize, fan: u32, percent: f32) -> Res<()> {
+        let level = level(percent, self.range(gpu)?)?;
+        let (dev, (set, _, _)) = self.writable(gpu, fan)?;
+        check(unsafe { set(dev, fan, level) }, "nvmlDeviceSetFanSpeed")
+    }
+
+    /// Gives the fan back to the card, which may then stop it.
+    pub fn auto(&self, gpu: usize, fan: u32) -> Res<()> {
+        let (dev, (_, auto, _)) = self.writable(gpu, fan)?;
+        check(unsafe { auto(dev, fan) }, "nvmlDeviceSetDefaultFanSpeed")
+    }
+
+    fn writable(&self, gpu: usize, fan: u32) -> Res<(Dev, (SetAt, Auto, Range))> {
+        let g = self.gpus.get(gpu).filter(|g| fan < g.fans).ok_or("no such GPU fan")?;
+        Ok((g.dev, self.write.ok_or("this driver cannot control fans")?))
     }
 
     pub fn read(&self, s: &mut Snapshot) {
@@ -115,6 +150,34 @@ impl Nvml {
     }
 }
 
+fn level(percent: f32, (min, max): (u32, u32)) -> Res<u32> {
+    // False for NaN as well.
+    if percent >= min as f32 && percent <= max as f32 {
+        Ok(percent.round() as u32)
+    } else {
+        Err(format!("the card accepts {min}-{max}%, not {percent}%"))
+    }
+}
+
 fn check(code: i32, what: &str) -> Res<()> {
-    if code == 0 { Ok(()) } else { Err(format!("{what} failed with code {code}")) }
+    match code {
+        0 => Ok(()),
+        3 => Err(format!("{what}: not supported by this card")),
+        4 => Err(format!("{what}: needs administrator rights")),
+        _ => Err(format!("{what} failed with code {code}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn level_stays_in_the_cards_range() {
+        assert_eq!(level(30.0, (30, 100)), Ok(30));
+        assert_eq!(level(44.6, (30, 100)), Ok(45));
+        for bad in [0.0, 29.9, 100.1, f32::NAN] {
+            assert!(level(bad, (30, 100)).is_err());
+        }
+    }
 }
