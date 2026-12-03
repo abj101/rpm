@@ -12,7 +12,12 @@ const FAN_APPS: [&str; 6] = ["msiafterburner", "fancontrol", "speedfan", "argusm
 
 /// The first running program that would fight over the fans.
 pub fn conflict() -> Result<Option<String>, String> {
-    Ok(processes()?.into_iter().find(|p| is_fan_app(p)))
+    Ok(rival(&processes()?))
+}
+
+/// The same for a list of processes.
+pub fn rival(running: &[String]) -> Option<String> {
+    running.iter().find(|p| is_fan_app(p)).cloned()
 }
 
 fn is_fan_app(exe: &str) -> bool {
@@ -20,7 +25,8 @@ fn is_fan_app(exe: &str) -> bool {
     FAN_APPS.iter().any(|a| exe.starts_with(a))
 }
 
-fn processes() -> Result<Vec<String>, String> {
+/// Executable names of everything that runs.
+pub fn processes() -> Result<Vec<String>, String> {
     let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
     let mut names = Vec::new();
     unsafe {

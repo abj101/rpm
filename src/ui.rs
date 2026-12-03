@@ -2,6 +2,7 @@
 
 mod draw;
 mod font;
+mod view;
 
 use crate::{
     config::Config,

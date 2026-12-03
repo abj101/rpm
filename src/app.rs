@@ -1,0 +1,206 @@
+//! The control thread: owns the hardware, runs `Control` every second, follows the running programs.
+
+use crate::{
+    config::Config,
+    control::{Control, Status},
+    hw::{Hw, Real, sim::Sim},
+    model::Model,
+    shell,
+};
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard,
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    },
+    thread::{JoinHandle, spawn},
+    time::{Duration, Instant},
+};
+
+const TICK: Duration = Duration::from_secs(1);
+/// How often to look at the running programs, in ticks.
+const PROCESSES: u32 = 5;
+
+enum Cmd {
+    Configure(Box<Config>, Option<Box<Model>>),
+    /// Gives all fans back, then answers.
+    Pause(Sender<()>),
+    Resume,
+}
+
+/// What the window and the tray show.
+#[allow(dead_code)] // until the window uses it
+#[derive(Clone, Debug, Default)]
+pub struct Shared {
+    pub status: Status,
+    /// The profile in force, which a running program may have chosen.
+    pub profile: String,
+    /// rpm only watches: paused by the user, or another fan program is running.
+    pub idle: bool,
+}
+
+/// Dropping it gives the fans back and ends the thread.
+pub struct App {
+    tx: Option<Sender<Cmd>>,
+    shared: Arc<Mutex<Shared>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[allow(dead_code)] // until the window uses it
+impl App {
+    /// `sim` runs on a simulated PC and touches no hardware.
+    pub fn start(cfg: Config, model: Option<Model>, sim: bool) -> Self {
+        let (tx, rx) = channel();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let out = shared.clone();
+        // The hardware handles must be opened and dropped on the thread that uses them.
+        let thread = spawn(move || run(cfg, model, sim, &rx, &out));
+        Self { tx: Some(tx), shared, thread: Some(thread) }
+    }
+
+    /// Takes effect within a second.
+    pub fn configure(&self, cfg: &Config, model: Option<&Model>) {
+        self.send(Cmd::Configure(Box::new(cfg.clone()), model.cloned().map(Box::new)));
+    }
+
+    /// Returns when the fans are back with the firmware, or after 3 s. For sleep, logoff and the tray menu.
+    pub fn pause(&self) {
+        let (tx, rx) = channel();
+        self.send(Cmd::Pause(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+    }
+
+    pub fn resume(&self) {
+        self.send(Cmd::Resume);
+    }
+
+    pub fn shared(&self) -> Shared {
+        let mut s = lock(&self.shared).clone();
+        if self.thread.as_ref().is_none_or(JoinHandle::is_finished) {
+            s.idle = true;
+            s.status.alerts.push("rpm stopped controlling the fans. Please restart it.".into());
+        }
+        s
+    }
+
+    fn send(&self, c: Cmd) {
+        // Fails only when the thread is gone, which `shared` reports.
+        let _ = self.tx.as_ref().map(|tx| tx.send(c));
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.tx = None;
+        let _ = self.thread.take().map(JoinHandle::join);
+    }
+}
+
+fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+enum Pc {
+    Real(Box<Real>),
+    Sim(Box<Sim>),
+}
+
+fn run(mut cfg: Config, mut model: Option<Model>, sim: bool, rx: &Receiver<Cmd>, out: &Mutex<Shared>) {
+    let mut pc = if sim { Pc::Sim(Box::new(Sim::new(1))) } else { Pc::Real(Box::new(Real::open())) };
+    let mut active = cfg.active.clone();
+    let mut control = Control::new(&cfg, model.as_ref());
+    let (mut paused, mut rival) = (false, None);
+    let (mut last, mut next) = (Instant::now(), Instant::now());
+    for n in 0u32.. {
+        // Commands first, then one tick when it is due.
+        loop {
+            match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                Ok(Cmd::Configure(c, m)) => {
+                    (cfg, model) = (*c, m.map(|m| *m));
+                    active = pick(&cfg, &shell::processes().unwrap_or_default()).into();
+                    control.configure(&with_active(&cfg, &active), model.as_ref());
+                }
+                Ok(Cmd::Pause(done)) => {
+                    paused = true;
+                    give_back(&mut control, &mut pc);
+                    let _ = done.send(());
+                }
+                Ok(Cmd::Resume) => paused = false,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return give_back(&mut control, &mut pc),
+            }
+        }
+        // After a sleep or a stall, go on from now instead of catching up.
+        next = (next + TICK).max(Instant::now());
+        if n.is_multiple_of(PROCESSES) {
+            let names = shell::processes().unwrap_or_default();
+            let now = if sim { None } else { shell::rival(&names) };
+            if now.is_some() && rival.is_none() {
+                give_back(&mut control, &mut pc);
+            }
+            rival = now;
+            let want = pick(&cfg, &names);
+            if want != active {
+                active = want.into();
+                control.configure(&with_active(&cfg, &active), model.as_ref());
+            }
+        }
+        let dt = last.elapsed().as_secs_f32();
+        last = Instant::now();
+        let idle = paused || rival.is_some();
+        let mut status = match &mut pc {
+            _ if idle => Status { snapshot: hw(&mut pc).read(), ..Default::default() },
+            Pc::Real(r) => control.tick(&mut **r, dt),
+            Pc::Sim(s) => control.tick(&mut **s, dt),
+        };
+        if idle && let Err(e) = hw(&mut pc).beat() {
+            status.alerts.push(e);
+        }
+        match &mut pc {
+            Pc::Real(r) => status.alerts.extend(r.problems.iter().cloned()),
+            Pc::Sim(s) => s.advance(dt),
+        }
+        if let Some(r) = &rival {
+            status.alerts.push(format!("{r} is running, so rpm only watches."));
+        }
+        *lock(out) = Shared { status, profile: active.clone(), idle };
+    }
+}
+
+fn hw(pc: &mut Pc) -> &mut dyn Hw {
+    match pc {
+        Pc::Real(r) => &mut **r,
+        Pc::Sim(s) => &mut **s,
+    }
+}
+
+fn give_back(control: &mut Control, pc: &mut Pc) {
+    // Retried because another program can hold the bus for a moment. The watchdog is the last resort.
+    for _ in 0..5 {
+        if control.release(hw(pc)).is_ok() {
+            return;
+        }
+    }
+}
+
+/// The first profile with a running program wins, else the user's choice.
+fn pick<'a>(cfg: &'a Config, running: &[String]) -> &'a str {
+    let runs = |app: &String| running.iter().any(|r| r.eq_ignore_ascii_case(app));
+    cfg.profiles.iter().find(|p| p.apps.iter().any(runs)).map_or(&cfg.active, |p| &p.name)
+}
+
+fn with_active(cfg: &Config, active: &str) -> Config {
+    Config { active: active.into(), ..cfg.clone() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_program_picks_the_profile() {
+        let mut cfg = Config::default();
+        cfg.profiles[2].apps = vec!["Game.exe".into()];
+        assert_eq!(pick(&cfg, &["explorer.exe".into()]), "Balanced");
+        assert_eq!(pick(&cfg, &["explorer.exe".into(), "game.EXE".into()]), "Gaming");
+    }
+}
