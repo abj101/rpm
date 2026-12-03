@@ -67,9 +67,9 @@ fn lit(ink: Ink, x: i32, y: i32) -> bool {
     }
 }
 
-/// Corner radius 4, as the first two rows of a corner skipping 2, 1, then none.
+/// Corner radius 4: pixels left out at the ends of the first rows.
 fn corner_gap(r: Rect, x: i32, y: i32) -> bool {
-    const SKIP: [i32; 4] = [2, 1, 0, 0];
+    const SKIP: [i32; 4] = [3, 1, 1, 0];
     let dx = (x - r.x).min(r.x + r.w - 1 - x);
     let dy = (y - r.y).min(r.y + r.h - 1 - y);
     if dx < 0 || dy < 0 {
@@ -221,7 +221,7 @@ impl Canvas {
         let (x0, y0, x1, y1) = self.bounds(r);
         for y in y0..y1 {
             for x in x0..x1 {
-                let edge = x == r.x || x == r.x + r.w - 1 || y == r.y || y == r.y + r.h - 1;
+                let edge = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)].iter().any(|&(i, j)| corner_gap(r, i, j));
                 if edge && !corner_gap(r, x, y) {
                     self.paint(x, y, Ink::Black);
                 }
@@ -279,7 +279,7 @@ impl Canvas {
             // Six 1 px lines, every other row, centred in the bar.
             let top = r.y + (r.h - 11) / 2;
             for i in 0..6 {
-                self.fill(Rect::new(r.x + 1, top + 2 * i, r.w - 2, 1), Ink::Black);
+                self.fill(Rect::new(r.x + 2, top + 2 * i, r.w - 4, 1), Ink::Black);
             }
         }
         // White box behind the title breaks the stripes.
@@ -288,12 +288,12 @@ impl Canvas {
         self.fill(tb, Ink::White);
         self.draw_str(tb.x + 6, r.y + (r.h - HEIGHT) / 2, title, Ink::Black, Some(tb));
         let cb = Self::close_box(r);
-        self.fill(cb, Ink::White);
+        self.fill(Rect::new(cb.x - 1, cb.y, cb.w + 2, cb.h), Ink::White);
         self.frame(cb);
     }
 
     pub fn close_box(title_bar: Rect) -> Rect {
-        Rect::new(title_bar.x + 5, title_bar.y + (title_bar.h - 11) / 2, 11, 11)
+        Rect::new(title_bar.x + 9, title_bar.y + (title_bar.h - 11) / 2, 11, 11)
     }
 
     /// Round-rect button. `default` adds the 3 px ring outside `r`, `focus` a dotted inner outline.
