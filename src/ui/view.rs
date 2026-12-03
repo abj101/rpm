@@ -475,6 +475,16 @@ impl View {
         self.cfg.profiles.iter().map(|p| (p.name.clone(), p.name == self.cfg.active)).collect()
     }
 
+    /// Belongs to the config of the last action.
+    pub fn model(&self) -> Option<&Model> {
+        self.model.as_ref()
+    }
+
+    /// Calibration is on screen. The tray menu must not interfere.
+    pub fn busy(&self) -> bool {
+        self.cal_active()
+    }
+
     pub fn idle(&self) -> bool {
         self.idle
     }
@@ -1097,6 +1107,9 @@ impl View {
 
     /// Choosing the active profile is stored at once. Other unsaved edits stay unsaved.
     pub fn choose_profile(&mut self, i: usize) -> Vec<Action> {
+        if self.cal_active() {
+            return vec![];
+        }
         let Some(name) = self.cfg.profiles.get(i).map(|p| p.name.clone()) else { return vec![] };
         self.cfg.active = name.clone();
         if self.stored.profiles.iter().any(|p| p.name == name) {
@@ -1550,9 +1563,9 @@ impl View {
                 let f = match self.cal {
                     Cal::Ask { .. } => Focus::CalCancel,
                     Cal::Running { .. } => Focus::CalStop,
-                    Cal::Done { .. } => Focus::CalDiscard,
                     Cal::Failed(_) => Focus::CalOk,
-                    Cal::Off | Cal::Starting { .. } => return vec![],
+                    // One key must not throw away a whole calibration.
+                    Cal::Done { .. } | Cal::Off | Cal::Starting { .. } => return vec![],
                 };
                 self.cal_press(f)
             }
@@ -3225,7 +3238,9 @@ mod tests {
         let r = report_with(new_config(&old), vec![], &[]);
         v.update(&shared_with(Some(Calibration::Done(r.clone()))));
         v.update(&shared_with(Some(Calibration::Done(r.clone()))));
-        assert_eq!(key(&mut v, Key::Escape), vec![Action::Apply(Box::new(old.clone())), Action::DismissCalibration]);
+        assert!(key(&mut v, Key::Escape).is_empty(), "one key must not throw the report away");
+        let acts = click(&mut v, CAL_DISCARD.x + 5, CAL_DISCARD.y + 5);
+        assert_eq!(acts, vec![Action::Apply(Box::new(old.clone())), Action::DismissCalibration]);
         assert_eq!(v.cfg, old);
         assert_eq!(v.model, old_model);
         assert!(!v.cal_active());

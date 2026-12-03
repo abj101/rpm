@@ -40,7 +40,6 @@ struct Ui {
     view: View,
     /// `None` after the window is closed, so that the fans are given back.
     app: Option<App>,
-    model: Option<Model>,
     /// The data folder. `None` in the simulator, which never writes a file.
     dir: Option<PathBuf>,
     tray: Option<shell::Tray>,
@@ -97,8 +96,7 @@ pub fn run(sim: bool, hidden: bool) {
     let scale = view.scale();
     let ui = Ui {
         view,
-        app: Some(App::start(cfg, model.clone(), dir.as_ref().map(|d| d.join("held.txt")))),
-        model,
+        app: Some(App::start(cfg, model, dir.as_ref().map(|d| d.join("held.txt")))),
         dir,
         tray: None,
         taskbar: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
@@ -215,7 +213,7 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
             Action::Apply(c) => {
                 let u = &mut *st.borrow_mut();
                 if let Some(app) = &u.app {
-                    app.configure(&c, u.model.as_ref());
+                    app.configure(&c, u.view.model());
                 }
             }
             // Only the file: what is in force came with an earlier `Apply` and may have newer edits.
@@ -271,9 +269,9 @@ fn quit(hwnd: HWND) {
 
 fn tray_menu(hwnd: HWND) {
     let Some(st) = (unsafe { state(hwnd) }) else { return };
-    let (profiles, idle, real) = {
+    let (profiles, idle, busy, real) = {
         let u = st.borrow();
-        (u.view.profiles(), u.view.idle(), u.dir.is_some())
+        (u.view.profiles(), u.view.idle(), u.view.busy(), u.dir.is_some())
     };
     let auto = real && shell::autostart();
     let picked = unsafe {
@@ -285,11 +283,14 @@ fn tray_menu(hwnd: HWND) {
         add(OPEN, "Open rpm", false);
         let _ = SetMenuDefaultItem(menu, OPEN as u32, 0);
         line();
-        for (i, (name, on)) in profiles.iter().enumerate() {
+        // Not during a calibration: it decides what the fans do.
+        for (i, (name, on)) in profiles.iter().enumerate().filter(|_| !busy) {
             add(PROFILES + i, &name.replace('&', "&&"), *on);
         }
-        line();
-        add(PAUSE, if idle { "Resume" } else { "Pause" }, false);
+        if !busy {
+            line();
+            add(PAUSE, if idle { "Resume" } else { "Pause" }, false);
+        }
         if real {
             add(AUTOSTART, "Start with Windows", auto);
         }
@@ -357,11 +358,13 @@ fn on_timer(hwnd: HWND) {
         t.tip(&tip);
         st.borrow_mut().tray = Some(t);
     }
+    let acts = {
+        let u = &mut *st.borrow_mut();
+        u.app.as_ref().map(App::shared).map_or(vec![], |s| u.view.update(&s))
+    };
+    run_actions(hwnd, acts);
     let changed = {
         let u = &mut *st.borrow_mut();
-        if let Some(s) = u.app.as_ref().map(App::shared) {
-            u.view.update(&s);
-        }
         // A hidden window is not repainted; the next paint draws the current view anyway.
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
             let c = u.view.draw();
