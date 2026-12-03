@@ -314,6 +314,12 @@ impl Sim {
         (self.t.room + air + cpu, self.t.room + self.t.w_g * air + gpu)
     }
 
+    /// The true duty below which this fan stops, to check what calibration finds.
+    #[cfg(test)]
+    pub fn stop_of(&self, fan: &str) -> f32 {
+        index(fan).and_then(|i| SPECS[i].stop).unwrap_or(0.0)
+    }
+
     /// Noise-free true temperature of sensor `i` in `SENSORS`.
     fn sensor_true(&self, i: usize) -> f32 {
         let (cpu, gpu) = self.temps_true();

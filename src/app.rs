@@ -1,7 +1,7 @@
 //! The control thread: owns the hardware, runs `Control` every second, follows the running programs.
 
 use crate::{
-    calibrate::{Progress, Report},
+    calibrate::{self, LiveRig, Progress, Report, Rig, SimRig, Stop},
     config::Config,
     control::{Control, Status},
     hw::{Hw, Real, sim::Sim},
@@ -12,11 +12,12 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
-        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
     },
     thread::{JoinHandle, spawn},
     time::{Duration, Instant},
 };
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 
 const TICK: Duration = Duration::from_secs(1);
 /// How often to look at the running programs, in ticks.
@@ -27,6 +28,10 @@ enum Cmd {
     /// Gives all fans back, then answers.
     Pause(Sender<()>),
     Resume,
+    /// With this microphone, or without sound.
+    Calibrate(Option<String>),
+    StopCalibration,
+    DismissCalibration,
 }
 
 /// What the window and the tray show.
@@ -41,7 +46,6 @@ pub struct Shared {
     pub calibration: Option<Calibration>,
 }
 
-#[allow(dead_code)] // until calibration is wired up
 #[derive(Clone, Debug)]
 pub enum Calibration {
     Running(Progress),
@@ -83,6 +87,18 @@ impl App {
 
     pub fn resume(&self) {
         self.send(Cmd::Resume);
+    }
+
+    pub fn calibrate(&self, mic: Option<String>) {
+        self.send(Cmd::Calibrate(mic));
+    }
+
+    pub fn stop_calibration(&self) {
+        self.send(Cmd::StopCalibration);
+    }
+
+    pub fn dismiss_calibration(&self) {
+        self.send(Cmd::DismissCalibration);
     }
 
     pub fn shared(&self) -> Shared {
@@ -128,6 +144,7 @@ fn run(mut cfg: Config, mut model: Option<Model>, note: Option<PathBuf>, rx: &Re
     let mut active = cfg.active.clone();
     let mut control = Control::new(&cfg, model.as_ref());
     let (mut paused, mut rival) = (false, None);
+    let mut calibration = None;
     let (mut last, mut next) = (Instant::now(), Instant::now());
     for n in 0u32.. {
         // Commands first, then one tick when it is due.
@@ -151,7 +168,25 @@ fn run(mut cfg: Config, mut model: Option<Model>, note: Option<PathBuf>, rx: &Re
                         pc = open(&note);
                     }
                 }
-                Ok(Cmd::Resume) => {}
+                Ok(Cmd::Resume | Cmd::StopCalibration) => {}
+                Ok(Cmd::DismissCalibration) => calibration = None,
+                Ok(Cmd::Calibrate(mic)) => {
+                    give_back(&mut control, &mut pc);
+                    let c = calibrate(&cfg, &mut pc, mic, rx, out);
+                    calibration = c.result;
+                    match c.interrupted {
+                        Some(Cmd::Pause(done)) => {
+                            paused = true;
+                            let _ = done.send(());
+                        }
+                        Some(Cmd::Configure(c, m)) => {
+                            (cfg, model) = (*c, m.map(|m| *m));
+                            control.configure(&with_active(&cfg, &active), model.as_ref());
+                        }
+                        _ => {}
+                    }
+                    (last, next) = (Instant::now(), Instant::now());
+                }
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return give_back(&mut control, &mut pc),
             }
@@ -189,8 +224,65 @@ fn run(mut cfg: Config, mut model: Option<Model>, note: Option<PathBuf>, rx: &Re
         if let Some(r) = &rival {
             status.alerts.push(format!("{r} is running, so rpm only watches."));
         }
-        *lock(out) = Shared { status, profile: active.clone(), idle, calibration: None };
+        *lock(out) = Shared { status, profile: active.clone(), idle, calibration: calibration.clone() };
     }
+}
+
+struct Calibrated {
+    /// `None` if the user stopped it.
+    result: Option<Calibration>,
+    /// What else came in and stopped it. Still to be done.
+    interrupted: Option<Cmd>,
+}
+
+/// The whole calibration. It has the fans for itself, so the control loop waits until it is over.
+fn calibrate(cfg: &Config, pc: &mut Pc, mic: Option<String>, rx: &Receiver<Cmd>, out: &Mutex<Shared>) -> Calibrated {
+    let (mut live, mut sim);
+    let real = matches!(pc, Pc::Real(_));
+    let rig: &mut dyn Rig = match pc {
+        Pc::Real(r) => {
+            live = LiveRig::new(&mut **r, mic);
+            &mut live
+        }
+        Pc::Sim(s) => {
+            sim = SimRig::new(s, false);
+            &mut sim
+        }
+    };
+    let (mut interrupted, mut rival) = (None, None);
+    let mut n = 0;
+    // Nobody touches the mouse for a quarter of an hour, and the PC must not fall asleep.
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+    let result = calibrate::run(rig, cfg, &mut |p, snapshot| {
+        {
+            let mut s = lock(out);
+            s.status.snapshot = snapshot.clone();
+            s.calibration = Some(Calibration::Running(p.clone()));
+        }
+        n += 1;
+        if real && n % (2 * PROCESSES) == 1 {
+            rival = shell::processes().ok().and_then(|p| shell::rival(&p));
+        }
+        match rx.try_recv() {
+            Ok(Cmd::Resume | Cmd::DismissCalibration | Cmd::Calibrate(_)) | Err(TryRecvError::Empty) => rival.is_none(),
+            Ok(Cmd::StopCalibration) | Err(TryRecvError::Disconnected) => false,
+            Ok(c) => {
+                interrupted = Some(c);
+                false
+            }
+        }
+    });
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    let result = match (result, rival) {
+        (Ok(r), _) => Some(Calibration::Done(Arc::new(r))),
+        (Err(Stop::Failed(e)), _) => Some(Calibration::Failed(e)),
+        (_, Some(app)) => Some(Calibration::Failed(format!("{app} is running. Close it and try again."))),
+        (Err(Stop::User), None) if matches!(interrupted, Some(Cmd::Pause(_))) => {
+            Some(Calibration::Failed("The PC went to sleep or rpm was paused.".into()))
+        }
+        (Err(Stop::User), None) => None,
+    };
+    Calibrated { result, interrupted }
 }
 
 fn hw(pc: &mut Pc) -> &mut dyn Hw {
@@ -229,6 +321,31 @@ mod tests {
         cfg.profiles[2].apps = vec!["Game.exe".into()];
         assert_eq!(pick(&cfg, &["explorer.exe".into()]), "Balanced");
         assert_eq!(pick(&cfg, &["explorer.exe".into(), "game.EXE".into()]), "Gaming");
+    }
+
+    #[test]
+    fn calibrates_the_simulated_pc_and_stops_for_a_pause() {
+        let app = App::start(Config::default(), None, None);
+        let wait = |what: &str, ok: &dyn Fn(&Shared) -> bool| {
+            let t = Instant::now();
+            while !ok(&app.shared()) {
+                assert!(t.elapsed() < Duration::from_secs(60), "no {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        app.calibrate(None);
+        wait("progress", &|s| matches!(s.calibration, Some(Calibration::Running(_))));
+        app.pause();
+        wait("pause", &|s| s.idle && matches!(s.calibration, Some(Calibration::Failed(_))));
+        app.resume();
+        app.dismiss_calibration();
+        wait("dismissal", &|s| !s.idle && s.calibration.is_none());
+        app.calibrate(None);
+        wait("report", &|s| matches!(s.calibration, Some(Calibration::Done(_))));
+        let Some(Calibration::Done(r)) = app.shared().calibration else { unreachable!() };
+        app.configure(&r.config, Some(&r.model));
+        app.dismiss_calibration();
+        wait("control", &|s| s.calibration.is_none() && s.status.snapshot.fans.iter().any(|f| f.duty.is_some()));
     }
 
     #[test]

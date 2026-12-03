@@ -242,7 +242,26 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
                 let mics = crate::audio::list().unwrap_or_default();
                 st.borrow_mut().view.mics(mics);
             }
-            Action::Calibrate(_) | Action::StopCalibration | Action::Use(_) | Action::DismissCalibration => {}
+            Action::Calibrate(mic) => with_app(st, |a| a.calibrate(mic)),
+            Action::StopCalibration => with_app(st, App::stop_calibration),
+            Action::DismissCalibration => with_app(st, App::dismiss_calibration),
+            Action::Use(report) => {
+                let u = &mut *st.borrow_mut();
+                // The user may have been listening to the old settings.
+                if let Some(app) = &u.app {
+                    app.configure(&report.config, Some(&report.model));
+                    app.dismiss_calibration();
+                }
+                let save = |d: &PathBuf| {
+                    let text = toml::to_string(&report.model).map_err(|e| e.to_string())?;
+                    std::fs::write(d.join("model.toml"), text).map_err(|e| e.to_string())?;
+                    report.config.save(&d.join("config.toml"))
+                };
+                match u.dir.as_ref().map_or(Ok(()), save) {
+                    Ok(()) => u.view.saved(report.config.clone()),
+                    Err(e) => u.view.message(&format!("Save failed: {e}")),
+                }
+            }
             Action::Close => {
                 st.borrow_mut().shown = Vec::new();
                 unsafe {
@@ -255,6 +274,12 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
             },
         }
+    }
+}
+
+fn with_app(st: &RefCell<Ui>, f: impl FnOnce(&App)) {
+    if let Some(app) = &st.borrow().app {
+        f(app);
     }
 }
 

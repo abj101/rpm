@@ -1,11 +1,10 @@
 //! One-click calibration: what to do in which order (docs/PLAN.md section 5.4).
-#![allow(dead_code)] // until the window has its Calibrate button
 
 use crate::{
     audio::Capture,
     config::{Config, Drive, FanCfg, Role},
     dsp,
-    hw::{Hw, Mode, Res, Snapshot, sim::Sim},
+    hw::{Fan, Hw, Mode, Res, Snapshot, sim::Sim},
     load::Load,
     model::{self, FanModel, Model, NoiseLaw, Run, Thermal},
     optimize,
@@ -30,8 +29,8 @@ pub trait Rig {
     /// Starts a load of this share of all CPU threads (0-1), with or without the GPU, or changes it. `(0.0, false)`
     /// stops all load before it returns. Starting may take some seconds; the watts in `Snapshot` show the real heat.
     fn load(&mut self, cpu: f32, gpu: bool) -> Res<()>;
-    /// Allows the load one more second. Call only right after the limits were checked.
-    fn extend(&mut self) -> Res<()>;
+    /// Allows the load one more second. Call only right after the limits were checked. False while it is starting.
+    fn extend(&mut self) -> Res<bool>;
 }
 
 /// For the progress panel, about twice a second.
@@ -78,10 +77,14 @@ pub enum Stop {
     Failed(String),
 }
 
-/// Runs the whole sequence, about 14 minutes. `progress` returns false to stop. Whatever happens, also on a panic,
+/// Runs the whole sequence, about 16 minutes. `progress` returns false to stop. Whatever happens, also on a panic,
 /// the load is off and every fan is back with the firmware when this returns.
 /// A panic inside `progress` (or anywhere else) is turned into `Stop::Failed` after the fans are released.
-pub fn run(rig: &mut dyn Rig, cfg: &Config, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report, Stop> {
+pub fn run(
+    rig: &mut dyn Rig,
+    cfg: &Config,
+    progress: &mut dyn FnMut(&Progress, &Snapshot) -> bool,
+) -> Result<Report, Stop> {
     let mut c = Cal::new(rig, progress);
     let body = catch_unwind(AssertUnwindSafe(|| plan(&mut c, cfg)));
     let result = match body {
@@ -235,14 +238,14 @@ impl Rig for LiveRig<'_> {
         Ok(())
     }
 
-    fn extend(&mut self) -> Res<()> {
+    fn extend(&mut self) -> Res<bool> {
         self.pick_up();
         if let Some(e) = &self.load_err {
             return Err(e.clone());
         }
         match &self.load {
-            Some(l) => l.extend(),
-            None => Ok(()),
+            Some(l) => l.extend().map(|()| true),
+            None => Ok(false),
         }
     }
 }
@@ -269,8 +272,13 @@ const COOL_CPU_C: f32 = 75.0;
 const COOL_GPU_C: f32 = 70.0;
 const COOL_MAX_S: f32 = 60.0;
 const RELEASE_TRIES: u32 = 20;
-/// Nominal length of the run, for the progress bar. Progress never goes back.
-const TOTAL_S: f32 = 840.0;
+/// Length of the steps in seconds, for the progress bar: everything but the noise sweep, and the sweep per group.
+const FIXED_S: f32 = 680.0;
+const GROUP_S: f32 = 48.0;
+/// A cooling run stops early here and is repeated with less heat or more air. Below the limits that abort.
+const HOT_CPU_C: f32 = 87.0;
+const HOT_GPU_C: f32 = 80.0;
+const LEAST_SHARE: f32 = 0.25;
 /// Lowest duty for CPU, pump and unknown fans, and for the GPU, which the card refuses below.
 const FLOOR_PCT: f32 = 20.0;
 const GPU_FLOOR_PCT: f32 = 30.0;
@@ -281,6 +289,9 @@ const NO_MIC_ROOM_DB: f32 = 30.0;
 /// Fallback watts when the PC does not report them, as the plan says.
 const FALLBACK_W: [f32; 2] = [75.0, 105.0];
 const IDLE_W: [f32; 2] = [30.0, 10.0];
+
+/// Case fans are slower than this. A faster one may be a pump, which must never stop.
+const PUMP_RPM: f32 = 3500.0;
 
 /// What calibration knows about one fan group while it runs.
 #[derive(Clone, Debug)]
@@ -314,7 +325,7 @@ struct Held {
 /// State of one calibration run. Dropped after `finish`.
 struct Cal<'a, 'b> {
     rig: &'a mut dyn Rig,
-    progress: &'b mut dyn FnMut(&Progress) -> bool,
+    progress: &'b mut dyn FnMut(&Progress, &Snapshot) -> bool,
     /// Simulated or real seconds since the start, summed from `tick`.
     now: f32,
     p: Progress,
@@ -324,10 +335,19 @@ struct Cal<'a, 'b> {
     /// Required temperature sensors and the time since each last gave no reading.
     sensors: Vec<&'static str>,
     lost: BTreeMap<&'static str, f32>,
-    hw_fails: u32,
     notes: Vec<String>,
     snap: Snapshot,
     load: bool,
+    /// The load is really running, not just starting.
+    load_up: bool,
+    /// Share of the CPU threads that the cooling runs use, and the GPU fan's low setting.
+    share: f32,
+    gpu_low: f32,
+    total: f32,
+    /// Sum and count of the watts without load.
+    idle: ([f32; 2], f32),
+    /// CPU and GPU temperatures of each finished cooling run, `[seconds, celsius]`.
+    logs: [Vec<Vec<[f32; 2]>>; 2],
     /// Set by a temperature or sensor limit. Such a run cools down before the fans are released.
     limit_abort: bool,
 }
@@ -345,7 +365,7 @@ fn rpm_of(s: &Snapshot, id: &str) -> Option<f32> {
 }
 
 impl<'a, 'b> Cal<'a, 'b> {
-    fn new(rig: &'a mut dyn Rig, progress: &'b mut dyn FnMut(&Progress) -> bool) -> Self {
+    fn new(rig: &'a mut dyn Rig, progress: &'b mut dyn FnMut(&Progress, &Snapshot) -> bool) -> Self {
         Self {
             rig,
             progress,
@@ -355,10 +375,15 @@ impl<'a, 'b> Cal<'a, 'b> {
             touched: BTreeSet::new(),
             sensors: Vec::new(),
             lost: BTreeMap::new(),
-            hw_fails: 0,
             notes: Vec::new(),
             snap: Snapshot::default(),
             load: false,
+            load_up: false,
+            share: 1.0,
+            gpu_low: 40.0,
+            total: FIXED_S + 6.0 * GROUP_S,
+            idle: ([0.0; 2], 0.0),
+            logs: [vec![], vec![]],
             limit_abort: false,
         }
     }
@@ -367,12 +392,10 @@ impl<'a, 'b> Cal<'a, 'b> {
         self.notes.push(s.into());
     }
 
-    /// Sets what the progress panel shows. `left` is the honest estimate of the rest of the run.
-    fn say(&mut self, step: u8, text: impl Into<String>, left: f32) {
+    /// Sets what the progress panel shows.
+    fn say(&mut self, step: u8, text: impl Into<String>) {
         self.p.step = step;
         self.p.text = text.into();
-        self.p.seconds_left = left;
-        self.p.done = self.p.done.max((self.now / TOTAL_S).min(1.0));
     }
 
     /// The one place time passes during calibration: 0.5 s, then the checks, then extend and beat, then progress.
@@ -382,12 +405,19 @@ impl<'a, 'b> Cal<'a, 'b> {
         let snap = self.rig.hw().read();
         self.check(&snap)?;
         self.snap = snap;
-        let extended = if self.load { self.rig.extend() } else { Ok(()) };
-        if let Err(e) = extended {
-            return self.heat_abort(format!("the load stopped: {e}"));
+        if self.load {
+            match self.rig.extend() {
+                Ok(up) => self.load_up = up,
+                Err(e) => return self.heat_abort(format!("the load stopped: {e}")),
+            }
+        } else if let Some((c, g)) = self.snap.cpu_watts.zip(self.snap.gpu_watts) {
+            self.idle = ([self.idle.0[0] + c, self.idle.0[1] + g], self.idle.1 + 1.0);
         }
-        self.beat()?;
-        if !(self.progress)(&self.p) {
+        // After an error every fan is back with the firmware, so there is nothing left to measure.
+        self.rig.hw().beat().or_else(|e| fail(format!("the fans were given back: {e}")))?;
+        self.p.done = self.p.done.max((self.now / self.total).min(0.99));
+        self.p.seconds_left = (self.total - self.now).max(5.0);
+        if !(self.progress)(&self.p, &self.snap) {
             return Err(Stop::User);
         }
         Ok(())
@@ -453,31 +483,14 @@ impl<'a, 'b> Cal<'a, 'b> {
         Ok(())
     }
 
-    /// Beats the watchdog. After an error every fan is back with the firmware, so we forget ours.
-    fn beat(&mut self) -> R<()> {
-        match self.rig.hw().beat() {
-            Ok(()) => {
-                self.hw_fails = 0;
-                Ok(())
-            }
-            Err(e) => {
-                self.held.clear();
-                self.hw_fails += 1;
-                if self.hw_fails >= HW_TRIES {
-                    return fail(format!("the fan controller stopped responding: {e}"));
-                }
-                Ok(())
-            }
-        }
-    }
-
     /// Writes one duty, retrying a failing write up to `HW_TRIES` times with time in between.
     fn set(&mut self, id: &str, pct: f32, spins: bool) -> R<()> {
+        // Before the write: a failed one may have taken the fan already.
+        self.touched.insert(id.into());
         let mut last = String::new();
         for attempt in 0..HW_TRIES {
             match self.rig.hw().set(id, pct) {
                 Ok(()) => {
-                    self.touched.insert(id.into());
                     let h = Held { duty: pct, set_at: self.now, spins, zero_since: None, drift_since: None };
                     self.held.insert(id.into(), h);
                     return Ok(());
@@ -493,10 +506,12 @@ impl<'a, 'b> Cal<'a, 'b> {
         fail(format!("could not set {id}: {last}"))
     }
 
-    /// Gives a fan back to the card or the firmware.
-    fn give_back(&mut self, id: &str) {
-        let _ = self.rig.hw().release(id);
-        self.held.remove(id);
+    /// Gives the fans of a group back to the card or the firmware. `finish` tries again if that fails.
+    fn give_back(&mut self, u: &Unit) {
+        for id in &u.members {
+            let _ = self.rig.hw().release(id);
+            self.held.remove(id);
+        }
     }
 
     /// Turns the load on or off. `cpu` is the share of all threads.
@@ -515,11 +530,16 @@ impl<'a, 'b> Cal<'a, 'b> {
         if failed && self.limit_abort {
             self.cool_down();
         }
-        let ids: Vec<String> = self.touched.iter().cloned().collect();
-        for id in ids {
-            self.release(&id);
-        }
         self.held.clear();
+        for _ in 0..RELEASE_TRIES {
+            self.touched.retain(|id| self.rig.hw().release(id).is_err());
+            if self.touched.is_empty() {
+                return;
+            }
+            // Without beats the watchdog would take this for a hung app.
+            self.rig.wait(TICK_S);
+            let _ = self.rig.hw().beat();
+        }
     }
 
     /// Fans to 100% and beats, until both temperatures are low or the time is up.
@@ -542,30 +562,6 @@ impl<'a, 'b> Cal<'a, 'b> {
             }
         }
     }
-
-    fn release(&mut self, id: &str) {
-        for _ in 0..RELEASE_TRIES {
-            if self.rig.hw().release(id).is_ok() {
-                return;
-            }
-            self.rig.wait(TICK_S);
-        }
-    }
-}
-
-/// RPM the measured curve (`[duty, rpm]`, ascending duty, at least two points) predicts at `duty`, extended
-/// below its lowest point with the slope of its first two.
-fn expected_rpm(curve: &[[f32; 2]], duty: f32) -> f32 {
-    let (a, b) = (curve[0], curve[1]);
-    if duty < a[0] {
-        return (a[1] + (b[1] - a[1]) / (b[0] - a[0]) * (duty - a[0])).max(0.0);
-    }
-    for w in curve.windows(2) {
-        if duty <= w[1][0] {
-            return w[0][1] + (duty - w[0][0]) / (w[1][0] - w[0][0]) * (w[1][1] - w[0][1]);
-        }
-    }
-    curve[curve.len() - 1][1]
 }
 
 /// Fan duty used for a role while other groups are measured. Case fans stay above their stop point.
@@ -597,43 +593,32 @@ fn group_key(id: &str) -> String {
 impl Cal<'_, '_> {
     /// Step 1: every fan with a readable RPM is nudged. Empty headers and fans that ignore the duty are left out.
     fn preflight(&mut self, cfg: &Config) -> R<Vec<Unit>> {
-        let fans = self.snap.fans.clone();
+        let fans: Vec<Fan> = self.snap.fans.iter().filter(|f| f.rpm.is_some()).cloned().collect();
+        // All at once, and slowly enough for a graphics card that has to start its fans first.
+        let mut seen = Vec::new();
+        for pct in [100.0, 50.0] {
+            for f in &fans {
+                self.set(&f.id, pct, false)?;
+            }
+            self.wait(6.0)?;
+            seen.push(self.snap.clone());
+        }
         let mut units: Vec<Unit> = Vec::new();
-        for f in fans.iter().filter(|f| f.rpm.is_some()) {
+        for f in &fans {
             let listed = cfg.fans.iter().find(|c| c.id == f.id);
-            let mut role = match listed {
-                Some(c) => c.role,
-                None if f.id.starts_with("nvml") => Role::Gpu,
-                None if f.id == "ite/0" => Role::Cpu,
-                None => Role::Case,
-            };
-            let group = group_key(&f.id);
-            if let Some(u) = units.iter_mut().find(|u| group_key(&u.id) == group) {
-                u.members.push(f.id.clone());
-                continue;
-            }
-            self.set(&f.id, 100.0, false)?;
-            self.wait(2.0)?;
-            let top = rpm_of(&self.snap, &f.id).unwrap_or(0.0);
-            self.set(&f.id, 50.0, false)?;
-            self.wait(2.0)?;
-            let half = rpm_of(&self.snap, &f.id).unwrap_or(0.0);
-            self.give_back(&f.id);
-            if top <= 0.0 {
-                continue; // empty header, no note
-            }
-            if (top - half).abs() < 0.05 * top && listed.is_none() {
-                self.note(format!("{} does not respond to speed changes, so it stays under the firmware.", f.name));
-                continue;
-            }
-            if listed.is_none() && role == Role::Case && f.id != "ite/0" && top > 3500.0 {
-                role = Role::Unknown;
-                self.note(format!("{} turns above 3500 RPM at full speed; treated as a pump, never stopped.", f.name));
-            }
-            units.push(Unit {
+            let mut u = Unit {
                 id: f.id.clone(),
-                name: listed.map_or(f.name.clone(), |c| c.name.clone()),
-                role,
+                name: match listed {
+                    Some(c) => c.name.clone(),
+                    None if f.id.starts_with("nvml") => "GPU".into(),
+                    None => f.name.clone(),
+                },
+                role: match listed {
+                    Some(c) => c.role,
+                    None if f.id.starts_with("nvml") => Role::Gpu,
+                    None if f.id == "ite/0" => Role::Cpu,
+                    None => Role::Case,
+                },
                 members: vec![f.id.clone()],
                 map: Vec::new(),
                 max_rpm: 0.0,
@@ -641,7 +626,27 @@ impl Cal<'_, '_> {
                 stop: 0.0,
                 pts: Vec::new(),
                 spectra: Vec::new(),
-            });
+            };
+            let group = group_key(&f.id);
+            if let Some(first) = units.iter_mut().find(|u| group_key(&u.id) == group) {
+                first.members.push(f.id.clone());
+                continue;
+            }
+            let [top, half] = [0, 1].map(|i| rpm_of(&seen[i], &f.id).unwrap_or(0.0));
+            if top <= 0.0 {
+                self.give_back(&u);
+                continue; // empty header, no note
+            }
+            if (top - half).abs() < 0.05 * top {
+                self.note(format!("{} does not respond to speed changes, so it stays under the firmware.", u.name));
+                self.give_back(&u);
+                continue;
+            }
+            if u.role == Role::Case && top > PUMP_RPM {
+                u.role = Role::Unknown;
+                self.note(format!("{} is very fast and may be a pump, so it is never stopped.", u.name));
+            }
+            units.push(u);
         }
         // More than 7 groups cannot be measured in 8 cooling runs, so surplus case fans share one duty.
         while units.len() > 7 {
@@ -660,70 +665,72 @@ impl Cal<'_, '_> {
         if !units.iter().any(|u| u.role == Role::Gpu) {
             return fail("No NVIDIA GPU fan was found. Calibration needs the GPU fans to model the GPU.");
         }
+        self.total = FIXED_S + GROUP_S * units.len() as f32;
         Ok(units)
     }
 
-    /// Sets every fan of the group to `pct`. GPU fans are not held when the group is not the GPU's.
+    /// Sets every fan of the group to `pct`. A GPU fan below the card's lowest duty goes back to the card.
     fn hold(&mut self, u: &Unit, pct: f32, spins: bool) -> R<()> {
-        for m in u.members.clone() {
-            self.set(&m, pct, spins)?;
+        if u.role == Role::Gpu && pct < GPU_FLOOR_PCT {
+            self.give_back(u);
+            return Ok(());
+        }
+        for m in &u.members {
+            self.set(m, pct, spins)?;
         }
         Ok(())
     }
 
-    /// Every fan except those at `skip` goes to its quiet duty. GPU fans go back to the card.
+    /// Every group except those at `skip` goes to its quiet duty, and the GPU fans go back to the card. Waits
+    /// until the fans have slowed down.
     fn quiet_others(&mut self, units: &[Unit], skip: &[usize]) -> R<()> {
         for (_, u) in units.iter().enumerate().filter(|(i, _)| !skip.contains(i)) {
-            if u.role == Role::Gpu {
-                for m in &u.members {
-                    self.give_back(m);
-                }
-            } else {
-                self.hold(u, quiet_pct(u.role), true)?;
-            }
+            let pct = if u.role == Role::Gpu { 0.0 } else { quiet_pct(u.role) };
+            self.hold(u, pct, true)?;
         }
-        Ok(())
+        self.wait(5.0)
+    }
+
+    fn no_sound(&mut self, why: &str) {
+        self.note(format!("Calibration went on without sound: {why}. The noise numbers are guesses."));
     }
 
     /// Records `secs` of sound while ticking. `None` if the mic is not usable (a note explains why).
     fn record(&mut self, secs: f32) -> R<Option<Vec<f32>>> {
-        if self.rig.listen(secs).is_err() {
+        if let Err(e) = self.rig.listen(secs) {
+            self.no_sound(&e);
             return Ok(None);
         }
         let limit = self.now + secs + 10.0;
-        loop {
+        while self.now <= limit {
             match self.rig.heard() {
                 Some(Ok(v)) => return Ok(Some(v)),
                 Some(Err(e)) => {
-                    self.note(format!("The microphone failed ({e}), so calibration went on without sound."));
+                    self.no_sound(&e);
                     return Ok(None);
                 }
-                None => {}
+                None => self.tick()?,
             }
-            if self.now > limit {
-                return Ok(None);
-            }
-            self.tick()?;
         }
+        self.no_sound("the microphone did not answer");
+        Ok(None)
     }
 
     /// Step 2: room, then fans at 60% and 100%. Any problem means no sound at all, with a note.
     fn mic_check(&mut self, units: &[Unit]) -> R<Option<dsp::Spectrum>> {
-        self.say(2, "Listening to the room", 0.0);
+        self.say(2, "Listening to the room");
         self.quiet_others(units, &[])?;
         let Some(room) = self.record(6.0)? else {
-            self.note("No usable microphone: calibration went on without sound; noise numbers are guesses.");
             return Ok(None);
         };
         let room_spec = dsp::Spectrum::of(&room);
         let room_db = room_spec.level();
-        let cases: Vec<&Unit> = units.iter().filter(|u| u.role == Role::Case).collect();
         let mut loud = Vec::new();
         for pct in [60.0, 100.0] {
-            for u in &cases {
+            for u in units.iter().filter(|u| u.role != Role::Gpu) {
                 self.hold(u, pct, true)?;
             }
-            self.say(2, format!("Listening to the case fans at {pct:.0}%"), 0.0);
+            self.say(2, format!("Listening to the fans at {pct:.0}%"));
             self.wait(4.0)?;
             let Some(s) = self.record(6.0)? else { return Ok(None) };
             loud.push(s);
@@ -732,104 +739,116 @@ impl Cal<'_, '_> {
         self.p.level = Some(dsp::Spectrum::of(top).level() - room_db);
         let mut problem = None;
         if dsp::clipped(mid) || dsp::clipped(top) {
-            problem = Some("The microphone clips on loud fan noise");
+            problem = Some("the microphone is too loud and clips");
         } else if dsp::per_second(top).first().zip(dsp::per_second(top).last()).is_some_and(|(a, b)| a - b > 3.0) {
-            problem = Some("The steady fan noise fades, so the microphone suppresses noise");
+            problem = Some("the microphone suppresses steady noise");
         } else if dsp::Spectrum::of(mid).level() - room_db < 3.0 {
-            problem = Some("The fans are not clearly louder than the room");
+            problem = Some("the fans are not clearly louder than the room");
         } else if dsp::Spectrum::of(top).level() - dsp::Spectrum::of(mid).level() < 3.0 {
-            problem = Some("A louder setting does not read louder");
+            problem = Some("the microphone changes its volume by itself");
         }
         match problem {
             Some(p) => {
-                self.note(format!("{p}. Calibration went on without sound; noise numbers are guesses."));
+                self.no_sound(p);
                 Ok(None)
             }
             None => Ok(Some(room_spec)),
         }
     }
 
-    /// Stop and start duty of a case fan: step down from 25% until it reads 0 RPM, then up until it turns.
-    fn stop_start(&mut self, u: &Unit, curve: &[[f32; 2]]) -> R<(f32, f32)> {
-        // The speed falls over seconds, so each step settles for 4 s. A step is below the stop point when the
-        // speed is well under what the measured curve predicts for that duty.
-        self.set(&u.id, CASE_QUIET_PCT, false)?;
-        self.wait(4.0)?;
-        let mut stop = CASE_QUIET_PCT;
+    /// Stop and start duty of all case fans at once: down in steps until each one stops, all off until they stand
+    /// still, then up until each one turns. A fan that still coasts would look as if it had started.
+    fn stops(&mut self, units: &mut [Unit]) -> R<()> {
+        self.say(3, "Finding the lowest speeds of the case fans");
+        let case: Vec<usize> = (0..units.len()).filter(|&i| units[i].role == Role::Case).collect();
+        // Lowest duty seen turning, and the speed there.
+        let mut low: Vec<[f32; 2]> = units.iter().map(|u| u.map[0]).collect();
+        let mut turning = case.clone();
         let mut d = CASE_QUIET_PCT;
-        while d >= 3.0 && rpm_of(&self.snap, &u.id).unwrap_or(0.0) > 0.0 {
-            let next = d - 3.0;
-            self.set(&u.id, next, false)?;
-            self.wait(3.0)?;
-            let r = rpm_of(&self.snap, &u.id).unwrap_or(0.0);
-            if r <= 0.0 || r < 0.7 * expected_rpm(curve, next) {
-                break;
+        while d >= 4.0 && !turning.is_empty() {
+            for &i in &turning {
+                self.hold(&units[i], d, false)?;
             }
-            stop = next;
-            d = next;
+            self.wait(3.5)?;
+            let before = self.snap.clone();
+            self.wait(1.0)?;
+            turning.retain(|&i| {
+                let [was, rpm] = [&before, &self.snap].map(|s| rpm_of(s, &units[i].id).unwrap_or(0.0));
+                // A turning fan has reached its speed by now; a stopping one keeps slowing down.
+                let turns = rpm > 0.0 && rpm > 0.8 * was;
+                if turns {
+                    low[i] = [d, rpm];
+                }
+                turns
+            });
+            d -= 3.0;
         }
-        let stop = stop.max(5.0);
-        // Back up from just below the stop point until it turns, 2 s per step.
-        let mut d = (d - 3.0).max(0.0);
-        loop {
-            self.set(&u.id, d, false)?;
-            self.wait(2.0)?;
-            if rpm_of(&self.snap, &u.id).unwrap_or(0.0) > 0.0 || d >= 100.0 {
+        for &i in &case {
+            self.hold(&units[i], 0.0, false)?;
+            units[i].stop = low[i][0];
+            units[i].start = low[i][0]; // right for a fan that never stops
+        }
+        let rpm = |c: &Self, i: usize, units: &[Unit]| rpm_of(&c.snap, &units[i].id).unwrap_or(0.0);
+        for _ in 0..24 {
+            self.tick()?;
+            if case.iter().all(|&i| rpm(self, i, units) <= 0.0) {
                 break;
             }
+        }
+        let mut still: Vec<usize> = case.iter().copied().filter(|&i| rpm(self, i, units) <= 0.0).collect();
+        let mut d = still.iter().map(|&i| units[i].stop).fold(100.0, f32::min);
+        while !still.is_empty() && d <= 100.0 {
+            for &i in &still {
+                self.hold(&units[i], d, false)?;
+            }
+            self.wait(3.0)?;
+            for &i in &still {
+                units[i].start = (d + 3.0).clamp(units[i].stop, 100.0);
+            }
+            still.retain(|&i| rpm(self, i, units) <= 0.0);
             d += 3.0;
         }
-        let start = (d + 3.0).clamp(stop, 100.0);
-        Ok((start, stop))
+        for &i in &case {
+            if low[i][0] < units[i].map[0][0] && low[i][1] < units[i].map[0][1] {
+                units[i].map.insert(0, low[i]);
+            }
+        }
+        Ok(())
     }
 
     /// Step 3 for one group: its room, then 4 duties with recordings, then the stop search for case fans.
     fn measure(&mut self, units: &mut [Unit], gi: usize, room: &mut Option<dsp::Spectrum>) -> R<()> {
         let mut u = units[gi].clone();
-        self.quiet_others(units, &[gi])?;
+        // Fans start from standstill, so the measured group gets its low duty early.
         self.hold(&u, quiet_pct(u.role), true)?;
-        self.wait(1.0)?;
-        let mut room_db = room.as_ref().map(|r| r.level());
-        let mut sound = room.is_some();
-        if sound {
-            if let Some(r) = self.record(6.0)? {
-                let spec = dsp::Spectrum::of(&r);
-                let drift = room_db.map_or(0.0, |d| (spec.level() - d).abs());
-                if drift > 3.0 {
-                    self.note(format!("The room changed by {drift:.1} dB while measuring {}; measured again.", u.name));
-                    if let Some(r2) = self.record(6.0)? {
-                        *room = Some(dsp::Spectrum::of(&r2));
-                    }
-                } else {
-                    *room = Some(spec);
-                }
-                room_db = room.as_ref().map(|r| r.level());
-            } else {
-                sound = false;
+        self.quiet_others(units, &[gi])?;
+        if let Some(before) = room.as_ref().map(dsp::Spectrum::level) {
+            *room = self.record(6.0)?.map(|r| dsp::Spectrum::of(&r));
+            let drift = room.as_ref().map_or(0.0, |r| (r.level() - before).abs());
+            if drift > 3.0 {
+                self.note(format!("The room changed by {drift:.1} dB before {} was measured.", u.name));
             }
         }
         let duties: &[f32] = if u.role == Role::Gpu { &[100.0, 75.0, 50.0, 30.0] } else { &[100.0, 70.0, 45.0, 25.0] };
-        self.say(3, format!("Measuring {} at {} duties", u.name, duties.len()), 0.0);
         for &d in duties {
+            self.say(3, format!("Listening to {} at {d:.0}%", u.name));
             self.hold(&u, d, true)?;
             self.wait(3.0)?;
             let rpm = rpm_of(&self.snap, &u.id).unwrap_or(0.0);
-            let samples = if sound {
-                self.record(6.0)?
-            } else {
-                self.wait(6.0)?;
-                None
-            };
-            match (samples, room.as_ref(), room_db) {
-                (Some(s), Some(r), Some(rdb)) if !s.is_empty() => {
-                    let raw = dsp::Spectrum::of(&s);
-                    let minus = raw.minus(r);
-                    if raw.level() - rdb >= 3.0 {
-                        u.pts.push([rpm, minus.level()]);
+            if let Some(r) = room.as_ref() {
+                match self.record(6.0)? {
+                    Some(s) => {
+                        let raw = dsp::Spectrum::of(&s);
+                        let above = raw.level() - r.level();
+                        let alone = raw.minus(r);
+                        if above >= 3.0 {
+                            u.pts.push([rpm, alone.level()]);
+                        }
+                        u.spectra.push((rpm, alone));
+                        self.p.level = Some(above.max(0.0));
                     }
-                    u.spectra.push((rpm, minus));
+                    None => *room = None,
                 }
-                _ => {}
             }
             u.map.push([d, rpm]);
         }
@@ -844,23 +863,11 @@ impl Cal<'_, '_> {
         if kept.len() < 2 {
             return fail(format!("{} did not show a steady speed at several duties", u.name));
         }
-        if u.role == Role::Case {
-            let (start, stop) = self.stop_start(&u, &kept)?;
-            u.start = start;
-            u.stop = stop;
-            if kept[0][0] > stop {
-                kept.insert(0, [stop, 0.0]);
-            }
-        } else {
-            u.start = FLOOR_PCT.max(kept[0][0]);
-            u.stop = if u.role == Role::Gpu { GPU_FLOOR_PCT } else { FLOOR_PCT };
-            if u.role == Role::Gpu {
-                u.start = GPU_FLOOR_PCT;
-            }
-        }
+        // Case fans: `stops` refines these.
+        (u.start, u.stop) = if u.role == Role::Gpu { (GPU_FLOOR_PCT, GPU_FLOOR_PCT) } else { (FLOOR_PCT, FLOOR_PCT) };
         u.max_rpm = kept.last().map_or(0.0, |p| p[1]);
         u.map = kept;
-        self.give_back(&u.id);
+        self.give_back(&u);
         units[gi] = u;
         Ok(())
     }
@@ -868,38 +875,46 @@ impl Cal<'_, '_> {
     /// Step 3, all groups, then the pairs of similar case fans that may beat.
     fn sweep(&mut self, units: &mut [Unit], room: &mut Option<dsp::Spectrum>) -> R<()> {
         for gi in 0..units.len() {
-            let left = 280.0 - 46.0 * gi as f32;
-            self.say(3, format!("Measuring {}", units[gi].name), left.max(0.0));
             self.measure(units, gi, room)?;
         }
-        self.beat_pairs(units, room.is_some())
+        self.stops(units)?;
+        self.beat_pairs(units, room)?;
+        if room.is_none() {
+            // Measured and guessed levels do not mix.
+            units.iter_mut().for_each(|u| {
+                u.pts.clear();
+                u.spectra.clear();
+            });
+        }
+        Ok(())
     }
 
     /// Two case fans with nearly equal top speed are run together, and the throb is measured.
-    fn beat_pairs(&mut self, units: &[Unit], sound: bool) -> R<()> {
+    fn beat_pairs(&mut self, units: &[Unit], room: &mut Option<dsp::Spectrum>) -> R<()> {
         for a in 0..units.len() {
             for b in a + 1..units.len() {
                 let (x, y) = (&units[a], &units[b]);
                 let similar = x.role == Role::Case
                     && y.role == Role::Case
                     && (x.max_rpm - y.max_rpm).abs() < 0.1 * x.max_rpm.max(y.max_rpm);
-                if !similar || !sound {
+                if !similar || room.is_none() {
                     continue;
                 }
-                self.say(3, format!("Listening for throb between {} and {}", x.name, y.name), 0.0);
+                self.say(3, format!("Listening for throb between {} and {}", x.name, y.name));
                 self.quiet_others(units, &[a, b])?;
                 self.hold(x, 70.0, true)?;
                 self.hold(y, 70.0, true)?;
                 self.wait(4.0)?;
-                let beat = self.record(6.0)?.and_then(|s| dsp::beat(&s)).filter(|(_, d)| *d > 0.15);
-                if let Some((hz, depth)) = beat {
+                let Some(s) = self.record(6.0)? else {
+                    *room = None;
+                    return Ok(());
+                };
+                if let Some((hz, _)) = dsp::beat(&s).filter(|(_, d)| *d > 0.15) {
                     self.note(format!(
-                        "{} and {} throb together at {hz:.1} Hz (depth {depth:.2}); their speeds are too close.",
+                        "{} and {} throb together {hz:.1} times a second at equal settings.",
                         x.name, y.name
                     ));
                 }
-                self.give_back(&x.id);
-                self.give_back(&y.id);
             }
         }
         Ok(())
@@ -913,158 +928,139 @@ fn design(n: usize) -> Vec<Vec<bool>> {
     (0..8).map(|i| (0..n).map(|j| i < 7 && g[(j + 7 - i) % 7] == 1).collect()).collect()
 }
 
-/// Settled CPU and GPU temperatures from the samples of a run, with the watts and the speeds it had.
-struct CoolRun {
-    run: Run,
-}
-
 impl Cal<'_, '_> {
-    /// Waits, with the load on, until the reported watts stop moving (at most 15 s).
-    fn wait_watts(&mut self) -> R<()> {
-        let mut same = 0;
-        let mut last: Option<(f32, f32)> = None;
+    /// Full load, and a moment for its heat to settle.
+    fn start_load(&mut self) -> R<()> {
+        self.load_up = false;
+        self.set_load(self.share, true)?;
         let t0 = self.now;
-        while self.now - t0 < 15.0 && same < 4 {
+        while !self.load_up {
+            if self.now - t0 > 30.0 {
+                return fail("the test load did not start");
+            }
             self.tick()?;
-            let w = self.snap.cpu_watts.zip(self.snap.gpu_watts);
-            same = match (w, last) {
-                (Some((a, b)), Some((c, d))) if (a - c).abs() < 1.0 && (b - d).abs() < 1.0 => same + 1,
-                _ => 0,
-            };
-            last = w;
+        }
+        self.wait(8.0)
+    }
+
+    /// All fans at 100%, until a hot PC is cool enough for another run.
+    fn air(&mut self, units: &[Unit]) -> R<()> {
+        for u in units {
+            self.hold(u, 100.0, true)?;
+        }
+        let t0 = self.now;
+        while self.now - t0 < COOL_MAX_S
+            && (temp(&self.snap, "cpu").is_none_or(|t| t > HOT_CPU_C - 7.0)
+                || temp(&self.snap, "nvml0").is_none_or(|t| t > HOT_GPU_C - 7.0))
+        {
+            self.tick()?;
         }
         Ok(())
     }
 
-    /// One 60 s run with the duties from `high`. Samples every 0.5 s, temperatures from 3 s on.
-    /// `None` if the CPU reached `hot` first: the run is dropped, and the caller lightens the load.
-    fn cool_run(&mut self, units: &[Unit], high: &[bool], hot: Option<f32>) -> R<Option<CoolRun>> {
-        for (u, &h) in units.iter().zip(high) {
-            let pct = match (h, u.role) {
-                (true, _) => 100.0,
-                (false, Role::Gpu) => 40.0,
-                (false, _) => 35.0,
-            };
-            self.hold(u, pct, true)?;
+    /// Watches the PC at these duties. Its temperatures go to `logs`, and `settled` fills them in later.
+    /// `None` if it got too hot and there is a way to make the next try cooler.
+    fn watch(&mut self, units: &[Unit], duties: &[f32], secs: f32) -> R<Option<Run>> {
+        for (u, &pct) in units.iter().zip(duties) {
+            self.hold(u, pct, pct > 0.0)?;
         }
         let t0 = self.now;
-        let (mut cpu, mut gpu) = (Vec::new(), Vec::new());
-        let (mut watts, mut rpm_sum) = (Vec::new(), vec![0.0f32; units.len()]);
-        let mut n_speed = 0;
-        while self.now - t0 < 60.0 - 1e-3 {
+        let mut log = [vec![], vec![]];
+        let mut watts = ([0.0f32; 2], 0.0f32);
+        let mut speeds = (vec![0.0f32; units.len()], 0.0f32);
+        while self.now - t0 < secs - 1e-3 {
             self.tick()?;
             let t = self.now - t0;
-            if hot.is_some_and(|h| temp(&self.snap, "cpu").is_some_and(|c| c >= h)) {
+            let temps = [temp(&self.snap, "cpu"), temp(&self.snap, "nvml0")];
+            if temps[0].is_some_and(|c| c >= HOT_CPU_C) && self.share > LEAST_SHARE {
+                self.share = (self.share - 0.25).max(LEAST_SHARE);
                 return Ok(None);
             }
+            if temps[1].is_some_and(|c| c >= HOT_GPU_C) && self.gpu_low < 85.0 {
+                self.gpu_low += 15.0;
+                return Ok(None);
+            }
+            // The fans need a moment to reach their speed.
             if t >= 3.0 {
-                if let Some(c) = temp(&self.snap, "cpu") {
-                    cpu.push([t, c]);
-                }
-                if let Some(g) = temp(&self.snap, "nvml0") {
-                    gpu.push([t, g]);
+                for (l, v) in log.iter_mut().zip(temps) {
+                    l.extend(v.map(|v| [t, v]));
                 }
             }
-            if let Some((a, b)) = self.snap.cpu_watts.zip(self.snap.gpu_watts) {
-                watts.push((a, b));
+            if let Some((c, g)) = self.snap.cpu_watts.zip(self.snap.gpu_watts) {
+                watts = ([watts.0[0] + c, watts.0[1] + g], watts.1 + 1.0);
             }
-            // Speeds are the mean of the last 20 s.
-            if t >= 40.0 {
-                n_speed += 1;
-                for (s, u) in rpm_sum.iter_mut().zip(units) {
+            if t >= secs - 20.0 {
+                speeds.1 += 1.0;
+                for (s, u) in speeds.0.iter_mut().zip(units) {
                     *s += rpm_of(&self.snap, &u.id).unwrap_or(0.0) / u.max_rpm.max(1.0);
                 }
             }
         }
-        if cpu.iter().all(|p| p[1] == cpu[0][1]) {
+        if log[0].iter().all(|p| p[1] == log[0][0][1]) {
             return fail("the CPU sensor reads the same value for a whole run; it is stuck");
         }
-        let (_, tc) = model::settle(&[cpu.clone()]).map_err(|e| Stop::Failed(format!("CPU cooling fit: {e}")))?;
-        let (_, tg) = model::settle(&[gpu]).map_err(|e| Stop::Failed(format!("GPU cooling fit: {e}")))?;
-        let mean = |f: fn(&(f32, f32)) -> f32, fallback: f32| -> f32 {
-            if watts.is_empty() { fallback } else { watts.iter().map(f).sum::<f32>() / watts.len() as f32 }
-        };
-        let speeds = rpm_sum.iter().map(|s| s / n_speed.max(1) as f32).collect();
-        let run = Run {
-            p_cpu: mean(|w| w.0, FALLBACK_W[0]),
-            p_gpu: mean(|w| w.1, FALLBACK_W[1]),
-            speeds,
-            cpu: tc[0],
-            gpu: tg[0],
-        };
-        Ok(Some(CoolRun { run }))
+        for (all, l) in self.logs.iter_mut().zip(log) {
+            all.push(l);
+        }
+        let [p_cpu, p_gpu] = if watts.1 > 0.0 { watts.0.map(|w| w / watts.1) } else { FALLBACK_W };
+        let speeds = speeds.0.iter().map(|s| s / speeds.1.max(1.0)).collect();
+        Ok(Some(Run { p_cpu, p_gpu, speeds, cpu: 0.0, gpu: 0.0 }))
     }
 
-    /// Step 4: 8 loaded runs in Plackett-Burman order. A run that gets too hot is repeated lighter. Returns the
-    /// runs and the idle watts, read before the load starts. No separate idle run: it would cost a minute.
+    /// Fills in where the temperatures of each run were heading, from all runs together.
+    fn settled(&self, runs: &mut [Run]) -> R<()> {
+        let fit = |i: usize| model::settle(&self.logs[i]).map_err(|e| Stop::Failed(format!("cooling runs: {e}")));
+        let ((_, cpu), (_, gpu)) = (fit(0)?, fit(1)?);
+        for ((r, c), g) in runs.iter_mut().zip(cpu).zip(gpu) {
+            (r.cpu, r.gpu) = (c, g);
+        }
+        Ok(())
+    }
+
+    /// Step 4: 8 loaded runs in Plackett-Burman order, the one with the most air first. Also returns the idle watts.
     fn cooling(&mut self, units: &[Unit]) -> R<(Vec<Run>, [f32; 2])> {
-        let n = units.len();
-        let idle = [self.snap.cpu_watts.unwrap_or(IDLE_W[0]), self.snap.gpu_watts.unwrap_or(IDLE_W[1])];
-        let mut runs: Vec<Run> = Vec::new();
-        self.set_load(1.0, true)?;
-        self.wait_watts()?;
-        let mut order: Vec<usize> = (0..8).collect();
-        let d = design(n);
-        order.sort_by_key(|&i| std::cmp::Reverse(d[i].iter().filter(|&&h| h).count()));
-        let mut share = 1.0f32;
-        for (k, &i) in order.iter().enumerate() {
-            self.say(4, format!("Heating the PC: run {} of 8", k + 1), 60.0 * (7 - k) as f32 + 45.0);
-            loop {
-                // A CPU that nears its limit gives no information about the fans, so the load comes down.
-                let hot = (share > 0.5).then_some(87.0);
-                match self.cool_run(units, &d[i], hot)? {
-                    Some(r) => {
-                        runs.push(r.run);
-                        break;
-                    }
-                    None => {
-                        share = (share - 0.25).max(0.5);
-                        self.note(format!(
-                            "The CPU got close to its limit; the load was lowered to {:.0}%.",
-                            share * 100.0
-                        ));
-                        self.set_load(share, true)?;
-                    }
+        let (sum, n) = self.idle;
+        let idle = if n > 0.0 {
+            sum.map(|w| w / n)
+        } else {
+            self.note("The PC does not report its power use, so typical values were used.");
+            IDLE_W
+        };
+        self.say(4, "Heating the PC");
+        self.air(units)?;
+        self.start_load()?;
+        let mut d = design(units.len());
+        d.sort_by_key(|run| std::cmp::Reverse(run.iter().filter(|&&h| h).count()));
+        let mut runs = Vec::new();
+        for (k, high) in d.iter().enumerate() {
+            self.say(4, format!("Measuring the cooling: run {} of 8", k + 1));
+            runs.push(loop {
+                let low = |u: &Unit| if u.role == Role::Gpu { self.gpu_low } else { 35.0 };
+                let duties: Vec<f32> = units.iter().zip(high).map(|(u, &h)| if h { 100.0 } else { low(u) }).collect();
+                let share = self.share;
+                if let Some(run) = self.watch(units, &duties, 60.0)? {
+                    break run;
                 }
-            }
+                if self.share != share {
+                    self.start_load()?;
+                }
+                self.air(units)?;
+            });
         }
         self.set_load(0.0, false)?;
+        if self.share < 1.0 {
+            self.note(format!("The CPU got hot, so the test went down to {:.0}% of its load.", self.share * 100.0));
+        }
+        self.settled(&mut runs)?;
         Ok((runs, idle))
-    }
-
-    /// Settled temperatures at the given speeds under full load, with the measured speeds of the end.
-    fn verify(&mut self, units: &[Unit], pcts: &[f32], heat: optimize::Heat) -> R<([f32; 2], Vec<f32>)> {
-        self.say(5, "Checking the curves under full load", 45.0);
-        for (u, &p) in units.iter().zip(pcts) {
-            self.hold(u, p, p > 0.0)?;
-        }
-        self.set_load(1.0, true)?;
-        let t0 = self.now;
-        let (mut cpu, mut gpu) = (Vec::new(), Vec::new());
-        while self.now - t0 < 45.0 - 1e-3 {
-            self.tick()?;
-            let t = self.now - t0;
-            if let Some(c) = temp(&self.snap, "cpu") {
-                cpu.push([t, c]);
-            }
-            if let Some(g) = temp(&self.snap, "nvml0") {
-                gpu.push([t, g]);
-            }
-        }
-        self.set_load(0.0, false)?;
-        let (_, tc) = model::settle(&[cpu]).map_err(|e| Stop::Failed(format!("check fit: {e}")))?;
-        let (_, tg) = model::settle(&[gpu]).map_err(|e| Stop::Failed(format!("check fit: {e}")))?;
-        let _ = heat;
-        let speeds = units.iter().map(|u| rpm_of(&self.snap, &u.id).unwrap_or(0.0) / u.max_rpm.max(1.0)).collect();
-        Ok(([tc[0], tg[0]], speeds))
     }
 }
 
 /// The model's fan for one group: its map, noise law, tones, avoid bands and blade count.
-fn fan_model(u: &Unit) -> FanModel {
+fn fan_model(u: &Unit, room: Option<f32>) -> FanModel {
     let noise = NoiseLaw::fit(&u.pts)
-        // Without usable sound: 50 dB at each fan's own top speed, with the usual k of 50.
-        .unwrap_or(NoiseLaw { a: 50.0 - 50.0 * u.max_rpm.max(1.0).log10(), k: 50.0 });
+        // Never above the room: at most as loud as the room at full speed. Without usable sound: 50 dB there.
+        .unwrap_or(NoiseLaw { a: room.unwrap_or(50.0) - 50.0 * u.max_rpm.max(1.0).log10(), k: 50.0 });
     let at: Vec<(f32, &dsp::Spectrum)> = u.spectra.iter().map(|(r, s)| (*r, s)).collect();
     let blades = dsp::blades(&at);
     let resonances = dsp::resonances(&at);
@@ -1142,12 +1138,13 @@ fn with_solutions(m: &Model, cfg: &Config, heat: optimize::Heat, units: &[Unit])
             }
         }
     }
+    let name = |id: &str, u: &Unit| cfg.fans.iter().find(|f| f.id == id).map_or(u.name.clone(), |f| f.name.clone());
     out.fans.retain(|f| !units.iter().any(|u| u.members.contains(&f.id)));
     for u in units {
         for id in &u.members {
             out.fans.push(FanCfg {
                 id: id.clone(),
-                name: u.name.clone(),
+                name: name(id, u),
                 role: u.role,
                 min: config_min(u.role),
                 max: 100.0,
@@ -1166,24 +1163,29 @@ fn heat_of(runs: &[Run], idle: [f32; 2]) -> optimize::Heat {
     optimize::Heat { cpu: [idle[0], top(|r| r.p_cpu, 0)], gpu: [idle[1], top(|r| r.p_gpu, 1)] }
 }
 
-/// Predicted `[cpu, gpu]` of Balanced at full load, the measured ones, and the percents that were run.
-fn check_balanced(
+/// Runs Balanced at the speeds where it settles under full load. Returns them in percent, and adds the run.
+fn run_balanced(
     c: &mut Cal,
     m: &Model,
     cfg: &Config,
     units: &[Unit],
     heat: optimize::Heat,
-) -> R<([f32; 2], [f32; 2], Vec<f32>)> {
-    let p = cfg
-        .profiles
-        .iter()
-        .find(|p| p.name == "Balanced")
-        .or_else(|| cfg.profiles.iter().find(|p| p.name == cfg.active))
-        .ok_or_else(|| Stop::Failed("no Balanced profile".into()))?;
-    let (pc, pg, pcts) = optimize::settle(m, &p.fans, heat.cpu[1], heat.gpu[1])
+    runs: &mut Vec<Run>,
+) -> R<Vec<f32>> {
+    let p = cfg.profiles.iter().find(|p| p.name == "Balanced");
+    let p = p.or_else(|| cfg.profiles.iter().find(|p| p.name == cfg.active)).unwrap_or(&cfg.profiles[0]);
+    let (_, _, pcts) = optimize::settle(m, &p.fans, heat.cpu[1], heat.gpu[1])
         .ok_or_else(|| Stop::Failed("the Balanced curves do not settle".into()))?;
-    let (meas, _) = c.verify(units, &pcts, heat)?;
-    Ok(([pc, pg], meas, pcts))
+    c.say(5, "Checking the new curves under load");
+    for (u, &pct) in units.iter().zip(&pcts) {
+        c.hold(u, pct, pct > 0.0)?;
+    }
+    c.start_load()?;
+    let run = c.watch(units, &pcts, 45.0)?.ok_or(Stop::Failed("the new curves let the PC get too hot".into()))?;
+    c.set_load(0.0, false)?;
+    runs.push(run);
+    c.settled(runs)?;
+    Ok(pcts)
 }
 
 /// Step 5: fit, solve every profile, run Balanced under full load, refit once if it is off by more than 3 C.
@@ -1192,49 +1194,45 @@ fn solve_and_check(
     cfg: &Config,
     units: &[Unit],
     mut runs: Vec<Run>,
-    room_db: f32,
+    room: Option<f32>,
     idle: [f32; 2],
 ) -> R<Report> {
-    c.say(5, "Fitting the cooling model", 45.0);
+    c.say(5, "Working out the best curves");
     let roles: Vec<Role> = units.iter().map(|u| u.role).collect();
-    let (thermal, _) = Thermal::fit(&runs, &roles, 1.0).map_err(|e| Stop::Failed(format!("fit: {e}")))?;
-    let mut model = Model { room_db, fans: units.iter().map(fan_model).collect(), thermal };
-    let mut heat = heat_of(&runs, idle);
-    let mut cfg_out = with_solutions(&model, cfg, heat, units)?;
-    let (mut pred, mut meas, mut pcts) = check_balanced(c, &model, &cfg_out, units, heat)?;
-    if (pred[0] - meas[0]).abs() > 3.0 || (pred[1] - meas[1]).abs() > 3.0 {
-        c.note(format!(
-            "The check was off by {:.1} C (CPU) and {:.1} C (GPU); the model was refitted once.",
-            pred[0] - meas[0],
-            pred[1] - meas[1]
-        ));
-        let speeds: Vec<f32> = model.fans.iter().zip(&pcts).map(|(f, &p)| f.rpm(p) / f.max_rpm()).collect();
-        runs.push(Run { p_cpu: heat.cpu[1], p_gpu: heat.gpu[1], speeds, cpu: meas[0], gpu: meas[1] });
-        model.thermal = Thermal::fit(&runs, &roles, 1.0).map_err(|e| Stop::Failed(format!("refit: {e}")))?.0;
-        heat = heat_of(&runs, idle);
-        cfg_out = with_solutions(&model, cfg, heat, units)?;
-        (pred, meas, pcts) = check_balanced(c, &model, &cfg_out, units, heat)?;
-    }
-    if (pred[0] - meas[0]).abs() > 3.0 || (pred[1] - meas[1]).abs() > 3.0 {
-        c.note(format!(
-            "Still off after refitting: predicted {:.1}/{:.1} C, measured {:.1}/{:.1} C (CPU/GPU). The curves are a best guess.",
-            pred[0], pred[1], meas[0], meas[1]
-        ));
-    }
-    let sound = room_db != NO_MIC_ROOM_DB;
-    let full = [heat.cpu[1], heat.gpu[1]];
-    let mut rows = Vec::new();
-    for (i, u) in units.iter().enumerate() {
-        let f = &model.fans[i];
-        let rpm = f.rpm(pcts[i]);
-        let noise = f.db(rpm).map(|d| d - room_db).filter(|d| sound && *d >= 3.0);
-        let mut sp: Vec<f32> = model.fans.iter().zip(&pcts).map(|(f, &p)| f.rpm(p) / f.max_rpm()).collect();
-        let (c0, g0) = model.thermal.temps(full[0], full[1], &sp);
-        sp[i] = f.rpm(u.stop) / f.max_rpm();
-        let (c1, g1) = model.thermal.temps(full[0], full[1], &sp);
-        rows.push(Row { id: u.id.clone(), name: u.name.clone(), noise, cooling: [c1 - c0, g1 - g0] });
-    }
-    Ok(Report { model, config: cfg_out, rows, check: [pred, meas], notes: Vec::new() })
+    let fit = |runs: &[Run]| Thermal::fit(runs, &roles, 1.0).map_err(|e| Stop::Failed(format!("cooling model: {e}")));
+    let (thermal, _) = fit(&runs)?;
+    let fans = units.iter().map(|u| fan_model(u, room)).collect();
+    let mut model = Model { room_db: room.unwrap_or(NO_MIC_ROOM_DB), fans, thermal };
+    let mut tries = 0;
+    let (out, check, pcts, heat) = loop {
+        let heat = heat_of(&runs, idle);
+        let out = with_solutions(&model, cfg, heat, units)?;
+        let pcts = run_balanced(c, &model, &out, units, heat, &mut runs)?;
+        let r = &runs[runs.len() - 1];
+        let (pc, pg) = model.thermal.temps(r.p_cpu, r.p_gpu, &r.speeds);
+        let check = [[pc, pg], [r.cpu, r.gpu]];
+        let good = (pc - r.cpu).abs() <= 3.0 && (pg - r.gpu).abs() <= 3.0;
+        if good || tries == 1 {
+            if !good {
+                c.note("The PC did not warm up as expected even after a correction. Watch the temperatures at first.");
+            }
+            break (out, check, pcts, heat);
+        }
+        tries += 1;
+        c.total += 60.0;
+        model.thermal = fit(&runs)?.0;
+    };
+    let speed = |f: &FanModel, pct: f32| f.rpm(pct) / f.max_rpm();
+    let at: Vec<f32> = model.fans.iter().zip(&pcts).map(|(f, &p)| speed(f, p)).collect();
+    let (c0, g0) = model.thermal.temps(heat.cpu[1], heat.gpu[1], &at);
+    let rows = units.iter().zip(&model.fans).enumerate().map(|(i, (u, f))| {
+        let noise = f.db(f.rpm(pcts[i])).zip(room).map(|(d, room)| d - room).filter(|d| *d >= 3.0);
+        let mut less = at.clone();
+        less[i] = speed(f, u.stop).min(at[i]);
+        let (c1, g1) = model.thermal.temps(heat.cpu[1], heat.gpu[1], &less);
+        Row { id: u.id.clone(), name: u.name.clone(), noise, cooling: [c1 - c0, g1 - g0] }
+    });
+    Ok(Report { rows: rows.collect(), config: out, check, notes: Vec::new(), model })
 }
 
 /// The five steps of section 5.4, in order.
@@ -1245,21 +1243,18 @@ fn plan(c: &mut Cal, cfg: &Config) -> R<Report> {
     }
     c.sensors =
         ["cpu", "nvml0", "ite/temp4"].into_iter().filter(|id| c.snap.temps.iter().any(|t| t.id == *id)).collect();
-    c.say(1, "Checking the fans", 840.0);
+    c.say(1, "Checking the fans");
     let mut units = c.preflight(cfg)?;
     let mut room = c.mic_check(&units)?;
     c.sweep(&mut units, &mut room)?;
-    let room_db = room.as_ref().map_or(NO_MIC_ROOM_DB, |r| r.level());
     let (runs, idle) = c.cooling(&units)?;
-    let mut rep = solve_and_check(c, cfg, &units, runs, room_db, idle)?;
+    let mut rep = solve_and_check(c, cfg, &units, runs, room.as_ref().map(dsp::Spectrum::level), idle)?;
     rep.notes = c.notes.clone();
     Ok(rep)
 }
 
 /// Simulated seconds that may pass without an `extend` while load is on, as in `load::Load`.
 const LOAD_DEADLINE_S: f32 = 1.0;
-/// Sample rate and block of `Sim::record`; durations are rounded to whole blocks.
-const SIM_BLOCK_S: f32 = 0.1;
 
 impl<'a> SimRig<'a> {
     pub fn new(sim: &'a mut Sim, real_time: bool) -> Self {
@@ -1333,14 +1328,15 @@ impl Rig for SimRig<'_> {
         Ok(())
     }
 
-    fn extend(&mut self) -> Res<()> {
+    fn extend(&mut self) -> Res<bool> {
         if self.dead {
             return Err("load stopped: deadline passed without extend".into());
         }
         self.since_extend = 0.0;
-        Ok(())
+        Ok(true)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1383,6 +1379,8 @@ mod tests {
         load_on: bool,
         fade: bool,
         no_mic: bool,
+        /// So many calls of `release` fail first.
+        bad_releases: u32,
     }
 
     impl<'a> Spy<'a> {
@@ -1401,15 +1399,12 @@ mod tests {
                 load_on: false,
                 fade: false,
                 no_mic: false,
+                bad_releases: 0,
             }
         }
         fn at(mut self, t: f32, what: Inject) -> Self {
             self.inject.push((t, what));
             self
-        }
-        /// Index of the last event of this kind, if any.
-        fn last(&self, pred: impl Fn(&Ev) -> bool) -> Option<usize> {
-            self.log.iter().rposition(pred)
         }
     }
 
@@ -1460,7 +1455,7 @@ mod tests {
             self.load_on = cpu > 0.0 || gpu;
             self.rig.load(cpu, gpu)
         }
-        fn extend(&mut self) -> Res<()> {
+        fn extend(&mut self) -> Res<bool> {
             self.log.push(Ev::Extend);
             if !self.read_since_extend {
                 self.bad_extend += 1;
@@ -1489,6 +1484,10 @@ mod tests {
         }
         fn release(&mut self, fan: &str) -> Res<()> {
             self.log.push(Ev::Release(fan.into()));
+            if self.bad_releases > 0 {
+                self.bad_releases -= 1;
+                return Err("the bus is busy".into());
+            }
             self.held.remove(fan);
             self.rig.sim.release(fan)
         }
@@ -1534,7 +1533,7 @@ mod tests {
             let mut last = -1.0f32;
             let mut mono = true;
             let mut calls = 0;
-            let res = run(&mut spy, &Config::default(), &mut |p: &Progress| {
+            let res = run(&mut spy, &Config::default(), &mut |p: &Progress, _: &Snapshot| {
                 mono &= p.done >= last;
                 last = p.done;
                 calls += 1;
@@ -1546,13 +1545,21 @@ mod tests {
             let rep = res.unwrap_or_else(|e| panic!("seed {seed}: {e:?}"));
             assert!(mono, "progress went back");
             assert_eq!(bad_extend, 0);
-            assert!(total < 16.0 * 60.0, "seed {seed}: {total} s of simulated time");
+            assert!(total < 17.0 * 60.0, "seed {seed}: {total} s of simulated time");
             for p in &rep.config.profiles {
                 for f in &rep.model.fans {
                     assert!(p.fans.contains_key(&f.id), "{}: no drive for {}", p.name, f.id);
                 }
             }
             back_to_normal(&mut sim);
+
+            // The simulated case fans start 6% above their stop point.
+            for f in rep.model.fans.iter().filter(|f| f.role == Role::Case) {
+                let stop = sim.stop_of(&f.id);
+                assert!((stop..stop + 3.5).contains(&f.stop), "{}: stop {} instead of {stop}", f.id, f.stop);
+                assert!((stop + 6.0..stop + 13.0).contains(&f.start), "{}: start {}, stops at {stop}", f.id, f.start);
+            }
+            assert!(!rep.notes.iter().any(|n| n.contains("room changed")), "{:?}", rep.notes);
 
             // Predictions against the simulator's truth at unseen speeds.
             let n = rep.model.fans.len();
@@ -1581,6 +1588,11 @@ mod tests {
             let frac: Vec<f32> = rep.model.fans.iter().zip(&pcts).map(|(f, &p)| f.rpm(p) / f.max_rpm()).collect();
             let (tc, tg) = sim.truth(75.0, 105.0, &sim_rpm(&rep.model, &frac, &ids));
             assert!(tc <= 82.0 && tg <= 74.0, "seed {seed}: balanced reaches {tc} / {tg} C");
+            // Balanced is as good as silent when the PC idles.
+            let (_, _, pcts) = optimize::settle(&rep.model, &bal.fans, 30.0, 10.0).unwrap();
+            let rpm: Vec<f32> = rep.model.fans.iter().zip(&pcts).map(|(f, &p)| f.rpm(p)).collect();
+            let idle = model::cost(&rep.model, &rpm) - rep.model.room_db;
+            assert!(idle < 2.0, "seed {seed}: {idle} dB above the room at idle");
             println!(
                 "seed {seed}: sim time {:.0} s, {calls} progress calls, mean error {mae:.2} C, worst {worst:.2} C, \
                  Balanced full load predicted {pc:.1}/{pg:.1} C, true {tc:.1}/{tg:.1} C, notes {:?}",
@@ -1596,7 +1608,7 @@ mod tests {
             let stop_at = 80 * k; // progress calls, every 0.5 s of simulated time
             let mut calls = 0;
             let mut spy = Spy::new(&mut sim);
-            let res = run(&mut spy, &Config::default(), &mut |_: &Progress| {
+            let res = run(&mut spy, &Config::default(), &mut |_: &Progress, _: &Snapshot| {
                 calls += 1;
                 calls < stop_at
             });
@@ -1632,7 +1644,7 @@ mod tests {
             for f in faults {
                 spy = spy.at(at, f);
             }
-            let res = run(&mut spy, &Config::default(), &mut |_: &Progress| true);
+            let res = run(&mut spy, &Config::default(), &mut |_: &Progress, _: &Snapshot| true);
             let log = spy.log.clone();
             drop(spy);
             let Err(Stop::Failed(msg)) = res else { panic!("{name} at {at}: {res:?}") };
@@ -1654,7 +1666,7 @@ mod tests {
     fn panic_in_progress_releases_everything() {
         let mut sim = Sim::new(6);
         let mut spy = Spy::new(&mut sim);
-        let res = run(&mut spy, &Config::default(), &mut |p: &Progress| {
+        let res = run(&mut spy, &Config::default(), &mut |p: &Progress, _: &Snapshot| {
             assert!(p.step != 3, "panic at step 3 for the test");
             true
         });
@@ -1665,13 +1677,46 @@ mod tests {
     }
 
     #[test]
+    fn failed_release_is_retried_and_the_watchdog_kept_calm() {
+        let mut sim = Sim::new(9);
+        let mut spy = Spy::new(&mut sim);
+        let mut calls = 0;
+        let mut progress = |_: &Progress, _: &Snapshot| {
+            calls += 1;
+            calls < 100
+        };
+        spy.bad_releases = 40;
+        assert_eq!(run(&mut spy, &Config::default(), &mut progress), Err(Stop::User));
+        assert!(spy.max_gap <= 1.0, "{} s without a beat", spy.max_gap);
+        drop(spy);
+        back_to_normal(&mut sim);
+    }
+
+    #[test]
+    fn inaudible_fan_is_not_louder_than_the_room() {
+        let u = Unit {
+            id: "ite/3".into(),
+            name: "Front".into(),
+            role: Role::Case,
+            members: vec!["ite/3".into()],
+            map: vec![[20.0, 400.0], [100.0, 1500.0]],
+            max_rpm: 1500.0,
+            start: 25.0,
+            stop: 20.0,
+            pts: vec![],
+            spectra: vec![],
+        };
+        assert!(fan_model(&u, Some(-60.0)).db(1500.0).unwrap() < -59.9);
+    }
+
+    #[test]
     fn no_microphone_and_a_fading_one_both_finish_with_notes() {
         for (no_mic, fade) in [(true, false), (false, true)] {
             let mut sim = Sim::new(7);
             let mut spy = Spy::new(&mut sim);
             spy.no_mic = no_mic;
             spy.fade = fade;
-            let rep = run(&mut spy, &Config::default(), &mut |_: &Progress| true);
+            let rep = run(&mut spy, &Config::default(), &mut |_: &Progress, _: &Snapshot| true);
             drop(spy);
             let rep = rep.unwrap_or_else(|e| panic!("no_mic {no_mic} fade {fade}: {e:?}"));
             assert!(rep.notes.iter().any(|n| n.contains("sound") || n.contains("microphone")), "{:?}", rep.notes);
@@ -1684,7 +1729,7 @@ mod tests {
     fn beats_are_never_a_second_apart_and_extend_always_follows_a_read() {
         let mut sim = Sim::new(8);
         let mut spy = Spy::new(&mut sim);
-        let res = run(&mut spy, &Config::default(), &mut |_: &Progress| true);
+        let res = run(&mut spy, &Config::default(), &mut |_: &Progress, _: &Snapshot| true);
         let (gap, bad) = (spy.max_gap, spy.bad_extend);
         drop(spy);
         assert!(res.is_ok(), "{res:?}");

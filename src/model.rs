@@ -1,5 +1,4 @@
 //! Fan maps, noise law and cooling model, and how to fit them (docs/PLAN.md sections 5.3 and 5.5).
-#![allow(dead_code)] // until the optimiser and calibration use it
 
 use crate::config::Role;
 use serde::{Deserialize, Serialize};
