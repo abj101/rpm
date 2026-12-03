@@ -228,7 +228,8 @@ impl Control {
                     let req = match drive {
                         Drive::Firmware => continue,
                         Drive::Manual(v) => {
-                            Req { pct: *v, floor: if cpu.lost { LOST_PERCENT } else { 0.0 }, ..Req::default() }
+                            let floor = if cpu.lost { LOST_PERCENT } else { 0.0 };
+                            Req { pct: *v, floor, fixed: true, ..Req::default() }
                         }
                         Drive::Curve { cpu: cc, gpu: gc } => curve_req(cc, gc, cpu, gpu, cpu_hot, gpu_hot),
                         Drive::Same { fan: from, offset } => {
@@ -241,6 +242,7 @@ impl Control {
                                 ctrl: t.ctrl,
                                 hot: t.hot,
                                 curve: false,
+                                fixed: t.fixed,
                             }
                         }
                     };
@@ -385,12 +387,14 @@ impl Control {
         let forced = req.floor > 0.0 || others_stalled;
 
         // Stop and start (section 5.8 rule 4).
+        let by_hand = req.fixed && req.pct > 0.0;
+        let off_by_hand = req.fixed && !by_hand && !forced;
         let mut started = false;
         if !st.running {
             let asks = want >= start_at
                 && (st.off_s >= MIN_OFF_S || req.hot || forced)
                 && (!gpu || ctx.gpu_temp.is_some_and(|t| t >= GPU_START_C));
-            if !may_stop || asks {
+            if !may_stop || by_hand || (asks && !off_by_hand) {
                 st.running = true;
                 st.on_s = 0.0;
                 st.start_temp = req.ctrl;
@@ -408,7 +412,8 @@ impl Control {
                 (Some(t), Some(s)) => t <= s - STOP_BELOW_START_C,
                 _ => true,
             };
-            if may_stop && want < stop_at && st.on_s >= MIN_RUN_S && temp_ok {
+            let rest = want < stop_at && st.on_s >= MIN_RUN_S && temp_ok;
+            if may_stop && !by_hand && (off_by_hand || rest) {
                 st.running = false;
                 st.off_s = 0.0;
                 st.start_temp = None;
@@ -524,6 +529,8 @@ struct Req {
     hot: bool,
     /// Drive is a curve, so a lost GPU sensor hands it back to the card.
     curve: bool,
+    /// A speed set by hand: 0 is off and anything else turns the fan, with no waiting and no temperature rule.
+    fixed: bool,
 }
 
 /// Percent asked for by a curve pair, the higher of the CPU and GPU curve (section 5.8).
@@ -556,6 +563,7 @@ fn curve_req(cc: &[[f32; 2]], gc: &[[f32; 2]], cpu: Seen, gpu: Seen, cpu_hot: bo
         },
         hot: (!cc.is_empty() && cpu_hot) || (!gc.is_empty() && gpu_hot),
         curve: true,
+        fixed: false,
     }
 }
 
@@ -1445,5 +1453,42 @@ mod tests {
         rig.run(300);
         assert_eq!(rig.last().status.target["ite/3"], 0.0);
         assert_eq!(rig.last().status.alerts, Vec::<String>::new());
+    }
+
+    #[test]
+    fn gpu_fan_set_by_hand_turns_on_a_cold_card() {
+        let mut sim = Sim::new(1);
+        let mut cfg = Config::default(); // Balanced: the GPU fan may stop
+        for (i, id) in ["nvml0/0", "nvml0/1"].into_iter().enumerate() {
+            cfg.fans.push(FanCfg {
+                id: id.into(),
+                name: format!("GPU {i}"),
+                role: Role::Gpu,
+                min: 0.0,
+                max: 100.0,
+                start: 30.0,
+                stop: 30.0,
+            });
+        }
+        let mut c = Control::new(&cfg, None);
+        // Percent set by hand, and what the fans should then do. `None`: off, with the card in charge.
+        for (hand, want) in [(50.0, Some(50.0)), (0.0, None), (45.0, Some(45.0)), (10.0, Some(30.0))] {
+            for id in ["nvml0/0", "nvml0/1"] {
+                cfg.profiles[1].fans.insert(id.into(), Drive::Manual(hand));
+            }
+            c.configure(&cfg, None);
+            let mut s = Status::default();
+            for _ in 0..20 {
+                s = c.tick(&mut sim, 1.0);
+                sim.advance(1.0);
+            }
+            let gpu = s.snapshot.temps.iter().find(|t| t.id == "nvml0").and_then(|t| t.celsius).unwrap();
+            assert!(gpu < 45.0, "the card must be cold for this test, not {gpu}");
+            for f in s.snapshot.fans.iter().filter(|f| f.id.starts_with("nvml")) {
+                assert_eq!(f.duty, want, "{} set to {hand}%", f.id);
+                assert_eq!(f.rpm.unwrap() > 0.0, want.is_some(), "{} set to {hand}%", f.id);
+            }
+            assert!(s.alerts.is_empty(), "{:?}", s.alerts);
+        }
     }
 }
