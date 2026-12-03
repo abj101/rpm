@@ -94,7 +94,7 @@ impl Default for Config {
             active: "Balanced".into(),
             fans: vec![],
             profiles: vec![
-                p("Silent", 88.0, 78.0, 0.6, true, true),
+                p("Silent", 85.0, 78.0, 0.6, true, true),
                 p("Balanced", 80.0, 72.0, 0.8, false, true),
                 p("Gaming", 78.0, 68.0, 1.0, false, false),
                 p("Max Cooling", 70.0, 60.0, 1.0, false, false),

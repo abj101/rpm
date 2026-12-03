@@ -11,6 +11,9 @@ pub const VRM: f32 = 100.0;
 
 /// rpm's limit stays this far below the maker's maximum, where the chip itself starts to slow down.
 const MARGIN: f32 = 5.0;
+/// No ceiling is closer to rpm's limit than this, so nothing runs for hours near the maximum. With `MARGIN` that is
+/// 10 °C below the maker's maximum, where chips age about half as fast. The search in `optimize` goes lower where it can.
+const LIFE_MARGIN: f32 = 5.0;
 /// For models that are not in the table: the lowest maximum of the current Ryzens, and a common one for GeForce.
 const UNKNOWN_CPU: f32 = 89.0;
 const UNKNOWN_GPU: f32 = 88.0;
@@ -50,7 +53,7 @@ pub fn gpu(name: &str, own: Option<f32>) -> f32 {
 }
 
 /// Moves the ceilings of the built-in profiles down by as much as the limits of this PC are below the usual ones.
-/// A ceiling that the user changed stays, unless it is above the limit. Returns whether anything changed.
+/// A ceiling that the user changed stays, unless it is too close to the limit. Returns whether anything changed.
 // ponytail: the config does not say which chip it was made for, so ceilings never go back up after an upgrade.
 pub fn fit(cfg: &mut Config, s: &Snapshot) -> bool {
     let before = cfg.clone();
@@ -65,8 +68,8 @@ pub fn fit(cfg: &mut Config, s: &Snapshot) -> bool {
                 p.gpu_ceiling += gpu - GPU;
             }
         }
-        p.cpu_ceiling = p.cpu_ceiling.min(cpu).max(50.0);
-        p.gpu_ceiling = p.gpu_ceiling.min(gpu).max(50.0);
+        p.cpu_ceiling = p.cpu_ceiling.min(cpu - LIFE_MARGIN).max(50.0);
+        p.gpu_ceiling = p.gpu_ceiling.min(gpu - LIFE_MARGIN).max(50.0);
     }
     *cfg != before
 }
@@ -120,7 +123,7 @@ mod tests {
         let x3d = Snapshot { cpu_limit: Some(84.0), gpu_limit: Some(80.0), ..Snapshot::default() };
         assert!(fit(&mut cfg, &x3d));
         let got: Vec<_> = cfg.profiles.iter().map(|p| (p.cpu_ceiling, p.gpu_ceiling)).collect();
-        assert_eq!(got, [(84.0, 75.0), (74.0, 69.0), (65.0, 65.0), (64.0, 57.0)]);
+        assert_eq!(got, [(79.0, 75.0), (74.0, 69.0), (65.0, 65.0), (64.0, 57.0)]);
         cfg.check().unwrap();
         assert!(!fit(&mut cfg, &x3d), "the second calibration must not lower them again");
     }

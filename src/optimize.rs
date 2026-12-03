@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 pub struct Heat {
     pub cpu: [f32; 2],
     pub gpu: [f32; 2],
+    /// The highest temperatures that rpm allows, `Snapshot::limit`. Ageing counts from there.
+    pub limit: [f32; 2],
 }
 
 /// The best speeds found for one heat level.
@@ -38,6 +40,12 @@ pub struct Solution {
     pub points: Vec<Point>,
 }
 
+/// How much noise in dB less wear is worth. Chips age about twice as fast for every 10 °C (Arrhenius with 0.7 eV),
+/// so going from 10 to 20 °C below the limit is worth a quarter of this. Without it the search would stay right at the
+/// ceiling even where faster fans cannot be heard.
+const WEAR_DB: f64 = 12.0;
+/// Wear below this part of that at the limit (about 23 °C cooler) is not worth any noise, so an idle PC stays quiet.
+const WEAR_FREE: f64 = 0.2;
 /// Margin kept below each ceiling, in °C.
 const MARGIN: f32 = 1.5;
 /// Lowest percent for fans that never stop (CPU, pump, unknown), and for GPU fans.
@@ -67,7 +75,7 @@ pub fn solve(m: &Model, p: &Profile, heat: Heat) -> Result<Solution, String> {
             let load = li as f32 / (LEVELS - 1) as f32;
             let (pc, pg) = loads(heat, family, load);
             let b = [budget(idle[0], cap[0], load, p.gamma), budget(idle[1], cap[1], load, p.gamma)];
-            let (opts, ov) = optimise(m, &sets, f64::from(pc), f64::from(pg), b);
+            let (opts, ov) = optimise(m, &sets, [f64::from(pc), f64::from(pg)], b, heat.limit);
             points.push(point(m, pc, pg, &opts, ov == 0.0));
         }
     }
@@ -280,6 +288,7 @@ struct Ctx<'a> {
     pg: f64,
     /// Highest CPU and GPU temperature allowed.
     budget: [f64; 2],
+    limit: [f32; 2],
     room_e: f64,
     /// Lowest acoustic energy the fans `i..` can still add: a lower bound for pruning.
     rest: Vec<f64>,
@@ -353,6 +362,12 @@ fn eq55(th: &Thermal, flow: f64, pc: f64, pg: f64, n_cpu: f64, n_gpu: f64) -> (f
     let gpu =
         room + f64::from(th.w_gpu) * air + pg * (f64::from(th.a_gpu) + f64::from(th.b_gpu) / n_gpu.max(0.1).powf(0.8));
     (cpu, gpu)
+}
+
+/// What the ageing at these temperatures counts in the search, in dB.
+fn wear(temps: [f64; 2], limit: [f32; 2]) -> f64 {
+    let one = |(t, l): (f64, f32)| (2f64.powf((t - f64::from(l)) / 10.0) - WEAR_FREE).max(0.0);
+    WEAR_DB * temps.into_iter().zip(limit).map(one).sum::<f64>()
 }
 
 /// Heat of one family at load `load`: 0 CPU-only (GPU idle), 1 GPU-only (CPU idle), 2 both.
@@ -486,14 +501,14 @@ fn point(m: &Model, pc: f32, pg: f32, opts: &[Opt], ok: bool) -> Point {
 
 /// Best speeds for one heat and budget, with the total overshoot (0 when within budget). Up to `EXACT_FANS` the
 /// search is exact, then a finer pass around the result. Above, coordinate descent from all fans at top speed.
-fn optimise(m: &Model, sets: &[FanSet], pc: f64, pg: f64, budget: [f64; 2]) -> (Vec<Opt>, f64) {
+fn optimise(m: &Model, sets: &[FanSet], heat: [f64; 2], budget: [f64; 2], limit: [f32; 2]) -> (Vec<Opt>, f64) {
     let pick =
         |sets: &[FanSet], chosen: &[usize]| -> Vec<Opt> { chosen.iter().zip(sets).map(|(&j, s)| s.opts[j]).collect() };
-    let ctx = Ctx::new(m, sets, pc, pg, budget);
+    let ctx = Ctx::new(m, sets, heat, budget, limit);
     if sets.len() <= EXACT_FANS {
         let coarse = best_of(&ctx);
         let refined = refine(m, sets, &pick(sets, &coarse.chosen));
-        let fine = best_of(&Ctx::new(m, &refined, pc, pg, budget));
+        let fine = best_of(&Ctx::new(m, &refined, heat, budget, limit));
         (pick(&refined, &fine.chosen), fine.ov)
     } else {
         let chosen = descend(&ctx);
@@ -588,12 +603,12 @@ fn best_of(c: &Ctx) -> Best {
 }
 
 impl<'a> Ctx<'a> {
-    fn new(m: &'a Model, sets: &'a [FanSet], pc: f64, pg: f64, budget: [f64; 2]) -> Self {
+    fn new(m: &'a Model, sets: &'a [FanSet], [pc, pg]: [f64; 2], budget: [f64; 2], limit: [f32; 2]) -> Self {
         let mut rest = vec![0.0; sets.len() + 1];
         for i in (0..sets.len()).rev() {
             rest[i] = rest[i + 1] + sets[i].opts[0].energy;
         }
-        Self { m, sets, pc, pg, budget, room_e: 10f64.powf(f64::from(m.room_db) / 10.0), rest }
+        Self { m, sets, pc, pg, budget, limit, room_e: 10f64.powf(f64::from(m.room_db) / 10.0), rest }
     }
 
     /// Adds fan `i` at option `o`. Fans before `i` are at `chosen`. `prev` is the speed fan `i` had in `a`.
@@ -614,7 +629,7 @@ impl<'a> Ctx<'a> {
         let th = &self.m.thermal;
         let (tc, tg) = eq55(th, a.flow, self.pc, self.pg, speeds[th.cpu_fan], speeds[th.gpu_fan]);
         let ov = (tc - self.budget[0]).max(tg - self.budget[1]).max(0.0);
-        (ov, cost_of(a.energy + rest, a.tone, a.beats))
+        (ov, cost_of(a.energy + rest, a.tone, a.beats) + wear([tc, tg], self.limit) as f32)
     }
 
     fn dfs(&self, i: usize, a: Acc, speeds: &mut [f64], chosen: &mut [usize], best: &mut Best) {
@@ -657,7 +672,7 @@ impl<'a> Ctx<'a> {
 
     fn key(&self, chosen: &[usize]) -> (f64, f32) {
         let (tc, tg, cost) = self.evaluate(chosen);
-        ((tc - self.budget[0]).max(tg - self.budget[1]).max(0.0), cost)
+        ((tc - self.budget[0]).max(tg - self.budget[1]).max(0.0), cost + wear([tc, tg], self.limit) as f32)
     }
 }
 
@@ -679,7 +694,7 @@ mod tests {
         }
     }
 
-    const HEAT: Heat = Heat { cpu: [30.0, 75.0], gpu: [10.0, 105.0] };
+    const HEAT: Heat = Heat { cpu: [30.0, 75.0], gpu: [10.0, 105.0], limit: [90.0, 83.0] };
 
     fn profile(i: usize) -> Profile {
         Config::default().profiles.swap_remove(i)
@@ -748,7 +763,7 @@ mod tests {
         for n in [6, 7] {
             let m = random_model(&mut rng, n);
             let sets = sets_of(&m, &profile(0)).unwrap();
-            let ctx = Ctx::new(&m, &sets, 75.0, 105.0, [0.0, 0.0]);
+            let ctx = Ctx::new(&m, &sets, [75.0, 105.0], [0.0, 0.0], HEAT.limit);
             for _ in 0..200 {
                 let chosen: Vec<usize> = sets.iter().map(|s| (rng.unit() * s.opts.len() as f64) as usize).collect();
                 let rpm: Vec<f32> = chosen.iter().zip(&sets).map(|(&j, s)| s.opts[j].rpm).collect();
@@ -873,7 +888,7 @@ mod tests {
             let m = random_model(&mut rng, 3);
             let sets = sets_of(&m, &profile(0)).unwrap();
             for budget in [[60.0, 50.0], [75.0, 60.0], [30.0, 30.0]] {
-                let ctx = Ctx::new(&m, &sets, 75.0, 105.0, budget);
+                let ctx = Ctx::new(&m, &sets, [75.0, 105.0], budget, HEAT.limit);
                 let found = best_of(&ctx);
                 // Every combination, with the same key.
                 let mut best = (f64::INFINITY, f32::INFINITY);

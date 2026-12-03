@@ -117,9 +117,17 @@ impl FanModel {
     }
 }
 
+impl Model {
+    /// Level of the room and all fans at these percents, without the penalties of `cost`.
+    pub fn level(&self, percent: &[f32]) -> f32 {
+        let db = self.fans.iter().zip(percent).filter_map(|(f, &p)| f.db(f.rpm(p)));
+        10.0 * db.chain([self.room_db]).map(|d| 10f32.powf(d / 10.0)).sum::<f32>().log10()
+    }
+}
+
 impl NoiseLaw {
     /// `[rpm, dB]` of points clearly above the room. With fewer than two distinct speeds `k` is 50; `k` is
-    /// always kept within 30-70, pulled gently towards 50. `None` without any point.
+    /// always kept within 30-90 (a real CPU cooler had 80), pulled gently towards 50. `None` without any point.
     pub fn fit(points: &[[f32; 2]]) -> Option<Self> {
         let pts: Vec<[f64; 2]> = points
             .iter()
@@ -135,7 +143,7 @@ impl NoiseLaw {
         let sxx: f64 = pts.iter().map(|p| (p[0] - mx).powi(2)).sum();
         let sxy: f64 = pts.iter().map(|p| (p[0] - mx) * (p[1] - my)).sum();
         // Least squares with the penalty K_PULL * (k - 50)^2. With no spread, sxx is 0 and k is exactly 50.
-        let k = ((sxy + K_PULL * 50.0) / (sxx + K_PULL)).clamp(30.0, 70.0);
+        let k = ((sxy + K_PULL * 50.0) / (sxx + K_PULL)).clamp(30.0, 90.0);
         let a = my - k * mx;
         Some(Self { a: a as f32, k: k as f32 })
     }

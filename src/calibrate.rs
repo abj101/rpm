@@ -88,7 +88,7 @@ pub enum Stop {
     Failed(String),
 }
 
-/// Runs the whole sequence, about 23 minutes. `progress` returns false to stop. Whatever happens, also on a panic,
+/// Runs the whole sequence, about 18 minutes. `progress` returns false to stop. Whatever happens, also on a panic,
 /// the load is off and every fan is back with the firmware when this returns.
 /// A panic inside `progress` (or anywhere else) is turned into `Stop::Failed` after the fans are released.
 pub fn run(
@@ -265,6 +265,8 @@ impl Rig for LiveRig<'_> {
 // State shared by all steps. Every wait goes through `tick`.
 
 type R<T> = Result<T, Stop>;
+/// Recordings of all fans at 100% and at 50%. `None` without a usable microphone.
+type Loud = Option<[Vec<f32>; 2]>;
 
 const TICK_S: f32 = 0.5;
 /// Sensors with an abort limit, and their labels. A reading at or above `Snapshot::limit` stops the run.
@@ -290,16 +292,24 @@ const RELEASE_TRIES: u32 = 20;
 /// Until the fans have reached the speeds of a cooling run. Its temperatures count from here.
 const RAMP_S: f32 = 12.0;
 /// Length of the steps in seconds, for the progress bar: everything but the noise sweep, and the sweep per group.
-const FIXED_S: f32 = 860.0;
-const GROUP_S: f32 = 85.0;
+const FIXED_S: f32 = 650.0;
+const GROUP_S: f32 = 60.0;
 /// This far below the limits that abort, a cooling run stops early and is repeated with less heat or more air.
 const HOT_MARGIN_C: f32 = 3.0;
 const LEAST_SHARE: f32 = 0.25;
 /// Lowest duty for CPU, pump and unknown fans, and for the GPU, which the card refuses below.
 const FLOOR_PCT: f32 = 20.0;
 const GPU_FLOOR_PCT: f32 = 30.0;
-/// Case fans while other groups are measured. Above their stop point, so they keep turning.
-const CASE_QUIET_PCT: f32 = 25.0;
+/// The search for the lowest speed of case fans starts here, in these steps.
+const CASE_LOW_PCT: f32 = 25.0;
+const STOP_STEP_PCT: f32 = 4.0;
+/// Length of a recording. The level of steady noise then repeats within about 0.2 dB.
+const LISTEN_S: f32 = 4.0;
+/// A fan that raises the level by less than this cannot be told from the room.
+const AUDIBLE_DB: f32 = 1.0;
+/// Length of a cooling run after the ramp. The first one starts cold and needs longer.
+const RUN_S: f32 = 36.0;
+const FIRST_RUN_S: f32 = 60.0;
 /// Room level used without a microphone (a guess on the same scale as the fans).
 const NO_MIC_ROOM_DB: f32 = 30.0;
 /// Fallback watts when the PC does not report them, as the plan says.
@@ -603,11 +613,11 @@ fn turns([was, now]: [Option<f32>; 2], most: f32) -> bool {
     was.zip(now).is_some_and(|(w, n)| w > 0.0 && n > 0.0 && w <= most && n <= most && n > 0.8 * w && n < 2.0 * w)
 }
 
-/// Fan duty used for a role while other groups are measured. Case fans stay above their stop point.
+/// Fan duty while other groups are measured. What may stop does: four case fans at 25% hid the quieter speeds of the
+/// measured fan. 0 gives GPU fans back to the card.
 fn quiet_pct(role: Role) -> f32 {
     match role {
-        Role::Case => CASE_QUIET_PCT,
-        Role::Gpu => GPU_FLOOR_PCT,
+        Role::Case | Role::Gpu => 0.0,
         Role::Cpu | Role::Pump | Role::Unknown => FLOOR_PCT,
     }
 }
@@ -631,16 +641,21 @@ fn group_key(id: &str) -> String {
 /// Starting from a list of fan ids, what each board fan does: its role and whether it reacts at all.
 impl Cal<'_, '_> {
     /// Step 1: every fan with a readable RPM is nudged. Empty headers and fans that ignore the duty are left out.
-    fn preflight(&mut self, cfg: &Config) -> R<Vec<Unit>> {
+    /// Also records all fans at 100% and 50% for `mic_check`.
+    fn preflight(&mut self, cfg: &Config) -> R<(Vec<Unit>, Loud)> {
         let fans: Vec<Fan> = self.snap.fans.iter().filter(|f| f.rpm.is_some()).cloned().collect();
         // All at once, and slowly enough for a graphics card that has to start its fans first.
         let mut seen = Vec::new();
+        let mut loud = Vec::new();
         for pct in [100.0, 50.0] {
             for f in &fans {
                 self.set(&f.id, pct, false)?;
             }
             self.steady()?;
             seen.push(self.snap.clone());
+            if loud.len() + 1 == seen.len() {
+                loud.extend(self.record(LISTEN_S)?);
+            }
         }
         let mut units: Vec<Unit> = Vec::new();
         for f in &fans {
@@ -681,6 +696,7 @@ impl Cal<'_, '_> {
                 self.give_back(&u);
                 continue;
             }
+            u.max_rpm = top;
             if u.role == Role::Case && top > PUMP_RPM {
                 u.role = Role::Unknown;
                 self.note(format!("{} is very fast and may be a pump, so it is never stopped.", u.name));
@@ -705,7 +721,7 @@ impl Cal<'_, '_> {
             return fail("No NVIDIA GPU fan was found. Calibration needs the GPU fans to model the GPU.");
         }
         self.total = FIXED_S + GROUP_S * units.len() as f32;
-        Ok(units)
+        Ok((units, loud.try_into().ok()))
     }
 
     /// Sets every fan of the group to `pct`. A GPU fan below the card's lowest duty goes back to the card.
@@ -724,8 +740,8 @@ impl Cal<'_, '_> {
     /// until the fans have slowed down.
     fn quiet_others(&mut self, units: &[Unit], skip: &[usize]) -> R<()> {
         for (_, u) in units.iter().enumerate().filter(|(i, _)| !skip.contains(i)) {
-            let pct = if u.role == Role::Gpu { 0.0 } else { quiet_pct(u.role) };
-            self.hold(u, pct, true)?;
+            let pct = quiet_pct(u.role);
+            self.hold(u, pct, pct > 0.0)?;
         }
         self.steady()
     }
@@ -764,26 +780,17 @@ impl Cal<'_, '_> {
         Ok(None)
     }
 
-    /// Step 2: room, then fans at 60% and 100%. Any problem means no sound at all, with a note.
-    fn mic_check(&mut self, units: &[Unit]) -> R<Option<dsp::Spectrum>> {
+    /// Step 2: the quiet room, against all fans at 100% and 50% from step 1. Any problem means no sound at all, with a
+    /// note. Also tells whether similar fans throb at equal settings.
+    fn mic_check(&mut self, units: &[Unit], loud: Loud) -> R<Option<dsp::Spectrum>> {
+        let Some([top, mid]) = &loud else { return Ok(None) };
         self.say(2, "Listening to the room");
         self.quiet_others(units, &[])?;
-        let Some(room) = self.record(6.0)? else {
+        let Some(room) = self.record(LISTEN_S)? else {
             return Ok(None);
         };
         let room_spec = dsp::Spectrum::of(&room);
         let room_db = room_spec.level();
-        let mut loud = Vec::new();
-        for pct in [60.0, 100.0] {
-            for u in units.iter().filter(|u| u.role != Role::Gpu) {
-                self.hold(u, pct, true)?;
-            }
-            self.say(2, format!("Listening to the fans at {pct:.0}%"));
-            self.steady()?;
-            let Some(s) = self.record(6.0)? else { return Ok(None) };
-            loud.push(s);
-        }
-        let (mid, top) = (&loud[0], &loud[1]);
         self.p.level = Some(dsp::Spectrum::of(top).level() - room_db);
         let mut problem = None;
         if dsp::clipped(mid) || dsp::clipped(top) {
@@ -800,7 +807,15 @@ impl Cal<'_, '_> {
                 self.no_sound(p);
                 Ok(None)
             }
-            None => Ok(Some(room_spec)),
+            None => {
+                let case: Vec<f32> = units.iter().filter(|u| u.role == Role::Case).map(|u| u.max_rpm).collect();
+                let alike = |a: f32, b: f32| (a - b).abs() < 0.1 * a.max(b);
+                let similar = (0..case.len()).any(|i| case[..i].iter().any(|&b| alike(case[i], b)));
+                if let Some((hz, _)) = dsp::beat(mid).filter(|(_, d)| similar && *d > 0.15) {
+                    self.note(format!("Case fans throb together {hz:.1} times a second at equal settings."));
+                }
+                Ok(Some(room_spec))
+            }
         }
     }
 
@@ -812,8 +827,8 @@ impl Cal<'_, '_> {
         // Lowest duty seen turning, and the speed there.
         let mut low: Vec<[f32; 2]> = units.iter().map(|u| u.map[0]).collect();
         let mut turning = case.clone();
-        let mut d = CASE_QUIET_PCT;
-        while d >= 4.0 && !turning.is_empty() {
+        let mut d = CASE_LOW_PCT;
+        while d >= STOP_STEP_PCT && !turning.is_empty() {
             for &i in &turning {
                 self.hold(&units[i], d, false)?;
             }
@@ -827,12 +842,15 @@ impl Cal<'_, '_> {
             });
             for &i in &on {
                 low[i] = [d, rpm_of(&self.snap, &units[i].id).unwrap_or(0.0)];
+                if d == CASE_LOW_PCT && low[i][1] < units[i].map[0][1] {
+                    units[i].map.insert(0, low[i]);
+                }
             }
             for &i in &off {
                 self.hold(&units[i], 0.0, false)?;
             }
             turning = on;
-            d -= 3.0;
+            d -= STOP_STEP_PCT;
         }
         for &i in &case {
             self.hold(&units[i], 0.0, false)?;
@@ -856,10 +874,10 @@ impl Cal<'_, '_> {
             let before = self.snap.clone();
             self.wait(1.0)?;
             for &i in &still {
-                units[i].start = (d + 3.0).clamp(units[i].stop, 100.0);
+                units[i].start = (d + STOP_STEP_PCT).clamp(units[i].stop, 100.0);
             }
             still.retain(|&i| !turns([&before, &self.snap].map(|s| rpm_of(s, &units[i].id)), 1.1 * units[i].max_rpm));
-            d += 3.0;
+            d += STOP_STEP_PCT;
         }
         for &i in &case {
             if low[i][0] < units[i].map[0][0] && low[i][1] < units[i].map[0][1] {
@@ -869,35 +887,42 @@ impl Cal<'_, '_> {
         Ok(())
     }
 
-    /// Step 3 for one group: its room, then 4 duties with recordings, then the stop search for case fans.
+    /// Step 3 for one group: its room with every fan quiet, then falling duties with recordings until the fan cannot be
+    /// heard. `stops` finds the lower speeds of case fans.
     fn measure(&mut self, units: &mut [Unit], gi: usize, room: &mut Option<dsp::Spectrum>) -> R<()> {
         let mut u = units[gi].clone();
-        // Fans start from standstill, so the measured group gets its low duty early.
-        self.hold(&u, quiet_pct(u.role), true)?;
-        self.quiet_others(units, &[gi])?;
+        self.quiet_others(units, &[])?;
+        // CPU fans and pumps turn at their lowest speed now, so that point is free.
+        if quiet_pct(u.role) > 0.0 {
+            u.map.push([quiet_pct(u.role), rpm_of(&self.snap, &u.id).unwrap_or(0.0)]);
+        }
         if let Some(before) = room.as_ref().map(dsp::Spectrum::level) {
-            *room = self.record(6.0)?.map(|r| dsp::Spectrum::of(&r));
+            *room = self.record(LISTEN_S)?.map(|r| dsp::Spectrum::of(&r));
             let drift = room.as_ref().map_or(0.0, |r| (r.level() - before).abs());
             if drift > 3.0 {
                 self.note(format!("The room changed by {drift:.1} dB before {} was measured.", u.name));
             }
         }
-        let duties: &[f32] = if u.role == Role::Gpu { &[100.0, 75.0, 50.0, 30.0] } else { &[100.0, 70.0, 45.0, 25.0] };
+        let duties: &[f32] = if u.role == Role::Gpu { &[100.0, 70.0, 50.0, 30.0] } else { &[100.0, 65.0, 40.0] };
+        let mut heard = true;
         for &d in duties {
             self.say(3, format!("Listening to {} at {d:.0}%", u.name));
             self.hold(&u, d, true)?;
             self.steady()?;
             let rpm = rpm_of(&self.snap, &u.id).unwrap_or(0.0);
-            if let Some(r) = room.as_ref() {
-                match self.record(6.0)? {
+            if let Some(r) = room.as_ref().filter(|_| heard) {
+                match self.record(LISTEN_S)? {
                     Some(s) => {
                         let raw = dsp::Spectrum::of(&s);
                         let above = raw.level() - r.level();
                         let alone = raw.minus(r);
-                        if above >= 3.0 {
+                        let tones = raw.tones_above(r);
+                        if above >= AUDIBLE_DB {
                             u.pts.push([rpm, alone.level()]);
                         }
-                        u.tones.push((rpm, raw.tones_above(r)));
+                        // Slower will not be louder.
+                        heard = above >= AUDIBLE_DB || !tones.is_empty();
+                        u.tones.push((rpm, tones));
                         self.p.level = Some(above.max(0.0));
                     }
                     None => *room = None,
@@ -925,13 +950,12 @@ impl Cal<'_, '_> {
         Ok(())
     }
 
-    /// Step 3, all groups, then the pairs of similar case fans that may beat.
+    /// Step 3, all groups, then the lowest speeds of the case fans.
     fn sweep(&mut self, units: &mut [Unit], room: &mut Option<dsp::Spectrum>) -> R<()> {
         for gi in 0..units.len() {
             self.measure(units, gi, room)?;
         }
         self.stops(units)?;
-        self.beat_pairs(units, room)?;
         if room.is_none() {
             // Measured and guessed levels do not mix.
             units.iter_mut().for_each(|u| {
@@ -941,44 +965,13 @@ impl Cal<'_, '_> {
         }
         Ok(())
     }
-
-    /// Two case fans with nearly equal top speed are run together, and the throb is measured.
-    fn beat_pairs(&mut self, units: &[Unit], room: &mut Option<dsp::Spectrum>) -> R<()> {
-        for a in 0..units.len() {
-            for b in a + 1..units.len() {
-                let (x, y) = (&units[a], &units[b]);
-                let similar = x.role == Role::Case
-                    && y.role == Role::Case
-                    && (x.max_rpm - y.max_rpm).abs() < 0.1 * x.max_rpm.max(y.max_rpm);
-                if !similar || room.is_none() {
-                    continue;
-                }
-                self.say(3, format!("Listening for throb between {} and {}", x.name, y.name));
-                self.quiet_others(units, &[a, b])?;
-                self.hold(x, 70.0, true)?;
-                self.hold(y, 70.0, true)?;
-                self.steady()?;
-                let Some(s) = self.record(6.0)? else {
-                    *room = None;
-                    return Ok(());
-                };
-                if let Some((hz, _)) = dsp::beat(&s).filter(|(_, d)| *d > 0.15) {
-                    self.note(format!(
-                        "{} and {} throb together {hz:.1} times a second at equal settings.",
-                        x.name, y.name
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
-/// The 8 Plackett-Burman runs for up to 7 groups: 7 cyclic shifts of a 7-run design, then all low.
-/// `true` is high. Only the first `n` columns are used.
+/// The 8 Plackett-Burman runs for up to 7 groups: 7 cyclic shifts of a 7-run design, then all high, which shows the
+/// most that the fans can do. `true` is high. Only the first `n` columns are used.
 fn design(n: usize) -> Vec<Vec<bool>> {
     let g = [1, 1, 1, 0, 1, 0, 0];
-    (0..8).map(|i| (0..n).map(|j| i < 7 && g[(j + 7 - i) % 7] == 1).collect()).collect()
+    (0..8).map(|i| (0..n).map(|j| i == 7 || g[(j + 7 - i) % 7] == 0).collect()).collect()
 }
 
 impl Cal<'_, '_> {
@@ -1091,7 +1084,7 @@ impl Cal<'_, '_> {
                 let low = |u: &Unit| if u.role == Role::Gpu { self.gpu_low } else { 35.0 };
                 let duties: Vec<f32> = units.iter().zip(high).map(|(u, &h)| if h { 100.0 } else { low(u) }).collect();
                 let share = self.share;
-                if let Some(run) = self.watch(units, &duties, 60.0 + RAMP_S)? {
+                if let Some(run) = self.watch(units, &duties, RAMP_S + if k == 0 { FIRST_RUN_S } else { RUN_S })? {
                     break run;
                 }
                 if self.share != share {
@@ -1209,12 +1202,13 @@ fn with_solutions(m: &Model, cfg: &Config, heat: optimize::Heat, units: &[Unit])
 }
 
 /// Heat levels: the idle watts read at the start, and the highest watts of the loaded runs.
-fn heat_of(runs: &[Run], idle: [f32; 2]) -> optimize::Heat {
+fn heat_of(runs: &[Run], idle: [f32; 2], limit: [f32; 2]) -> optimize::Heat {
     let top = |f: fn(&Run) -> f32, i: usize| runs.iter().map(f).fold(idle[i], f32::max);
-    optimize::Heat { cpu: [idle[0], top(|r| r.p_cpu, 0)], gpu: [idle[1], top(|r| r.p_gpu, 1)] }
+    optimize::Heat { cpu: [idle[0], top(|r| r.p_cpu, 0)], gpu: [idle[1], top(|r| r.p_gpu, 1)], limit }
 }
 
-/// Runs Balanced at the speeds where it settles under full load. Returns them in percent, and adds the run.
+/// Runs Balanced at the speeds where it settles under full load. Returns them in percent and the measured noise in dB
+/// above the room, and adds the run.
 fn run_balanced(
     c: &mut Cal,
     m: &Model,
@@ -1222,7 +1216,8 @@ fn run_balanced(
     units: &[Unit],
     heat: optimize::Heat,
     runs: &mut Vec<Run>,
-) -> R<Vec<f32>> {
+    room: Option<f32>,
+) -> R<(Vec<f32>, Option<f32>)> {
     let p = cfg.profiles.iter().find(|p| p.name == "Balanced");
     let p = p.or_else(|| cfg.profiles.iter().find(|p| p.name == cfg.active)).unwrap_or(&cfg.profiles[0]);
     let (_, _, pcts) = optimize::settle(m, &p.fans, heat.cpu[1], heat.gpu[1])
@@ -1234,10 +1229,14 @@ fn run_balanced(
     c.start_load()?;
     let run =
         c.watch(units, &pcts, 48.0 + RAMP_S)?.ok_or(Stop::Failed("the new curves let the PC get too hot".into()))?;
+    let noise = match room {
+        Some(room) => c.record(LISTEN_S)?.map(|s| dsp::Spectrum::of(&s).level() - room),
+        None => None,
+    };
     c.set_load(0.0, false)?;
     runs.push(run);
     c.settled(runs)?;
-    Ok(pcts)
+    Ok((pcts, noise))
 }
 
 /// Step 5: fit, solve every profile, run Balanced under full load, refit once if it is off by more than 3 C.
@@ -1256,10 +1255,10 @@ fn solve_and_check(
     let fans = units.iter().map(|u| fan_model(u, room)).collect();
     let mut model = Model { room_db: room.unwrap_or(NO_MIC_ROOM_DB), fans, thermal };
     let mut tries = 0;
-    let (out, check, pcts, heat) = loop {
-        let heat = heat_of(&runs, idle);
+    let (out, check, pcts, heat, noise) = loop {
+        let heat = heat_of(&runs, idle, ["cpu", "nvml0"].map(|id| c.snap.limit(id)));
         let out = with_solutions(&model, cfg, heat, units)?;
-        let pcts = run_balanced(c, &model, &out, units, heat, &mut runs)?;
+        let (pcts, noise) = run_balanced(c, &model, &out, units, heat, &mut runs, room)?;
         let r = &runs[runs.len() - 1];
         let (pc, pg) = model.thermal.temps(r.p_cpu, r.p_gpu, &r.speeds);
         let check = [[pc, pg], [r.cpu, r.gpu]];
@@ -1268,12 +1267,28 @@ fn solve_and_check(
             if !good {
                 c.note("The PC did not warm up as expected even after a correction. Watch the temperatures at first.");
             }
-            break (out, check, pcts, heat);
+            // The check is a measurement too, right where the PC will run, so the final curves use it as well.
+            model.thermal = fit(&runs)?.0;
+            let out = with_solutions(&model, cfg, heat, units)?;
+            break (out, check, pcts, heat, noise);
         }
         tries += 1;
         c.total += 60.0;
         model.thermal = fit(&runs)?.0;
     };
+    // The first cooling run had every fan at 100%.
+    let w = |p: [f32; 2]| format!("{:.0}+{:.0} W", p[0], p[1]);
+    let best = &runs[0];
+    c.note(format!("Full load is {}.", w([best.p_cpu, best.p_gpu])));
+    c.note(format!("All fans at 100%: CPU {:.0}°, GPU {:.0}° (measured).", best.cpu, best.gpu));
+    for p in &out.profiles {
+        let Some((cpu, gpu, pcts)) = optimize::settle(&model, &p.fans, heat.cpu[1], heat.gpu[1]) else { continue };
+        let db = room.map_or(String::new(), |r| format!(", {:+.0} dB", model.level(&pcts) - r));
+        c.note(format!("{}: CPU {cpu:.0}°, GPU {gpu:.0}°{db}.", p.name));
+    }
+    if let Some(db) = noise {
+        c.note(format!("Balanced was measured at {db:+.0} dB over the quiet room."));
+    }
     let speed = |f: &FanModel, pct: f32| f.rpm(pct) / f.max_rpm();
     let at: Vec<f32> = model.fans.iter().zip(&pcts).map(|(f, &p)| speed(f, p)).collect();
     let (c0, g0) = model.thermal.temps(heat.cpu[1], heat.gpu[1], &at);
@@ -1301,8 +1316,8 @@ fn plan(c: &mut Cal, cfg: &Config) -> R<Report> {
     }
     let cfg = &cfg;
     c.say(1, "Checking the fans");
-    let mut units = c.preflight(cfg)?;
-    let mut room = c.mic_check(&units)?;
+    let (mut units, loud) = c.preflight(cfg)?;
+    let mut room = c.mic_check(&units, loud)?;
     c.sweep(&mut units, &mut room)?;
     let (runs, idle) = c.cooling(&units)?;
     let mut rep = solve_and_check(c, cfg, &units, runs, room.as_ref().map(dsp::Spectrum::level), idle)?;
@@ -1613,7 +1628,7 @@ mod tests {
             let rep = res.unwrap_or_else(|e| panic!("seed {seed}: {e:?}"));
             assert!(mono, "progress went back");
             assert_eq!(bad_extend, 0);
-            assert!(total < 25.0 * 60.0, "seed {seed}: {total} s of simulated time");
+            assert!(total < 18.5 * 60.0, "seed {seed}: {total} s of simulated time");
             for p in &rep.config.profiles {
                 for f in &rep.model.fans {
                     assert!(p.fans.contains_key(&f.id), "{}: no drive for {}", p.name, f.id);
@@ -1625,7 +1640,7 @@ mod tests {
             for f in rep.model.fans.iter().filter(|f| f.role == Role::Case) {
                 let stop = sim.stop_of(&f.id);
                 assert!((stop..stop + 3.5).contains(&f.stop), "{}: stop {} instead of {stop}", f.id, f.stop);
-                assert!((stop + 6.0..stop + 13.0).contains(&f.start), "{}: start {}, stops at {stop}", f.id, f.start);
+                assert!((stop + 6.0..stop + 15.0).contains(&f.start), "{}: start {}, stops at {stop}", f.id, f.start);
             }
             assert!(!rep.notes.iter().any(|n| n.contains("room changed")), "{:?}", rep.notes);
 
@@ -1660,7 +1675,7 @@ mod tests {
             let (_, _, pcts) = optimize::settle(&rep.model, &bal.fans, 30.0, 10.0).unwrap();
             let rpm: Vec<f32> = rep.model.fans.iter().zip(&pcts).map(|(f, &p)| f.rpm(p)).collect();
             let idle = model::cost(&rep.model, &rpm) - rep.model.room_db;
-            assert!(idle < 2.0, "seed {seed}: {idle} dB above the room at idle");
+            assert!(idle < 3.0, "seed {seed}: {idle} dB above the room at idle");
             println!(
                 "seed {seed}: sim time {:.0} s, {calls} progress calls, mean error {mae:.2} C, worst {worst:.2} C, \
                  Balanced full load predicted {pc:.1}/{pg:.1} C, true {tc:.1}/{tg:.1} C, notes {:?}",
@@ -1691,20 +1706,20 @@ mod tests {
 
     #[test]
     fn every_abort_path_gives_up_with_help_and_cools_first() {
-        // Injection times: 100 s is in the sweep, 1000 s in the cooling runs.
+        // Injection times: 100 s is in the sweep, 700 s in the cooling runs.
         let cases: Vec<(&str, Vec<Inject>, &str, f32)> = vec![
             ("cpu sensor", vec![Inject::Fault(Fault::SensorMissing("cpu".into()))], "CPU", 100.0),
-            ("cpu sensor", vec![Inject::Fault(Fault::SensorMissing("cpu".into()))], "CPU", 1000.0),
+            ("cpu sensor", vec![Inject::Fault(Fault::SensorMissing("cpu".into()))], "CPU", 700.0),
             ("stalled", board_gpu(Fault::Stalled), "0 RPM", 100.0),
-            // At 1000 s the GPU may already be near its limit, which stops the run first.
-            ("stalled", board_gpu(Fault::Stalled), "reached", 1000.0),
+            // At 700 s the GPU may already be near its limit, which stops the run first.
+            ("stalled", board_gpu(Fault::Stalled), "reached", 700.0),
             ("stolen", board_gpu(|id| Fault::Stolen(id, 33.0)), "another program", 100.0),
-            ("stolen", board_gpu(|id| Fault::Stolen(id, 33.0)), "another program", 1000.0),
+            ("stolen", board_gpu(|id| Fault::Stolen(id, 33.0)), "another program", 700.0),
             ("write", board_gpu(Fault::WriteFails), "could not set", 100.0),
-            ("write", board_gpu(Fault::WriteFails), "could not set", 1000.0),
+            ("write", board_gpu(Fault::WriteFails), "could not set", 700.0),
             ("overheat", vec![Inject::Watts(400.0, 400.0)], "reached", 100.0),
-            ("overheat", vec![Inject::Watts(400.0, 400.0)], "reached", 1000.0),
-            ("stuck", vec![Inject::Fault(Fault::SensorStuck("cpu".into()))], "stuck", 1000.0),
+            ("overheat", vec![Inject::Watts(400.0, 400.0)], "reached", 700.0),
+            ("stuck", vec![Inject::Fault(Fault::SensorStuck("cpu".into()))], "stuck", 700.0),
         ];
         for (name, faults, word, at) in cases {
             let mut sim = Sim::new(5);
