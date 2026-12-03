@@ -203,4 +203,29 @@ mod tests {
         assert_eq!(pick(&cfg, &["explorer.exe".into()]), "Balanced");
         assert_eq!(pick(&cfg, &["explorer.exe".into(), "game.EXE".into()]), "Gaming");
     }
+
+    #[test]
+    fn controls_pauses_and_resumes_in_real_time() {
+        use crate::{config::Drive, hw::Mode};
+        let mut cfg = Config::default();
+        cfg.profiles[1].fans = [("ite/3".to_string(), Drive::Manual(60.0))].into();
+        let app = App::start(cfg, None, true);
+        let mode_is = |want: Mode| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(8) {
+                if app.shared().status.snapshot.fans.iter().any(|f| f.id == "ite/3" && f.mode == want) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(mode_is(Mode::Software));
+        app.pause();
+        assert!(mode_is(Mode::Firmware));
+        assert!(app.shared().idle);
+        app.resume();
+        assert!(mode_is(Mode::Software));
+        assert_eq!(app.shared().profile, "Balanced");
+    }
 }

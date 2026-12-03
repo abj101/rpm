@@ -48,6 +48,9 @@ const GPU_START_C: f32 = 50.0;
 const GPU_MIN_PCT: f32 = 30.0;
 /// A board fan starts at its start percent for this long.
 const START_KICK_S: f32 = 2.0;
+/// For board fans whose stop and start percent were never measured.
+const UNKNOWN_STOP_PCT: f32 = 20.0;
+const UNKNOWN_START_PCT: f32 = 30.0;
 /// Dwell timer start value: long enough that the first start or stop is never delayed.
 const NEVER_S: f32 = 1.0e9;
 /// Floors of fans that may not stop (section 5.8 rule 4).
@@ -72,6 +75,8 @@ const FIRST_WRITE_PCT: f32 = 50.0;
 const MISMATCH_PCT: f32 = 1.5;
 /// Mismatches in a row before we give the fan back.
 const MISMATCH_TICKS: u32 = 2;
+/// Age of the last write before a GPU fan's reading is compared with it.
+const GPU_SETTLE_S: f32 = 2.0;
 /// Failed writes in a row before we release the fan and keep retrying.
 const WRITE_FAILS_RELEASE: u32 = 5;
 /// Used if the arithmetic ever produces a NaN. Loud, but safe.
@@ -193,7 +198,7 @@ impl Control {
         // Fans that are not listed, or listed as Firmware, are not ours.
         for fan in &snap.fans {
             if matches!(drives.get(&fan.id), None | Some(Drive::Firmware)) {
-                self.free(hw, &fan.id, &mut alerts);
+                self.free(hw, &fan.id, &fan.name, &mut alerts);
             }
         }
 
@@ -230,7 +235,8 @@ impl Control {
                             // Follows the other fan's percent, and keeps that fan's sensor floor.
                             let t = reqs.get(from).copied().unwrap_or_default();
                             Req {
-                                pct: done.get(from).copied().unwrap_or(0.0) + offset,
+                                // Not driven by us right now, for example taken by another program: use what it should do.
+                                pct: done.get(from).copied().unwrap_or(t.pct) + offset,
                                 floor: t.floor,
                                 ctrl: t.ctrl,
                                 hot: t.hot,
@@ -268,17 +274,21 @@ impl Control {
     /// starts afresh: it needs 3 valid readings before it writes again.
     pub fn release(&mut self, hw: &mut dyn Hw) -> Result<(), String> {
         let ids: BTreeSet<String> = self.ids.iter().chain(self.fans.keys()).cloned().collect();
-        let errs: Vec<String> =
-            ids.iter().filter_map(|id| hw.release(id).err().map(|e| format!("{id}: {e}"))).collect();
+        let failed: BTreeMap<String, String> =
+            ids.into_iter().filter_map(|id| hw.release(&id).err().map(|e| (id, e))).collect();
         *self = Self::new(&self.cfg, self.model.as_ref());
-        if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+        // Remembered as held, so that calling this again, or the next tick, tries them again.
+        for id in failed.keys() {
+            self.fans.insert(id.clone(), FanState { held: true, ..FanState::new(None, None) });
+        }
+        if failed.is_empty() { Ok(()) } else { Err(failed.iter().map(|(id, e)| format!("{id}: {e}; ")).collect()) }
     }
 
-    /// Forgets a fan we control and gives it back if we hold it.
-    fn free(&mut self, hw: &mut dyn Hw, id: &str, alerts: &mut Vec<String>) {
-        let Some(st) = self.fans.remove(id) else { return };
-        if st.written.is_some() {
-            give_back(hw, id, id, alerts);
+    /// Gives a fan back if we hold it, then forgets it. Tried again on every tick until it works.
+    fn free(&mut self, hw: &mut dyn Hw, id: &str, name: &str, alerts: &mut Vec<String>) {
+        let Some(st) = self.fans.get_mut(id) else { return };
+        if give_back(hw, id, name, st, alerts) {
+            self.fans.remove(id);
         }
     }
 
@@ -295,15 +305,16 @@ impl Control {
             Some(Role::Gpu) => ctx.stop_gpu,
             _ => false,
         };
-        let stop_at = if gpu { GPU_MIN_PCT } else { cfg.as_ref().map_or(0.0, |c| c.stop) };
-        let start_at = if gpu { GPU_MIN_PCT } else { cfg.as_ref().map_or(0.0, |c| c.start) };
+        let stop_at = if gpu { GPU_MIN_PCT } else { known(cfg.as_ref().map(|c| c.stop), UNKNOWN_STOP_PCT) };
+        let start_at = if gpu { GPU_MIN_PCT } else { known(cfg.as_ref().map(|c| c.start), UNKNOWN_START_PCT) };
         let model_fan = self.model.as_ref().and_then(|m| m.fans.iter().find(|f| f.id == id));
         let st = self.fans.entry(id.to_string()).or_insert_with(|| FanState::new(fan.rpm, model_fan));
         st.since_write += ctx.dt;
 
         // Invariant 7: a fan we set that reads another duty, or the firmware, twice in a row is not ours any more.
         // The reading may lag one tick behind our write, so a value that matches the write before is fine.
-        if let Some(w) = st.written {
+        // The graphics driver may take longer, so a GPU fan is judged only once its last write has settled.
+        if let Some(w) = st.written.filter(|_| !gpu || st.since_write >= GPU_SETTLE_S) {
             let bad = match fan.mode {
                 Mode::Firmware => true,
                 Mode::Software => fan.duty.is_some_and(|d| {
@@ -315,14 +326,11 @@ impl Control {
             if st.mismatch >= MISMATCH_TICKS {
                 st.given_up = true;
                 st.mismatch = 0;
-                st.written = None;
-                if let Err(e) = hw.release(id) {
-                    alerts.push(format!("{name}: release failed: {e}"));
-                }
             }
         }
         if st.given_up {
-            alerts.push(format!("{name} is controlled by another program, so rpm let it go. Configure retries."));
+            give_back(hw, id, name, st, alerts);
+            alerts.push(format!("Another program controls {name}, so rpm let it go. Press Save to retry."));
             return None;
         }
 
@@ -427,8 +435,7 @@ impl Control {
 
         // Invariant 5: a fan commanded to turn that reads 0 RPM is kicked to 100 %, then retried every minute.
         let rpm = fan.rpm;
-        let on_pct = if gpu { GPU_MIN_PCT } else { cfg.as_ref().map_or(0.0, |c| c.stop) };
-        let commanded = st.running && d >= on_pct;
+        let commanded = st.running && d >= stop_at;
         let mut d = d;
         if st.stall_kick_s > 0.0 {
             st.stall_kick_s -= ctx.dt;
@@ -467,6 +474,11 @@ impl Control {
 
         emit(hw, id, name, gpu, st, Some(d), alerts)
     }
+}
+
+/// 0 means that the fan was never measured.
+fn known(v: Option<f32>, default: f32) -> f32 {
+    v.filter(|v| *v > 0.0).unwrap_or(default)
 }
 
 /// Percent that `stop` means for a fan: board fans get 0 %, GPU fans go back to the card.
@@ -590,11 +602,16 @@ fn model_step(m: &FanModel, cur: f32, target: f32, dt: f32) -> Option<f32> {
     Some(m.percent(10f32.powf((db - m.noise.a) / k)))
 }
 
-/// Releases a fan to the firmware, alerting if the hardware refuses.
-fn give_back(hw: &mut dyn Hw, id: &str, name: &str, alerts: &mut Vec<String>) {
-    if let Err(e) = hw.release(id) {
-        alerts.push(format!("{name}: could not give back to the firmware: {e}"));
+/// Releases a fan to the firmware if we hold it. False if the hardware refused; call again on the next tick.
+fn give_back(hw: &mut dyn Hw, id: &str, name: &str, st: &mut FanState, alerts: &mut Vec<String>) -> bool {
+    st.written = None;
+    if st.held {
+        match hw.release(id) {
+            Ok(()) => st.held = false,
+            Err(e) => alerts.push(format!("{name}: could not give back to the firmware, retrying: {e}")),
+        }
     }
+    !st.held
 }
 
 /// Writes `want` when it moved 0.5 points or more, or went stale. `None` gives the fan back.
@@ -609,9 +626,7 @@ fn emit(
     alerts: &mut Vec<String>,
 ) -> Option<f32> {
     let Some(want) = want else {
-        if st.written.take().is_some() {
-            give_back(hw, id, name, alerts);
-        }
+        give_back(hw, id, name, st, alerts);
         return None;
     };
     // NaN never reaches `set`. The card refuses duties below 30 %.
@@ -623,6 +638,8 @@ fn emit(
         Some(w) => (d - w).abs() >= WRITE_STEP_PCT || st.since_write >= STALE_S,
     };
     if need {
+        // Also after an error: the write may have got half way.
+        st.held = true;
         match hw.set(id, d) {
             Ok(()) => {
                 st.prev_written = st.written;
@@ -631,12 +648,12 @@ fn emit(
                 st.fails = 0;
             }
             Err(e) => {
-                // Not held any more, so the next tick tries again.
+                // Unknown now, so the next tick tries again.
                 st.written = None;
                 st.fails += 1;
                 alerts.push(format!("{name}: write failed ({e}), retrying"));
                 if st.fails == WRITE_FAILS_RELEASE {
-                    give_back(hw, id, name, alerts);
+                    give_back(hw, id, name, st, alerts);
                 }
             }
         }
@@ -719,7 +736,10 @@ struct FanState {
     running: bool,
     /// Percent the slew has reached, which is what we hold once written.
     cur: f32,
-    /// Duty last accepted by `set`. `None` when we do not hold the fan.
+    /// We may have changed the fan since the last successful release. Set before the first write, and cleared
+    /// only by a release that worked, so that a busy chip can never leave a fan behind in manual mode.
+    held: bool,
+    /// Duty last accepted by `set`. `None` when unknown.
     written: Option<f32>,
     prev_written: Option<f32>,
     /// Seconds since the last accepted write.
@@ -775,6 +795,7 @@ mod tests {
         releases: Vec<String>,
         beats: u32,
         beat_fails: bool,
+        release_fails: bool,
     }
 
     impl Hw for Rec {
@@ -787,7 +808,7 @@ mod tests {
         }
         fn release(&mut self, fan: &str) -> Res<()> {
             self.releases.push(fan.into());
-            self.sim.release(fan)
+            if self.release_fails { Err("bus is busy".into()) } else { self.sim.release(fan) }
         }
         fn beat(&mut self) -> Res<()> {
             self.beats += 1;
@@ -811,7 +832,8 @@ mod tests {
 
     impl Rig {
         fn new(cfg: &Config, model: Option<&Model>, sim: Sim) -> Self {
-            let hw = Rec { sim, sets: Vec::new(), releases: Vec::new(), beats: 0, beat_fails: false };
+            let hw =
+                Rec { sim, sets: Vec::new(), releases: Vec::new(), beats: 0, beat_fails: false, release_fails: false };
             Self { hw, ctl: Control::new(cfg, model), ticks: Vec::new() }
         }
 
@@ -1341,5 +1363,87 @@ mod tests {
             }
             assert_eq!(rig.hw.beats as usize, rig.ticks.len());
         }
+    }
+
+    fn mode(rig: &mut Rig, id: &str) -> Mode {
+        rig.hw.read().fans.iter().find(|f| f.id == id).unwrap().mode
+    }
+
+    /// One fan with a fixed speed, the others with the firmware.
+    fn one_fixed(id: &str) -> Config {
+        let mut cfg = Config { fans: fan_cfgs(), ..Config::default() };
+        cfg.profiles[1].fans = [(id.to_string(), Drive::Manual(50.0))].into();
+        cfg
+    }
+
+    #[test]
+    fn failed_hand_back_is_retried() {
+        let cfg = one_fixed("ite/3");
+        let mut to_bios = cfg.clone();
+        to_bios.profiles[1].fans.clear();
+        let mut rig = Rig::new(&cfg, None, Sim::new(1));
+        rig.run(10);
+        assert_eq!(mode(&mut rig, "ite/3"), Mode::Software);
+        // The user gives the fan to the BIOS while the chip is busy.
+        rig.hw.release_fails = true;
+        rig.ctl.configure(&to_bios, None);
+        rig.run(5);
+        assert_eq!(mode(&mut rig, "ite/3"), Mode::Software);
+        assert!(!rig.last().status.alerts.is_empty());
+        rig.hw.release_fails = false;
+        rig.run(1);
+        assert_eq!(mode(&mut rig, "ite/3"), Mode::Firmware);
+
+        // The same for pausing.
+        rig.ctl.configure(&cfg, None);
+        rig.run(10);
+        rig.hw.release_fails = true;
+        assert!(rig.ctl.release(&mut rig.hw).is_err());
+        assert!(rig.ctl.release(&mut rig.hw).is_err());
+        rig.hw.release_fails = false;
+        assert!(rig.ctl.release(&mut rig.hw).is_ok());
+        assert_eq!(mode(&mut rig, "ite/3"), Mode::Firmware);
+    }
+
+    #[test]
+    fn fan_is_given_back_even_after_a_failed_write() {
+        let cfg = one_fixed("ite/3");
+        let mut rig = Rig::new(&cfg, None, Sim::new(1));
+        rig.run(30);
+        rig.hw.sim.fault(Fault::WriteFails("ite/3".into()));
+        let mut faster = cfg.clone();
+        faster.profiles[1].fans = [("ite/3".to_string(), Drive::Manual(90.0))].into();
+        rig.ctl.configure(&faster, None);
+        rig.run(2);
+        assert_eq!(mode(&mut rig, "ite/3"), Mode::Software);
+        faster.profiles[1].fans.clear();
+        rig.ctl.configure(&faster, None);
+        rig.run(1);
+        assert_eq!(mode(&mut rig, "ite/3"), Mode::Firmware);
+    }
+
+    #[test]
+    fn follower_keeps_going_when_its_leader_is_taken() {
+        let mut cfg = one_fixed("ite/3");
+        cfg.profiles[1].fans.insert("ite/4".into(), Drive::Same { fan: "ite/3".into(), offset: 5.0 });
+        let mut rig = Rig::new(&cfg, None, Sim::new(1));
+        rig.run(60);
+        rig.hw.sim.fault(Fault::Stolen("ite/3".into(), 80.0));
+        rig.run(120);
+        assert!(!rig.last().status.target.contains_key("ite/3"));
+        assert!((rig.last().status.target["ite/4"] - 55.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn unmeasured_fan_stops_without_a_stall_alarm() {
+        let mut cfg = one_fixed("ite/3");
+        cfg.profiles[1].stop_case = true;
+        let f = cfg.fans.iter_mut().find(|f| f.id == "ite/3").unwrap();
+        (f.min, f.start, f.stop) = (0.0, 0.0, 0.0);
+        cfg.profiles[1].fans = [("ite/3".to_string(), Drive::Manual(0.0))].into();
+        let mut rig = Rig::new(&cfg, None, Sim::new(1));
+        rig.run(300);
+        assert_eq!(rig.last().status.target["ite/3"], 0.0);
+        assert_eq!(rig.last().status.alerts, Vec::<String>::new());
     }
 }
