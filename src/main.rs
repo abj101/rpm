@@ -2,12 +2,14 @@
 
 mod audio;
 mod config;
+mod control;
 mod dsp;
 mod fan_test;
 mod gpu_test;
 mod hw;
 mod load;
 mod model;
+mod optimize;
 mod shell;
 mod ui;
 mod watchdog;
