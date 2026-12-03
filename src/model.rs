@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 pub struct Model {
     /// Level of the room alone, in the same dB as the fans.
     pub room_db: f32,
+    /// Watts of the CPU and of the GPU, each idle and under the calibration load. Missing in models of older versions.
+    #[serde(default)]
+    pub heat: Option<[[f32; 2]; 2]>,
     pub fans: Vec<FanModel>,
     pub thermal: Thermal,
 }
@@ -118,6 +121,11 @@ impl FanModel {
 }
 
 impl Model {
+    /// The quiet room in dB of full scale. `None` if the calibration had no microphone: its stand-in is positive.
+    pub fn room(&self) -> Option<f32> {
+        (self.room_db < 0.0).then_some(self.room_db)
+    }
+
     /// Level of the room and all fans at these percents, without the penalties of `cost`.
     pub fn level(&self, percent: &[f32]) -> f32 {
         let db = self.fans.iter().zip(percent).filter_map(|(f, &p)| f.db(f.rpm(p)));
@@ -526,7 +534,7 @@ mod tests {
             cpu_fan: 0,
             gpu_fan: 0,
         };
-        Model { room_db: 20.0, fans, thermal }
+        Model { room_db: 20.0, heat: None, fans, thermal }
     }
 
     /// A PC with the truth of calibration_sim.py: priors times random factors (zones CPU, four case, GPU).

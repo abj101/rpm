@@ -1253,10 +1253,11 @@ fn solve_and_check(
     let fit = |runs: &[Run]| Thermal::fit(runs, &roles, 1.0).map_err(|e| Stop::Failed(format!("cooling model: {e}")));
     let (thermal, _) = fit(&runs)?;
     let fans = units.iter().map(|u| fan_model(u, room)).collect();
-    let mut model = Model { room_db: room.unwrap_or(NO_MIC_ROOM_DB), fans, thermal };
+    let mut model = Model { room_db: room.unwrap_or(NO_MIC_ROOM_DB), heat: None, fans, thermal };
     let mut tries = 0;
     let (out, check, pcts, heat, noise) = loop {
         let heat = heat_of(&runs, idle, ["cpu", "nvml0"].map(|id| c.snap.limit(id)));
+        model.heat = Some([heat.cpu, heat.gpu]);
         let out = with_solutions(&model, cfg, heat, units)?;
         let (pcts, noise) = run_balanced(c, &model, &out, units, heat, &mut runs, room)?;
         let r = &runs[runs.len() - 1];

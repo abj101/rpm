@@ -157,7 +157,7 @@ impl Capture {
             self.client.Reset().map_err(lost)?;
             self.client.Start().map_err(lost)?;
         }
-        let out = self.collect(want);
+        let out = self.collect(want, false);
         // Stop on every path so the mic is not left open after an error.
         unsafe {
             let _ = self.client.Stop();
@@ -165,7 +165,23 @@ impl Capture {
         out
     }
 
-    fn collect(&self, want: usize) -> Res<Vec<f32>> {
+    /// Gives `each` pieces of `n` samples until it returns false. Sound may be missing between and within them.
+    pub fn stream(&mut self, n: usize, mut each: impl FnMut(&[f32]) -> bool) -> Res<()> {
+        unsafe { self.client.Start() }.map_err(lost)?;
+        let done = loop {
+            match self.collect(n, true) {
+                Ok(s) if each(&s) => {}
+                r => break r.map(drop),
+            }
+        };
+        unsafe {
+            let _ = self.client.Stop();
+        }
+        done
+    }
+
+    /// `gaps`: lost samples are no error.
+    fn collect(&self, want: usize, gaps: bool) -> Res<Vec<f32>> {
         let mut out = Vec::with_capacity(want);
         let mut first = true;
         let mut last = Instant::now();
@@ -178,6 +194,7 @@ impl Capture {
                     break;
                 }
                 self.packet(&mut out, &mut first)?;
+                first |= gaps;
                 got = true;
             }
             if got {

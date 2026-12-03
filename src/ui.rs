@@ -4,11 +4,19 @@ mod draw;
 mod font;
 mod view;
 
-use crate::{app::App, config::Config, model::Model, shell};
+use crate::{
+    app::App,
+    config::Config,
+    model::Model,
+    monitor::{self, Heard},
+    shell,
+};
 use draw::Canvas;
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
+    sync::mpsc::Receiver,
+    time::Instant,
 };
 use view::{Action, HEIGHT, Input, Key, View, WIDTH};
 use windows::{
@@ -22,6 +30,9 @@ use windows::{
 };
 
 const TIMER: usize = 1;
+/// Turning fans and live sound, only while the window is visible.
+const ANIMATION: usize = 2;
+const FRAME_MS: u32 = 33;
 /// A click on the tray icon.
 const TRAY: u32 = WM_APP;
 /// Sent by a second rpm, which then ends: show the window.
@@ -47,8 +58,15 @@ struct Ui {
     taskbar: u32,
     /// Scale the window has now.
     scale: i32,
-    /// Last canvas shown, to repaint only on change.
-    shown: Vec<u8>,
+    /// Last canvas, to repaint only on change.
+    shown: Option<Canvas>,
+    /// `shown` is what the view looks like now.
+    fresh: bool,
+    /// Switched on by the user. Dropping it switches the microphone off.
+    mic: Option<Receiver<Heard>>,
+    /// Windows is set to show animations.
+    motion: bool,
+    last_frame: Instant,
     /// The user chose Pause, so a resume after sleep must not undo it.
     user_paused: bool,
 }
@@ -101,7 +119,11 @@ pub fn run(sim: bool, hidden: bool) {
         tray: None,
         taskbar: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         scale,
-        shown: Vec::new(),
+        shown: None,
+        fresh: false,
+        mic: None,
+        motion: motion(),
+        last_frame: Instant::now(),
         user_paused: false,
     };
     unsafe {
@@ -154,6 +176,66 @@ pub fn run(sim: bool, hidden: bool) {
     }
 }
 
+/// The user has not switched animations off in Windows.
+fn motion() -> bool {
+    let mut on = windows::core::BOOL(1);
+    let _ =
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), Default::default()) };
+    on.as_bool()
+}
+
+/// Starts or stops the animation to fit what is on screen.
+fn animate(hwnd: HWND) {
+    let Some(st) = (unsafe { state(hwnd) }) else { return };
+    let wanted = {
+        let Ok(mut u) = st.try_borrow_mut() else { return };
+        u.last_frame = Instant::now();
+        u.motion || u.mic.is_some()
+    };
+    unsafe {
+        if wanted && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+            SetTimer(Some(hwnd), ANIMATION, FRAME_MS, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), ANIMATION);
+        }
+    }
+}
+
+fn on_frame(hwnd: HWND) {
+    let Some(st) = (unsafe { state(hwnd) }) else { return };
+    let u = &mut *st.borrow_mut();
+    let dt = u.last_frame.elapsed().as_secs_f32().min(0.2);
+    u.last_frame = Instant::now();
+    if u.motion {
+        u.view.spin(dt);
+    }
+    if listen(u) {
+        u.mic = None;
+    }
+    repaint(hwnd, u);
+}
+
+/// Passes on what the microphone heard. Returns true if it has stopped.
+fn listen(u: &mut Ui) -> bool {
+    let Some(mic) = &u.mic else { return false };
+    let mut failed = false;
+    for h in mic.try_iter() {
+        failed |= matches!(h, Heard::Failed(_));
+        u.view.hear(h);
+    }
+    failed
+}
+
+/// Draws the view and asks Windows to show it, if it looks different.
+fn repaint(hwnd: HWND, u: &mut Ui) {
+    let c = u.view.draw();
+    if u.shown.as_ref().is_none_or(|s| s.px != c.px) {
+        u.shown = Some(c);
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
+    u.fresh = true;
+}
+
 /// For problems before there is a window.
 fn alert(text: &str) {
     unsafe { MessageBoxW(None, &HSTRING::from(text), w!("rpm"), MB_OK | MB_ICONWARNING) };
@@ -163,6 +245,7 @@ fn show(hwnd: HWND) {
     unsafe {
         on_timer(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        animate(hwnd);
         let _ = SetForegroundWindow(hwnd);
     }
 }
@@ -257,11 +340,22 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
                     Err(e) => u.view.message(&format!("Save failed: {e}")),
                 }
             }
+            Action::Listen(on) => {
+                st.borrow_mut().mic = on.then(monitor::start);
+                animate(hwnd);
+            }
             Action::Close => {
-                st.borrow_mut().shown = Vec::new();
+                {
+                    // Nobody expects a closed window to listen.
+                    let u = &mut *st.borrow_mut();
+                    u.mic = None;
+                    u.view.deaf();
+                    u.shown = None;
+                }
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
+                animate(hwnd);
             }
             Action::MoveWindow => unsafe {
                 // Nothing is borrowed here: the move loop sends messages to this window.
@@ -357,6 +451,7 @@ fn refresh(hwnd: HWND) {
         let mut u = st.borrow_mut();
         let changed = u.scale != k;
         u.scale = k;
+        u.fresh = false;
         changed
     };
     unsafe {
@@ -383,20 +478,15 @@ fn on_timer(hwnd: HWND) {
         u.app.as_ref().map(App::shared).map_or(vec![], |s| u.view.update(&s))
     };
     run_actions(hwnd, acts);
-    let changed = {
-        let u = &mut *st.borrow_mut();
-        // A hidden window is not repainted; the next paint draws the current view anyway.
-        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            let c = u.view.draw();
-            let differs = c.px != u.shown;
-            u.shown = c.px;
-            differs
-        } else {
-            false
-        }
-    };
-    if changed {
-        refresh(hwnd);
+    let u = &mut *st.borrow_mut();
+    // Nothing else takes it while the window is minimised.
+    if listen(u) {
+        u.mic = None;
+    }
+    // A hidden window is not repainted; the next paint draws the current view anyway.
+    u.fresh = false;
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        repaint(hwnd, u);
     }
 }
 
@@ -465,9 +555,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let dc = BeginPaint(hwnd, &mut ps);
                 if let Some(st) = state(hwnd) {
                     let u = &mut *st.borrow_mut();
-                    let c = u.view.draw();
-                    u.shown = c.px.clone();
-                    blit(dc, &c, u.scale);
+                    if !u.fresh {
+                        u.shown = Some(u.view.draw());
+                        u.fresh = true;
+                    }
+                    if let Some(c) = &u.shown {
+                        blit(dc, c, u.scale);
+                    }
                 }
                 let _ = EndPaint(hwnd, &ps);
             }
@@ -534,8 +628,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == ANIMATION => {
+            on_frame(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER => {
             on_timer(hwnd);
+            LRESULT(0)
+        }
+        // Also sent when it is minimised and restored.
+        WM_SIZE => {
+            animate(hwnd);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if let Some(st) = unsafe { state(hwnd) }
+                && let Ok(mut u) = st.try_borrow_mut()
+            {
+                u.motion = motion();
+            }
+            animate(hwnd);
             LRESULT(0)
         }
         WM_CLOSE => {

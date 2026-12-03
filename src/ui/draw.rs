@@ -234,6 +234,90 @@ impl Canvas {
         self.draw_str(x, y, s, Ink::Black, None)
     }
 
+    /// A 120 mm case fan from the front, `n` px square, 20 or more (see `small_fan`): square frame, four screw holes
+    /// (from 24 px), and swept blades around the hub, `turn` revolutions clockwise.
+    pub fn fan(&mut self, x: i32, y: i32, n: i32, turn: f32) {
+        const BLADES: f32 = 7.0;
+        /// Samples per pixel and axis, so that the blades move smoothly although a pixel is black or white.
+        const SUB: i32 = 4;
+        let r = n as f32 / 2.0;
+        let (rim, tip, hub) = (r - 0.8, r - 2.1, r * 0.3);
+        // Screw holes: an even number of pixels across (three would be a plus sign), whole pixels from the edge.
+        let hole = 2.0 * (n as f32 * 0.0275).round().max(1.0);
+        let from_centre = r - (n as f32 * 0.11 - hole / 2.0).round().max(2.0) - hole / 2.0;
+        let holes = n >= 24;
+        let dark = |u: f32, v: f32| {
+            let d = u.hypot(v);
+            if d > rim {
+                return false;
+            }
+            if d > tip || d < hub {
+                return d > tip || (n >= 40 && d < hub * 0.35);
+            }
+            if d < hub + (r * 0.07).max(1.2) {
+                return true;
+            }
+            // Tips trail the roots, and blades get wider outwards.
+            let out = (d - hub) / (tip - hub);
+            let a = v.atan2(u) / std::f32::consts::TAU - turn + 0.11 * out;
+            (a * BLADES).rem_euclid(1.0) > 0.60 + 0.06 * out
+        };
+        let frame = Rect::new(x, y, n, n);
+        self.fill(frame, Ink::White);
+        for py in 1..n - 1 {
+            for px in 1..n - 1 {
+                let at = |p: i32, k: i32| p as f32 + (k as f32 + 0.5) / SUB as f32 - r;
+                let hits = (0..SUB * SUB).filter(|k| dark(at(px, k % SUB), at(py, k / SUB))).count() as i32;
+                // By the middle of the pixel, not by samples: those would make a small hole square.
+                let mid = |p: i32| (p as f32 + 0.5 - r).abs() - from_centre;
+                if 2 * hits > SUB * SUB || (holes && mid(px).hypot(mid(py)) < hole / 2.0 - 0.1) {
+                    self.paint(x + px, y + py, Ink::Black);
+                }
+            }
+        }
+        if n >= 32 {
+            return self.rr_frame(frame);
+        }
+        // Only the corner pixels are off: the usual round corners would touch the holes.
+        self.frame(frame);
+        for (cx, cy) in [(0, 0), (n - 1, 0), (0, n - 1), (n - 1, n - 1)] {
+            self.paint(x + cx, y + cy, Ink::White);
+        }
+    }
+
+    /// The same in 16 px, where seven blades are mush: four, placed by hand, standing still.
+    pub fn small_fan(&mut self, x: i32, y: i32) {
+        // Row, first and last column of the top blade within the frame. The others are it turned by 90 degrees.
+        const BLADE: [(i32, i32, i32); 5] = [(1, 4, 7), (2, 3, 7), (3, 4, 8), (4, 5, 8), (6, 6, 6)];
+        self.fill(Rect::new(x, y, 16, 16), Ink::White);
+        for (r, c) in BLADE.into_iter().flat_map(|(r, a, b)| (a..=b).map(move |c| (r, c))) {
+            for (dx, dy) in [(c, r), (13 - r, c), (13 - c, 13 - r), (r, 13 - c)] {
+                self.paint(x + 1 + dx, y + 1 + dy, Ink::Black);
+            }
+        }
+        for (a, b) in [((1, 0), (14, 0)), ((1, 15), (14, 15)), ((0, 1), (0, 14)), ((15, 1), (15, 14))] {
+            self.line((x + a.0, y + a.1), (x + b.0, y + b.1));
+        }
+    }
+
+    /// Copies all of `c` to `(x, y)`.
+    pub fn stamp(&mut self, x: i32, y: i32, c: &Canvas) {
+        for (i, &p) in c.px.iter().enumerate() {
+            self.paint(x + i as i32 % c.w, y + i as i32 / c.w, if p == 1 { Ink::Black } else { Ink::White });
+        }
+    }
+
+    /// Text in `k` times the size. Returns the width.
+    pub fn text_big(&mut self, x: i32, y: i32, s: &str, k: i32) -> i32 {
+        let mut small = Canvas::new(text_width(s), HEIGHT);
+        small.text(0, 0, s);
+        for (i, _) in small.px.iter().enumerate().filter(|(_, p)| **p == 1) {
+            let (px, py) = (i as i32 % small.w, i as i32 / small.w);
+            self.fill(Rect::new(x + k * px, y + k * py, k, k), Ink::Black);
+        }
+        small.w * k
+    }
+
     /// Vertically centred, cut with an ellipsis if too long.
     pub fn text_in(&mut self, r: Rect, s: &str, align: Align) {
         let out = if text_width(s) <= r.w {
@@ -696,6 +780,73 @@ mod tests {
         c.text(16, 540, "Ponytail ships a dull, lazy sheet of quiet fans.");
         c.text(16, 560, "[ ] { } ( ) < > = + - _ * / \\ ^ ~ ` @ # $ % & ?");
         c
+    }
+
+    #[test]
+    fn fan_turns_and_repeats_after_one_blade() {
+        let at = |turn: f32| {
+            let mut c = Canvas::new(25, 25);
+            c.fan(0, 0, 25, turn);
+            c.px
+        };
+        assert_ne!(at(0.0), at(0.05));
+        let differ = at(0.0).iter().zip(&at(1.0 / 7.0)).filter(|(a, b)| a != b).count();
+        assert!(differ < 10, "{differ} pixels");
+    }
+
+    /// The program's icon is the fan of the window. After a change: `cargo test writes_icon -- --ignored`, then see
+    /// `build.rs`.
+    #[test]
+    #[ignore = "writes assets/rpm.ico"]
+    fn writes_icon() {
+        let sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+        let images = sizes.map(|n: i32| {
+            // Large ones are small ones with big pixels, as everything in the window.
+            let k = if n >= 128 { n / 64 } else { 1 };
+            let mut c = Canvas::new(n / k, n / k);
+            match n {
+                16 => c.small_fan(0, 0),
+                _ => c.fan(0, 0, n / k, 0.02),
+            }
+            let mut b: Vec<u8> = [40, n, 2 * n].iter().flat_map(|v| v.to_le_bytes()).collect();
+            b.extend([1, 0, 32, 0]);
+            b.resize(40, 0);
+            for y in (0..n / k).rev().flat_map(|y| std::iter::repeat_n(y, k as usize)) {
+                for x in (0..n / k).flat_map(|x| std::iter::repeat_n(x, k as usize)) {
+                    let v = if c.px[(y * c.w + x) as usize] == 1 { 0 } else { 255 };
+                    let corner = [0, c.w - 1].contains(&x) && [0, c.h - 1].contains(&y);
+                    let outside = corner || (c.w >= 32 && corner_gap(Rect::new(0, 0, c.w, c.h), x, y));
+                    let a = if outside { 0 } else { 255 };
+                    b.extend([v, v, v, a]);
+                }
+            }
+            // The old 1-bit mask, unused with alpha.
+            b.resize(b.len() + ((n + 31) / 32 * 4 * n) as usize, 0);
+            b
+        });
+        let mut out = vec![0, 0, 1, 0, sizes.len() as u8, 0];
+        let mut at = 6 + 16 * sizes.len();
+        for (n, b) in sizes.iter().zip(&images) {
+            out.extend([*n as u8, *n as u8, 0, 0, 1, 0, 32, 0]);
+            out.extend((b.len() as u32).to_le_bytes());
+            out.extend((at as u32).to_le_bytes());
+            at += b.len();
+        }
+        out.extend(images.concat());
+        std::fs::write("assets/rpm.ico", out).unwrap();
+    }
+
+    #[test]
+    fn writes_fan_sheet() {
+        let mut c = Canvas::new(330, 110);
+        for i in 0..8 {
+            c.fan(4 + 30 * i, 4, 25, i as f32 / 56.0);
+        }
+        for (x, n) in [(46, 20), (70, 24), (98, 32), (134, 48), (186, 64), (254, 65)] {
+            c.fan(x, 38, n, 0.02);
+        }
+        c.small_fan(4, 38);
+        write_bmp("target/fan-sheet.bmp", &c, 4);
     }
 
     #[test]

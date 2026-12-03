@@ -8,13 +8,17 @@ use crate::{
     config::{Config, Drive, FanCfg, Profile, Role},
     hw::{Fan, Mode},
     model::{FanModel, Model},
-    optimize::interp,
+    monitor::{self, Heard},
+    optimize::{self, Forecast, interp},
 };
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 /// Window content in unscaled pixels.
 pub const WIDTH: i32 = 512;
-pub const HEIGHT: i32 = 400;
+pub const HEIGHT: i32 = 472;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
@@ -53,6 +57,8 @@ pub enum Action {
     Save(Box<Config>),
     Pause,
     Resume,
+    /// Listen with the microphone and answer with `View::hear`, or stop listening.
+    Listen(bool),
     /// The user wants to calibrate: answer with `View::mics`.
     ListMics,
     /// With this `audio::Mic::id`, or without sound.
@@ -72,54 +78,96 @@ pub enum Action {
 // Layout, unscaled. Every control has one rect here, used for both drawing and hit tests.
 const TITLE_H: i32 = 20;
 const PROFILE: Rect = Rect::new(10, 26, 170, 22);
-const TEMPS: Rect = Rect::new(190, 26, 312, 22);
-const LIST: Rect = Rect::new(8, 52, 496, 124);
+/// Switches the microphone. Its level is next to it.
+const MIC: Rect = Rect::new(188, 26, 28, 22);
+const LEVEL: Rect = Rect::new(222, 26, 70, 22);
+const TEMPS: Rect = Rect::new(292, 26, 210, 22);
+const LIST: Rect = Rect::new(8, 52, 496, 172);
 const LIST_Y: i32 = 54;
-const ROW_H: i32 = 20;
+const ROW_H: i32 = 28;
 const VISIBLE: usize = 6;
-const MODE: Rect = Rect::new(12, 184, 170, 22);
-const TAB_CPU: Rect = Rect::new(192, 184, 92, 22);
-const TAB_GPU: Rect = Rect::new(290, 184, 92, 22);
+/// Fan picture of a row, and how many of them make it turn by one blade.
+const FAN: i32 = 25;
+const FRAMES: usize = 32;
+const BLADES: f32 = 7.0;
+/// A picture cannot show 25 turns a second, so it shows one for this many. At 3300 rpm a blade then moves by a third of
+/// the gap to the next one from frame to frame: with more, it would seem to turn backwards.
+const SLOWER: f32 = 40.0;
+
+/// Folder tabs of the lower half.
+const PANELS: [(Panel, &str, Rect); 3] = [
+    (Panel::Curve, "Fan curve", Rect::new(12, 230, 92, 21)),
+    (Panel::Sound, "Sound", Rect::new(108, 230, 72, 21)),
+    (Panel::Compare, "Compare", Rect::new(184, 230, 84, 21)),
+];
+
+// Sound panel: the number on the left, the waveform above the level of the last 80 seconds on the right.
+const BIG_Y: i32 = 262;
+const SIDE: Rect = Rect::new(16, 314, 124, 16);
+const ZERO: Rect = Rect::new(16, 356, 120, 24);
+const TURN_ON: Rect = Rect::new(166, 328, 180, 24);
+const WAVE: Rect = Rect::new(178, 258, 326, 48);
+const HISTORY: Rect = Rect::new(178, 312, 326, 68);
+/// Columns of the level graph per second.
+const PER_SEC: usize = 4;
+
+// Compare panel: the table on the left, sound above temperature on the right.
+const LOADS: [(&str, Rect); 3] = [
+    ("CPU load", Rect::new(12, 256, 84, 22)),
+    ("GPU load", Rect::new(100, 256, 84, 22)),
+    ("Both", Rect::new(188, 256, 54, 22)),
+];
+const CMP_HEAD: i32 = 282;
+const CMP_ROW: i32 = 299;
+const CMP_ROWS: usize = 6;
+const CMP_DB: Rect = Rect::new(284, 258, 220, 59);
+const CMP_TEMP: Rect = Rect::new(284, 322, 220, 59);
+/// Loads that a line is calculated for.
+const STEPS: usize = 21;
+const CMP_EMPTY: &str = "Calibrate first: it measures how loud each fan is and how well it cools. Then this shows the sound and the temperature of every profile at any load.";
+const MODE: Rect = Rect::new(12, 256, 170, 22);
+const TAB_CPU: Rect = Rect::new(192, 256, 92, 22);
+const TAB_GPU: Rect = Rect::new(290, 256, 92, 22);
 /// Which sensor sets the speed of the selected fan.
-const LEADER: Rect = Rect::new(388, 184, 114, 22);
-const SLIDER: Rect = Rect::new(192, 186, 236, 18);
-const SLIDER_VALUE: Rect = Rect::new(432, 184, 68, 22);
-const PLOT: Rect = Rect::new(52, 212, 452, 92);
+const LEADER: Rect = Rect::new(388, 256, 114, 22);
+const SLIDER: Rect = Rect::new(192, 258, 236, 18);
+const SLIDER_VALUE: Rect = Rect::new(432, 256, 68, 22);
+const PLOT: Rect = Rect::new(52, 284, 452, 92);
 const PLOT_PAD: i32 = 8;
-const ALERT: Rect = Rect::new(12, 336, 488, 16);
-const CALIBRATE: Rect = Rect::new(12, 358, 116, 24);
-const INFO: Rect = Rect::new(136, 358, 76, 24);
-const REVERT: Rect = Rect::new(328, 358, 80, 24);
-const SAVE: Rect = Rect::new(420, 358, 80, 24);
+const ALERT: Rect = Rect::new(12, 408, 488, 16);
+const CALIBRATE: Rect = Rect::new(12, 430, 116, 24);
+const INFO: Rect = Rect::new(136, 430, 76, 24);
+const REVERT: Rect = Rect::new(328, 430, 80, 24);
+const SAVE: Rect = Rect::new(420, 430, 80, 24);
 const FAN_DLG: Rect = Rect::new(40, 40, 432, 300);
 const PROFILE_DLG: Rect = Rect::new(40, 24, 432, 352);
 
-// Calibration panel, from y 178 down. Its buttons sit on one row, y 368.
+// Calibration panel, from y 232 down. Its buttons sit on one row, y 440.
 const CAL_WIDTH: i32 = 480;
-const CAL_TEXT_Y: i32 = 184;
-const CAL_MIC_LABEL: Rect = Rect::new(16, 260, 90, 22);
-const CAL_MIC: Rect = Rect::new(110, 260, 300, 22);
-const CAL_HINT: Rect = Rect::new(16, 292, 480, 16);
-const CAL_STEP: Rect = Rect::new(16, 186, 480, 16);
-const CAL_BAR: Rect = Rect::new(16, 210, 480, 14);
-const CAL_LEFT: Rect = Rect::new(16, 240, 480, 16);
-const CAL_LEVEL: Rect = Rect::new(16, 260, 480, 16);
-const CAL_CAPTION: Rect = Rect::new(16, 180, 480, 16);
-const CAL_HEAD_Y: i32 = 196;
-const CAL_ROW_Y: i32 = 212;
+const CAL_TEXT_Y: i32 = 256;
+const CAL_MIC_LABEL: Rect = Rect::new(16, 332, 90, 22);
+const CAL_MIC: Rect = Rect::new(110, 332, 300, 22);
+const CAL_HINT: Rect = Rect::new(16, 364, 480, 16);
+const CAL_STEP: Rect = Rect::new(16, 258, 480, 16);
+const CAL_BAR: Rect = Rect::new(16, 282, 480, 14);
+const CAL_LEFT: Rect = Rect::new(16, 312, 480, 16);
+const CAL_LEVEL: Rect = Rect::new(16, 332, 480, 16);
+const CAL_CAPTION: Rect = Rect::new(16, 252, 480, 16);
+const CAL_HEAD_Y: i32 = 268;
+const CAL_ROW_Y: i32 = 284;
 const CAL_ROWS: usize = 6;
-const CAL_CHECK: Rect = Rect::new(16, 312, 480, 16);
-const CAL_NOTE_Y: i32 = 332;
+const CAL_CHECK: Rect = Rect::new(16, 384, 480, 16);
+const CAL_NOTE_Y: i32 = 404;
 const NOTE_LINES: usize = 2;
 const CAL_FAIL_LINES: usize = 8;
-const CAL_CANCEL: Rect = Rect::new(328, 368, 80, 24);
-const CAL_START: Rect = Rect::new(420, 368, 80, 24);
-const CAL_STOP: Rect = Rect::new(420, 368, 80, 24);
-const CAL_DISCARD: Rect = Rect::new(16, 368, 80, 24);
-const CAL_MORE: Rect = Rect::new(108, 368, 80, 24);
-const CAL_COMPARE: Rect = Rect::new(308, 368, 100, 24);
-const CAL_USE: Rect = Rect::new(420, 368, 80, 24);
-const CAL_OK: Rect = Rect::new(420, 368, 80, 24);
+const CAL_CANCEL: Rect = Rect::new(328, 440, 80, 24);
+const CAL_START: Rect = Rect::new(420, 440, 80, 24);
+const CAL_STOP: Rect = Rect::new(420, 440, 80, 24);
+const CAL_DISCARD: Rect = Rect::new(16, 440, 80, 24);
+const CAL_MORE: Rect = Rect::new(108, 440, 80, 24);
+const CAL_COMPARE: Rect = Rect::new(308, 440, 100, 24);
+const CAL_USE: Rect = Rect::new(420, 440, 80, 24);
+const CAL_OK: Rect = Rect::new(420, 440, 80, 24);
 /// Updates without an answer to Start before the panel gives up.
 const WAIT_UPDATES: u8 = 10;
 /// Longest microphone name in the popup, in characters.
@@ -142,10 +190,26 @@ enum Tab {
     Gpu,
 }
 
+/// What the lower half shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Panel {
+    Curve,
+    Sound,
+    Compare,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Focus {
     Profile,
+    Mic,
     Fans,
+    Panel(Panel),
+    Zero,
+    TurnOn,
+    /// Index into `LOADS`.
+    Load(usize),
+    /// The load that the table of the comparison is for.
+    Cursor,
     Mode,
     CpuTab,
     GpuTab,
@@ -303,6 +367,49 @@ enum Cal {
     Failed(String),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Listening {
+    Off,
+    Opening,
+    /// The name of the microphone.
+    On(String),
+}
+
+/// What the microphone heard since it was switched on.
+#[derive(Clone, Debug)]
+struct Sound {
+    state: Listening,
+    /// Lowest and highest sample per 10 ms, newest last.
+    wave: VecDeque<[f32; 2]>,
+    /// Level in dB of full scale, and the profile in force, per column of the graph. Newest last.
+    history: VecDeque<(f32, String)>,
+    /// Power summed up for the next column, and how many pieces are in it.
+    sum: (f32, usize),
+    /// Power, averaged over about a second.
+    slow: Option<f32>,
+    quietest: f32,
+    /// Level that the user wants to see as 0.
+    zero: Option<f32>,
+}
+
+impl Sound {
+    fn new(state: Listening) -> Self {
+        let (wave, history) = (VecDeque::new(), VecDeque::new());
+        Self { state, wave, history, sum: (0.0, 0), slow: None, quietest: f32::INFINITY, zero: None }
+    }
+}
+
+/// One profile in the comparison.
+#[derive(Clone, Debug)]
+struct Line {
+    name: String,
+    /// `None` for the stored version of a profile with unsaved changes.
+    profile: Option<usize>,
+    active: bool,
+    /// At `STEPS` loads from idle to full.
+    at: Vec<Option<Forecast>>,
+}
+
 pub struct View {
     /// What is shown and edited.
     cfg: Config,
@@ -335,6 +442,20 @@ pub struct View {
     /// Use, Discard or OK was pressed: a calibration result that `Shared` still has is hidden until
     /// `Shared` has none.
     dismissed: bool,
+    panel: Panel,
+    sound: Sound,
+    /// The fan picture at `FRAMES` angles within one blade.
+    frames: Vec<Canvas>,
+    /// Speed shown and angle in turns, by row key.
+    spins: BTreeMap<String, (f32, f32)>,
+    /// Which load is compared: index into `LOADS`.
+    family: usize,
+    /// Load that the table is for, 0-1.
+    cursor: f32,
+    lines: Vec<Line>,
+    /// What `lines` was calculated from.
+    lines_of: Option<(Config, Config, usize)>,
+    watts: [Option<f32>; 2],
 }
 
 impl View {
@@ -363,7 +484,63 @@ impl View {
             cal: Cal::Off,
             guard: false,
             dismissed: false,
+            panel: Panel::Curve,
+            sound: Sound::new(Listening::Off),
+            frames: (0..FRAMES)
+                .map(|i| {
+                    let mut c = Canvas::new(FAN, FAN);
+                    c.fan(0, 0, FAN, i as f32 / FRAMES as f32 / BLADES);
+                    c
+                })
+                .collect(),
+            spins: BTreeMap::new(),
+            family: 2,
+            cursor: 1.0,
+            lines: Vec::new(),
+            lines_of: None,
+            watts: [None, None],
         }
+    }
+
+    /// Turns the fan pictures on by `dt` seconds.
+    pub fn spin(&mut self, dt: f32) {
+        for row in &self.rows {
+            let (rpm, turn) = self.spins.entry(row.key().into()).or_default();
+            // Glides to a new speed, as readings come once a second.
+            *rpm += (finite(row.rpm).unwrap_or(0.0) - *rpm) * (2.0 * dt).min(1.0);
+            *turn = (*turn + *rpm / 60.0 / SLOWER * dt).rem_euclid(1.0);
+        }
+    }
+
+    /// From the microphone, after `Action::Listen(true)`.
+    pub fn hear(&mut self, h: Heard) {
+        let s = &mut self.sound;
+        match h {
+            Heard::Open(name) => s.state = Listening::On(name),
+            Heard::Failed(why) => {
+                self.deaf();
+                self.message = Some(why);
+            }
+            Heard::Sound { wave, db } => {
+                let power = 10f32.powf(db / 10.0);
+                s.slow = Some(s.slow.map_or(power, |p| p + (power - p) / monitor::RATE_HZ as f32));
+                s.wave.extend(wave);
+                s.sum = (s.sum.0 + power, s.sum.1 + 1);
+                if s.sum.1 == monitor::RATE_HZ / PER_SEC {
+                    let level = 10.0 * (s.sum.0 / s.sum.1 as f32).log10();
+                    s.history.push_back((level, self.running.clone()));
+                    s.quietest = s.quietest.min(level);
+                    s.sum = (0.0, 0);
+                }
+                s.wave.drain(..s.wave.len().saturating_sub(WAVE.w as usize - 2));
+                s.history.drain(..s.history.len().saturating_sub(HISTORY.w as usize - 2));
+            }
+        }
+    }
+
+    /// The microphone is off.
+    pub fn deaf(&mut self) {
+        self.sound = Sound::new(Listening::Off);
     }
 
     /// New readings, once per second. Must not disturb what the user is doing. Returns the actions that a
@@ -379,6 +556,7 @@ impl View {
             }
         }
         let temp = |pred: fn(&str) -> bool| snap.temps.iter().find(|t| pred(&t.id)).and_then(|t| finite(t.celsius));
+        self.watts = [finite(snap.cpu_watts), finite(snap.gpu_watts)];
         self.temps = [temp(|id| id == "cpu"), temp(|id| is_card(id) && !id.contains('/'))];
         self.idle = s.idle;
         self.running = s.profile.clone();
@@ -404,10 +582,18 @@ impl View {
             Some(_) if self.dismissed => None,
             Some(c) => Some(c.clone()),
         };
-        self.cal_update(seen)
+        let acts = self.cal_update(seen);
+        self.compare_profiles();
+        acts
     }
 
     pub fn input(&mut self, i: Input) -> Vec<Action> {
+        let acts = self.input_to(i);
+        self.compare_profiles();
+        acts
+    }
+
+    fn input_to(&mut self, i: Input) -> Vec<Action> {
         // Any press or key dismisses a message, so it stays until the user has seen it.
         if matches!(i, Input::Down(..) | Input::Key(_)) {
             self.message = None;
@@ -634,7 +820,13 @@ impl View {
         if self.dirty() {
             return "Changes are not saved yet. Save keeps them.".into();
         }
-        "Drag points. Double-click adds. Delete removes.".into()
+        match (self.panel, &self.sound.state) {
+            (Panel::Curve, _) => "Drag points. Double-click adds. Delete removes.".into(),
+            (Panel::Sound, Listening::On(name)) => format!("{}. Nothing is recorded.", short(name)),
+            (Panel::Sound, _) => String::new(),
+            (Panel::Compare, _) if self.lines.is_empty() => String::new(),
+            (Panel::Compare, _) => "Point at the graphs to read them. Click a profile to use it.".into(),
+        }
     }
 
     /// Writes `ids` into the active profile, one drive for each fan. A fan that becomes "Same as"
@@ -698,10 +890,12 @@ impl View {
                 if std::mem::take(&mut self.swallow_double) {
                     return vec![];
                 }
-                if PLOT.contains(x, y) { self.add_at(x, y) } else { self.main_down(x, y) }
+                let plot = self.panel == Panel::Curve && PLOT.contains(x, y);
+                if plot { self.add_at(x, y) } else { self.main_down(x, y) }
             }
             Input::Move(x, y) => {
                 self.drag_move(x, y);
+                self.point_at_load(x, y);
                 vec![]
             }
             Input::Up(..) => self.drag_end(),
@@ -727,6 +921,19 @@ impl View {
             }
             self.focus = Focus::Fans;
             return vec![];
+        }
+        if MIC.contains(x, y) {
+            self.focus = Focus::Mic;
+            return self.switch_mic();
+        }
+        if let Some((p, ..)) = PANELS.iter().find(|p| p.2.contains(x, y)) {
+            self.show_panel(*p);
+            return vec![];
+        }
+        match self.panel {
+            Panel::Curve => {}
+            Panel::Sound => return self.sound_down(x, y),
+            Panel::Compare => return self.compare_down(x, y),
         }
         if MODE.contains(x, y) {
             self.focus = Focus::Mode;
@@ -755,6 +962,121 @@ impl View {
             return vec![];
         }
         self.buttons_at(x, y)
+    }
+
+    fn show_panel(&mut self, p: Panel) {
+        self.panel = p;
+        self.focus = Focus::Panel(p);
+    }
+
+    /// Switching it on shows what it hears.
+    fn switch_mic(&mut self) -> Vec<Action> {
+        let on = self.sound.state == Listening::Off;
+        self.sound = Sound::new(if on { Listening::Opening } else { Listening::Off });
+        self.focus = Focus::Mic;
+        if on {
+            self.panel = Panel::Sound;
+        }
+        vec![Action::Listen(on)]
+    }
+
+    fn set_zero(&mut self) {
+        self.sound.zero = self.sound.slow.map(|p| 10.0 * p.log10());
+    }
+
+    fn sound_down(&mut self, x: i32, y: i32) -> Vec<Action> {
+        let off = self.sound.state == Listening::Off;
+        if off && TURN_ON.contains(x, y) {
+            return self.switch_mic();
+        }
+        if !off && ZERO.contains(x, y) {
+            self.focus = Focus::Zero;
+            self.set_zero();
+            return vec![];
+        }
+        self.buttons_at(x, y)
+    }
+
+    fn compare_down(&mut self, x: i32, y: i32) -> Vec<Action> {
+        if self.lines.is_empty() {
+            return self.buttons_at(x, y);
+        }
+        if let Some(i) = LOADS.iter().position(|l| l.1.contains(x, y)) {
+            self.family = i;
+            self.focus = Focus::Load(i);
+            return vec![];
+        }
+        if CMP_DB.contains(x, y) || CMP_TEMP.contains(x, y) {
+            self.focus = Focus::Cursor;
+            self.point_at_load(x, y);
+            return vec![];
+        }
+        let line = self.lines.iter().enumerate().find(|(n, _)| compare_row(*n).contains(x, y));
+        if let Some((_, l)) = line {
+            return l.profile.map_or(vec![], |i| self.choose_profile(i));
+        }
+        self.buttons_at(x, y)
+    }
+
+    /// The table follows the pointer over the graphs.
+    fn point_at_load(&mut self, x: i32, y: i32) {
+        let over = CMP_DB.contains(x, y) || CMP_TEMP.contains(x, y);
+        if self.panel == Panel::Compare && over {
+            let r = CMP_DB.inset(1);
+            self.cursor = ((x - r.x) as f32 / (r.w - 1) as f32).clamp(0.0, 1.0);
+        }
+    }
+
+    /// Recalculates the comparison if it is on screen and something that it depends on has changed.
+    fn compare_profiles(&mut self) {
+        if self.panel != Panel::Compare || self.cal_active() {
+            // The calibration may change the model.
+            self.lines_of = None;
+            return;
+        }
+        let same = |o: &(Config, Config, usize)| o.0 == self.cfg && o.1 == self.stored && o.2 == self.family;
+        if self.lines_of.as_ref().is_some_and(same) {
+            return;
+        }
+        self.lines_of = Some((self.cfg.clone(), self.stored.clone(), self.family));
+        self.lines.clear();
+        let Some(m) = &self.model else { return };
+        let active = self.active();
+        let line = |name: &str, p: &Profile, profile: Option<usize>| Line {
+            name: name.into(),
+            profile,
+            active: profile == Some(active),
+            at: (0..STEPS)
+                .map(|i| optimize::forecast(m, &p.fans, self.family, i as f32 / (STEPS - 1) as f32))
+                .collect(),
+        };
+        let mut lines = Vec::new();
+        for (i, p) in self.cfg.profiles.iter().enumerate() {
+            lines.push(line(&p.name, p, Some(i)));
+            let old = self.stored.profiles.iter().find(|o| o.name == p.name && o.fans != p.fans);
+            if let Some(old) = old.filter(|_| i == active) {
+                lines.push(line("as saved", old, None));
+            }
+        }
+        // With more profiles than rows: from the chosen one on, if it would not fit.
+        let first = lines.iter().position(|l| l.active).unwrap_or(0);
+        let skip = if first + 2 > CMP_ROWS { first } else { 0 };
+        self.lines = lines.into_iter().skip(skip).take(CMP_ROWS).collect();
+    }
+
+    /// Level that counts as 0 dB, and what it is.
+    fn reference(&self) -> (f32, &'static str) {
+        match (self.sound.zero, self.model.as_ref().and_then(Model::room)) {
+            (Some(z), _) => (z, "over your zero"),
+            (None, Some(room)) => (room, "over quiet room"),
+            (None, None) => (self.sound.quietest, "over quietest"),
+        }
+    }
+
+    /// What the microphone hears now, in dB over the reference.
+    fn heard(&self) -> Option<f32> {
+        let db = 10.0 * self.sound.slow?.log10() - self.reference().0;
+        db.is_finite().then_some(db)
     }
 
     fn buttons_at(&mut self, x: i32, y: i32) -> Vec<Action> {
@@ -869,11 +1191,13 @@ impl View {
             },
             Key::Left => match self.focus {
                 Focus::Curve => self.nudge_point(-1, 0),
+                Focus::Cursor => self.nudge_cursor(-0.05),
                 Focus::Slider => self.nudge_slider(-1.0),
                 _ => vec![],
             },
             Key::Right => match self.focus {
                 Focus::Curve => self.nudge_point(1, 0),
+                Focus::Cursor => self.nudge_cursor(0.05),
                 Focus::Slider => self.nudge_slider(1.0),
                 _ => vec![],
             },
@@ -909,6 +1233,19 @@ impl View {
                 self.open_mode_menu();
                 vec![]
             }
+            Focus::Mic | Focus::TurnOn => self.switch_mic(),
+            Focus::Panel(p) => {
+                self.show_panel(p);
+                vec![]
+            }
+            Focus::Zero => {
+                self.set_zero();
+                vec![]
+            }
+            Focus::Load(i) => {
+                self.family = i;
+                vec![]
+            }
             Focus::CpuTab => {
                 self.set_tab(Tab::Cpu);
                 vec![]
@@ -924,6 +1261,11 @@ impl View {
             _ if enter => self.save(),
             _ => vec![],
         }
+    }
+
+    fn nudge_cursor(&mut self, d: f32) -> Vec<Action> {
+        self.cursor = (self.cursor + d).clamp(0.0, 1.0);
+        vec![]
     }
 
     fn nudge_slider(&mut self, d: f32) -> Vec<Action> {
@@ -960,11 +1302,21 @@ impl View {
 
     /// Focus stops of the main window, in Tab order, for the current state.
     fn stops(&self) -> Vec<Focus> {
-        let mut v = vec![Focus::Profile, Focus::Fans, Focus::Mode];
-        match self.drive_kind() {
-            Some(Drive::Curve { .. }) => v.extend([Focus::CpuTab, Focus::GpuTab, Focus::Curve]),
-            Some(Drive::Manual(_) | Drive::Same { .. }) => v.push(Focus::Slider),
-            _ => {}
+        let mut v = vec![Focus::Profile, Focus::Mic, Focus::Fans];
+        v.extend(PANELS.map(|p| Focus::Panel(p.0)));
+        match self.panel {
+            Panel::Curve => {
+                v.push(Focus::Mode);
+                match self.drive_kind() {
+                    Some(Drive::Curve { .. }) => v.extend([Focus::CpuTab, Focus::GpuTab, Focus::Curve]),
+                    Some(Drive::Manual(_) | Drive::Same { .. }) => v.push(Focus::Slider),
+                    _ => {}
+                }
+            }
+            Panel::Sound if self.sound.state == Listening::Off => v.push(Focus::TurnOn),
+            Panel::Sound => v.push(Focus::Zero),
+            Panel::Compare if self.lines.is_empty() => {}
+            Panel::Compare => v.extend([Focus::Load(0), Focus::Load(1), Focus::Load(2), Focus::Cursor]),
         }
         v.extend([Focus::Calibrate, Focus::Info, Focus::Revert, Focus::Save]);
         v
@@ -1664,7 +2016,12 @@ impl View {
         let Cal::Ask { mics, pick, .. } = &self.cal else { return vec![] };
         let id = pick.and_then(|i| mics.get(i)).map(|m| m.id.clone());
         self.enter(Cal::Starting { ticks: 0 });
-        vec![Action::Calibrate(id)]
+        if self.sound.state == Listening::Off {
+            return vec![Action::Calibrate(id)];
+        }
+        // The calibration wants the microphone for itself.
+        self.deaf();
+        vec![Action::Listen(false), Action::Calibrate(id)]
     }
 
     fn stop(&mut self) -> Vec<Action> {
@@ -1740,23 +2097,248 @@ impl View {
         let f = self.focus;
         c.frame(Rect::new(0, 0, WIDTH, HEIGHT));
         c.title_bar(Rect::new(0, 0, WIDTH, TITLE_H), "rpm", true);
+        let logo = (WIDTH - text_width("rpm")) / 2 - 24;
+        c.fill(Rect::new(logo - 4, 1, 24, TITLE_H - 2), Ink::White);
+        c.small_fan(logo, 2);
+        let on = self.sound.state != Listening::Off;
+        c.button(MIC, "", Button { pressed: on, focus: f == Focus::Mic, ..Button::default() });
+        draw_mic(c, MIC.x + MIC.w / 2, MIC.y + 4, if on { Ink::White } else { Ink::Black });
+        if let Some(db) = self.heard() {
+            c.text_in(LEVEL, &format!("{:+.0} dB", whole(db)), Align::Left);
+        }
         c.popup(PROFILE, &self.profile_label(), f == Focus::Profile);
         let temps = format!("CPU {}°  GPU {}°", temp_text(self.temps[0]), temp_text(self.temps[1]));
         c.text_in(TEMPS, &temps, Align::Right);
         self.draw_list(c);
-        c.fill(Rect::new(1, 178, WIDTH - 2, 1), Ink::Black);
         if self.cal_active() {
+            c.fill(Rect::new(1, 232, WIDTH - 2, 1), Ink::Black);
             return self.draw_cal(c);
         }
-        if let Some(row) = self.sel_row() {
-            self.draw_mode(c, row);
+        self.draw_panels(c);
+        match self.panel {
+            Panel::Curve => {
+                if let Some(row) = self.sel_row() {
+                    self.draw_mode(c, row);
+                }
+            }
+            Panel::Sound => self.draw_sound(c),
+            Panel::Compare => self.draw_compare(c),
         }
-        c.fill(Rect::new(1, 330, WIDTH - 2, 1), Ink::Black);
+        c.fill(Rect::new(1, 402, WIDTH - 2, 1), Ink::Black);
         c.text_in(ALERT, &self.status_line(), Align::Left);
         c.button(CALIBRATE, "Calibrate...", Button { focus: f == Focus::Calibrate, ..Button::default() });
         c.button(INFO, "Info...", Button { focus: f == Focus::Info, ..Button::default() });
         c.button(REVERT, "Revert", Button { focus: f == Focus::Revert, disabled: !self.dirty(), ..Button::default() });
         c.button(SAVE, "Save", Button { default: true, focus: f == Focus::Save, ..Button::default() });
+    }
+
+    fn draw_panels(&self, c: &mut Canvas) {
+        let line = PANELS[0].2.y + PANELS[0].2.h - 1;
+        c.fill(Rect::new(1, line, WIDTH - 2, 1), Ink::Black);
+        for (p, name, r) in PANELS {
+            let on = self.panel == p;
+            // The chosen one is open towards its content, and a little higher.
+            let r = if on { r } else { Rect::new(r.x, r.y + 3, r.w, r.h - 3) };
+            c.fill(Rect::new(r.x + 2, r.y, r.w - 4, 1), Ink::Black);
+            for x in [r.x, r.x + r.w - 1] {
+                c.fill(Rect::new(x, r.y + 2, 1, r.h - 2), Ink::Black);
+            }
+            for x in [r.x + 1, r.x + r.w - 2] {
+                c.fill(Rect::new(x, r.y + 1, 1, 1), Ink::Black);
+            }
+            if on {
+                c.fill(Rect::new(r.x + 1, line, r.w - 2, 1), Ink::White);
+            }
+            c.text_in(Rect::new(r.x, r.y + 1, r.w, r.h - 2), name, Align::Centre);
+            if self.focus == Focus::Panel(p) {
+                dotted(c, Rect::new(r.x + 3, r.y + 2, r.w - 6, r.h - 4));
+            }
+        }
+    }
+
+    fn draw_sound(&self, c: &mut Canvas) {
+        let s = &self.sound;
+        if s.state == Listening::Off {
+            let text = "Hear how loud the PC is right now, and what a change does to it.";
+            c.text_in(Rect::new(16, 296, 480, 16), text, Align::Centre);
+            let st = Button { focus: self.focus == Focus::TurnOn, ..Button::default() };
+            return c.button(TURN_ON, "Turn on microphone", st);
+        }
+        let Some(db) = self.heard() else {
+            return c.text_in(Rect::new(16, 316, 480, 16), "Listening...", Align::Centre);
+        };
+        let w = c.text_big(16, BIG_Y, &format!("{:+.0}", whole(db)), 3);
+        c.text(16 + w + 2, BIG_Y + 24, "dB");
+        let (zero, of) = self.reference();
+        c.text_in(SIDE, of, Align::Left);
+        c.button(ZERO, "Set zero here", Button { focus: self.focus == Focus::Zero, ..Button::default() });
+
+        c.frame(WAVE);
+        let r = WAVE.inset(1);
+        // Fan noise would be a flat line in full scale, so the loudest moment on screen fills the height.
+        let top = s.wave.iter().flatten().fold(1e-4f32, |m, v| m.max(v.abs()));
+        let mid = r.y + r.h / 2;
+        c.fill(Rect::new(r.x, mid, r.w, 1), Ink::Grey);
+        let first = r.x + r.w - s.wave.len() as i32;
+        for (i, [lo, hi]) in s.wave.iter().enumerate() {
+            let y = |v: f32| mid - (v / top * (r.h / 2 - 1) as f32).round() as i32;
+            c.fill(Rect::new(first + i as i32, y(*hi), 1, y(*lo) - y(*hi) + 1), Ink::Black);
+        }
+
+        let r = HISTORY.inset(1);
+        let range = s.history.iter().fold([0.0f32, 9.0], |[a, b], h| [a.min(h.0 - zero), b.max(h.0 - zero)]);
+        // The names of the profiles are above the line.
+        let axis = Axis::new(Rect::new(r.x, r.y + 16, r.w, r.h - 16), range);
+        let first = r.x + r.w - s.history.len() as i32;
+        let mut last = None;
+        for (i, (level, _)) in s.history.iter().enumerate() {
+            let (x, y) = (first + i as i32, axis.y(level - zero));
+            c.fill(Rect::new(x, y, 1, r.y + r.h - y), Ink::Light);
+            let from: i32 = last.unwrap_or(y);
+            c.fill(Rect::new(x, y.min(from), 1, (y - from).abs() + 2), Ink::Black);
+            last = Some(y);
+        }
+        axis.draw(c, HISTORY);
+        // Where the profile changed, so that the steps in the line have a name.
+        let mut end = r.x + r.w;
+        for i in (0..s.history.len()).rev() {
+            let name = &s.history[i].1;
+            if i > 0 && s.history[i - 1].1 == *name {
+                continue;
+            }
+            let x = first + i as i32;
+            if i > 0 {
+                for y in (r.y..r.y + r.h).step_by(4) {
+                    c.fill(Rect::new(x, y, 1, 3), Ink::Black);
+                }
+            }
+            let w = text_width(name) + 4;
+            if end - x >= w + 4 {
+                c.fill(Rect::new(x + 2, r.y + 1, w, 15), Ink::White);
+                c.text(x + 4, r.y, name);
+            }
+            end = x;
+        }
+        for secs in [60, 40, 20, 0] {
+            let x = r.x + r.w - secs * PER_SEC as i32;
+            let label = if secs == 0 { "now".into() } else { format!("{secs} s") };
+            let w = text_width(&label);
+            c.text((x - w / 2).min(r.x + r.w - w), HISTORY.y + HISTORY.h + 2, &label);
+        }
+    }
+
+    fn draw_compare(&self, c: &mut Canvas) {
+        if self.lines.is_empty() {
+            for (i, l) in wrap(CMP_EMPTY, CAL_WIDTH).iter().enumerate() {
+                c.text(16, 284 + 16 * i as i32, l);
+            }
+            return;
+        }
+        for (i, (name, r)) in LOADS.iter().enumerate() {
+            let st = Button { pressed: self.family == i, focus: self.focus == Focus::Load(i), ..Button::default() };
+            c.button(*r, name, st);
+        }
+        let load = match (self.cursor * 100.0).round() {
+            0.0 => "Idle".to_string(),
+            100.0 => "Full load".into(),
+            p => format!("{p:.0}% load"),
+        };
+        let [_, db, cpu, gpu] = compare_columns(CMP_HEAD);
+        c.text_in(Rect::new(12, CMP_HEAD, 120, 16), &load, Align::Left);
+        for (r, s) in [(db, "dB"), (cpu, "CPU"), (gpu, "GPU")] {
+            c.text_in(r, s, Align::Right);
+        }
+        for (n, l) in self.lines.iter().enumerate() {
+            let r = compare_row(n);
+            for x in 0..22 {
+                if ink(l, x) {
+                    c.fill(Rect::new(12 + x, r.y + 8, 1, if l.active { 2 } else { 1 }), Ink::Black);
+                }
+            }
+            let [name, db, cpu, gpu] = compare_columns(r.y);
+            c.text_in(name, &l.name, Align::Left);
+            let f = l.at[(self.cursor * (STEPS - 1) as f32).round() as usize];
+            c.text_in(db, &f.map_or("--".into(), |f| format!("{:+.0}", whole(f.db))), Align::Right);
+            c.text_in(cpu, &format!("{}°", temp_text(f.map(|f| f.cpu))), Align::Right);
+            c.text_in(gpu, &format!("{}°", temp_text(f.map(|f| f.gpu))), Align::Right);
+            if l.active {
+                c.fill(r, Ink::Invert);
+            }
+        }
+
+        let family = self.family;
+        let temp = |f: &Forecast| [f.cpu, f.gpu, f.cpu.max(f.gpu)][family];
+        let now_temp = match (family, self.temps) {
+            (0, [t, _]) | (1, [_, t]) => t,
+            (_, [a, b]) => a.zip(b).map(|(a, b)| a.max(b)),
+        };
+        // A zero of the user's own is not the zero of the graph, and without a calibrated room there is none.
+        let known = self.sound.zero.is_none() && self.model.as_ref().and_then(Model::room).is_some();
+        let now_db = self.heard().filter(|_| known);
+        let load = self.load_now();
+        self.draw_lines(c, CMP_DB, "Sound, dB", [0.0, 9.0], |f| f.db, load.zip(now_db));
+        let title = ["CPU, °C", "GPU, °C", "Hotter one, °C"][family];
+        self.draw_lines(c, CMP_TEMP, title, [45.0, 60.0], temp, load.zip(now_temp));
+        let axis = Rect::new(CMP_TEMP.x, CMP_TEMP.y + CMP_TEMP.h + 2, CMP_TEMP.w, 16);
+        for (s, to) in [("idle", Align::Left), ("load", Align::Centre), ("full", Align::Right)] {
+            c.text_in(axis, s, to);
+        }
+    }
+
+    /// The load that the comparison is about, as the PC has it now.
+    fn load_now(&self) -> Option<f32> {
+        let [cpu, gpu] = optimize::load_of(self.model.as_ref()?, [self.watts[0]?, self.watts[1]?]);
+        Some([cpu, gpu, (cpu + gpu) / 2.0][self.family])
+    }
+
+    /// One graph over the load. Its axis always covers `least`. `now` is the load and the value at the moment.
+    fn draw_lines(
+        &self,
+        c: &mut Canvas,
+        r: Rect,
+        title: &str,
+        least: [f32; 2],
+        value: impl Fn(&Forecast) -> f32,
+        now: Option<(f32, f32)>,
+    ) {
+        let inner = r.inset(1);
+        let all = self.lines.iter().flat_map(|l| l.at.iter().flatten()).map(&value).chain(now.map(|n| n.1));
+        // The title has a strip of its own, so no line runs through it.
+        let plot = Rect::new(inner.x, inner.y + 14, inner.w, inner.h - 14);
+        let axis = Axis::new(plot, all.fold(least, |[a, b], v| [a.min(v), b.max(v)]));
+        axis.draw(c, r);
+        let x_at = |load: f32| inner.x + (load * (inner.w - 1) as f32).round() as i32;
+        for y in (inner.y..inner.y + inner.h).step_by(2) {
+            c.fill(Rect::new(x_at(self.cursor), y, 1, 1), Ink::Black);
+        }
+        c.fill(Rect::new(inner.x, inner.y, text_width(title) + 6, 14), Ink::White);
+        c.text(inner.x + 3, inner.y, title);
+        // The chosen profile last, on top of the others.
+        let (front, back): (Vec<&Line>, Vec<&Line>) = self.lines.iter().partition(|l| l.active);
+        for l in back.into_iter().chain(front) {
+            let mut last = None;
+            for x in 0..inner.w {
+                let at = x as f32 / (inner.w - 1) as f32 * (STEPS - 1) as f32;
+                let i = (at as usize).min(STEPS - 2);
+                let y = l.at[i].as_ref().zip(l.at[i + 1].as_ref()).map(|(a, b)| {
+                    let (a, b) = (value(a), value(b));
+                    axis.y(a + (b - a) * (at - i as f32))
+                });
+                if let Some(y) = y.filter(|_| ink(l, x)) {
+                    // From the last height to this one without a gap, also where it is steep.
+                    let from: i32 = last.unwrap_or(y);
+                    let (top, h) = if from < y { (from + 1, y - from) } else { (y, (from - y).max(1)) };
+                    c.fill(Rect::new(inner.x + x, top, 1, h + i32::from(l.active)), Ink::Black);
+                }
+                last = y;
+            }
+        }
+        if let Some((load, v)) = now {
+            let (x, y) = (x_at(load), axis.y(v));
+            c.fill(Rect::new(x - 4, y - 4, 9, 9), Ink::White);
+            c.frame(Rect::new(x - 3, y - 3, 7, 7));
+            c.fill(Rect::new(x - 1, y - 1, 3, 3), Ink::Black);
+        }
     }
 
     fn draw_cal(&self, c: &mut Canvas) {
@@ -1849,16 +2431,19 @@ impl View {
         for (n, row) in self.rows.iter().skip(self.top).take(VISIBLE).enumerate() {
             let y = LIST_Y + n as i32 * ROW_H;
             let selected = self.sel.as_deref() == Some(row.key());
-            c.text_in(Rect::new(14, y, 94, ROW_H), &self.name_of(row.key()), Align::Left);
-            let bar = Rect::new(112, y + 4, 160, 12);
+            c.text_in(Rect::new(46, y, 100, ROW_H), &self.name_of(row.key()), Align::Left);
+            let bar = Rect::new(150, y + 8, 140, 12);
             c.bar(bar, self.fraction(row));
-            c.text_in(Rect::new(280, y, 112, ROW_H), &rpm_text(row.rpm), Align::Right);
+            c.text_in(Rect::new(296, y, 100, ROW_H), &rpm_text(row.rpm), Align::Right);
             c.text_in(Rect::new(398, y, 98, ROW_H), &duty_text(row), Align::Right);
+            // Dotted ring first, then the row is inverted, so the ring shows white on black.
+            if selected && focused {
+                dotted(c, Rect::new(10, y + 1, 492, ROW_H - 2));
+            }
+            let turn = self.spins.get(row.key()).map_or(0.0, |s| s.1);
+            let frame = (turn * BLADES).fract() * FRAMES as f32;
+            c.stamp(14, y + 1, &self.frames[(frame as usize).min(FRAMES - 1)]);
             if selected {
-                // Dotted ring first, then the row is inverted, so the ring shows white on black.
-                if focused {
-                    dotted(c, Rect::new(10, y + 1, 492, ROW_H - 2));
-                }
                 c.fill(Rect::new(9, y, 494, ROW_H), Ink::Invert);
                 // Back to normal: inverted, the filled part of the bar looks like the empty part.
                 c.fill(bar, Ink::Invert);
@@ -2105,6 +2690,91 @@ fn dotted(c: &mut Canvas, r: Rect) {
 }
 
 // ----- pure helpers --------------------------------------------------------------------------
+
+/// A value axis with round ends and at most one line between them.
+struct Axis {
+    r: Rect,
+    lo: f32,
+    hi: f32,
+    step: f32,
+}
+
+impl Axis {
+    /// Covers at least `lo` to `hi`.
+    fn new(r: Rect, [lo, hi]: [f32; 2]) -> Self {
+        let parts = |s: f32| (hi / s).ceil() - (lo / s).floor();
+        let step = [5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 100.0].into_iter().find(|&s| parts(s) <= 2.0).unwrap_or(200.0);
+        Self { r, lo: (lo / step).floor() * step, hi: (hi / step).ceil() * step, step }
+    }
+
+    fn y(&self, v: f32) -> i32 {
+        let part = ((v - self.lo) / (self.hi - self.lo)).clamp(0.0, 1.0);
+        self.r.y + self.r.h - 1 - (part * (self.r.h - 1) as f32).round() as i32
+    }
+
+    /// The frame, the line in the middle, and the numbers on the left.
+    fn draw(&self, c: &mut Canvas, frame: Rect) {
+        c.frame(frame);
+        let n = ((self.hi - self.lo) / self.step).round() as i32;
+        for k in 0..=n {
+            let v = self.lo + k as f32 * self.step;
+            let y = self.y(v);
+            if k > 0 && k < n {
+                for x in (self.r.x..self.r.x + self.r.w).step_by(4) {
+                    c.fill(Rect::new(x, y, 1, 1), Ink::Black);
+                }
+            }
+            // The numbers at the ends stay beside the frame.
+            let ty = (y - 8).clamp(frame.y - 3, frame.y + frame.h - 13);
+            c.text_in(Rect::new(frame.x - 40, ty, 36, 16), &format!("{v:.0}"), Align::Right);
+        }
+    }
+}
+
+/// Whether the line has ink at this column. Every profile keeps its own pattern; the chosen one is solid and thick.
+fn ink(l: &Line, x: i32) -> bool {
+    match l.profile {
+        Some(i) if !l.active => match i % 4 {
+            0 => x % 3 == 0,
+            1 => x % 8 < 5,
+            2 => x % 14 < 11,
+            _ => matches!(x % 10, 0..5 | 7),
+        },
+        _ => true,
+    }
+}
+
+fn compare_row(n: usize) -> Rect {
+    Rect::new(8, CMP_ROW + 17 * n as i32, 236, 17)
+}
+
+/// Name, dB, CPU and GPU of one line of the comparison.
+fn compare_columns(y: i32) -> [Rect; 4] {
+    [Rect::new(40, y, 96, 16), Rect::new(136, y, 32, 16), Rect::new(170, y, 34, 16), Rect::new(206, y, 34, 16)]
+}
+
+/// Rounded, without a minus zero.
+fn whole(v: f32) -> f32 {
+    v.round() + 0.0
+}
+
+/// A microphone, 11x14 px, its top centre at `(x, y)`.
+fn draw_mic(c: &mut Canvas, x: i32, y: i32, ink: Ink) {
+    for (dx, dy, w, h) in [
+        (-1, 0, 3, 1),
+        (-2, 1, 5, 6),
+        (-1, 7, 3, 1),
+        (-5, 5, 1, 3),
+        (5, 5, 1, 3),
+        (-4, 8, 1, 1),
+        (4, 8, 1, 1),
+        (-3, 9, 7, 1),
+        (0, 10, 1, 3),
+        (-3, 13, 7, 1),
+    ] {
+        c.fill(Rect::new(x + dx, y + dy, w, h), ink);
+    }
+}
 
 fn title_action(x: i32, y: i32) -> Action {
     let close = Canvas::close_box(Rect::new(0, 0, WIDTH, TITLE_H)).inset(-2);
@@ -2614,8 +3284,10 @@ mod tests {
     fn keyboard_walk_changes_mode_and_saves() {
         let mut v = view();
         select_row(&mut v, "ite/1");
-        // Tab from Fans to Mode, open the menu, walk to "Fixed speed" and pick it.
-        key(&mut v, Key::Tab);
+        // Tab from Fans over the three panels to Mode, open the menu, walk to "Fixed speed" and pick it.
+        for _ in 0..4 {
+            key(&mut v, Key::Tab);
+        }
         assert_eq!(v.focus, Focus::Mode);
         key(&mut v, Key::Enter);
         while v.menu.as_ref().unwrap().items[v.menu.as_ref().unwrap().hot].0 != "Fixed speed" {
@@ -2944,10 +3616,10 @@ mod tests {
         ];
         for step in 0..20_000 {
             let ev = match next(6) {
-                0 => Input::Down(next(560) as i32 - 24, next(440) as i32 - 20),
-                1 => Input::Double(next(560) as i32 - 24, next(440) as i32 - 20),
-                2 => Input::Move(next(560) as i32 - 24, next(440) as i32 - 20),
-                3 => Input::Up(next(560) as i32 - 24, next(440) as i32 - 20),
+                0 => Input::Down(next(560) as i32 - 24, next(512) as i32 - 20),
+                1 => Input::Double(next(560) as i32 - 24, next(512) as i32 - 20),
+                2 => Input::Move(next(560) as i32 - 24, next(512) as i32 - 20),
+                3 => Input::Up(next(560) as i32 - 24, next(512) as i32 - 20),
                 4 => Input::Key(keys[next(keys.len() as u64) as usize]),
                 _ => Input::Char(char::from(32 + next(95) as u8)),
             };
@@ -2974,8 +3646,178 @@ mod tests {
         validate(&v.cfg).unwrap();
     }
 
+    /// The fans of `pc` as a calibration would find them, with a solved curve in every profile.
+    fn calibrated() -> View {
+        let f = |id: &str, role, rpm: [f32; 2], stop, db: f32| FanModel {
+            id: id.into(),
+            role,
+            map: vec![[stop, rpm[0]], [100.0, rpm[1]]],
+            start: stop + 5.0,
+            stop,
+            noise: crate::model::NoiseLaw { a: db - 55.0 * rpm[1].log10(), k: 55.0 },
+            tones: vec![],
+            avoid: vec![],
+            blades: None,
+        };
+        let fans = vec![
+            f("nvml0/0", Role::Gpu, [1000.0, 3300.0], 30.0, -51.0),
+            f("ite/0", Role::Cpu, [380.0, 1500.0], 20.0, -59.0),
+            f("ite/1", Role::Case, [450.0, 1500.0], 20.0, -60.0),
+            f("ite/2", Role::Case, [400.0, 3170.0], 10.0, -54.0),
+        ];
+        let thermal = crate::model::Thermal {
+            room: 25.0,
+            c0: 8.0,
+            c: vec![0.0, 0.0, 10.0, 12.0],
+            a_cpu: 0.3,
+            b_cpu: 0.06,
+            w_gpu: 0.8,
+            a_gpu: 0.13,
+            b_gpu: 0.08,
+            cpu_fan: 1,
+            gpu_fan: 0,
+        };
+        let heat = [[40.0, 100.0], [12.0, 115.0]];
+        let model = Model { room_db: -72.0, heat: Some(heat), fans, thermal };
+        let mut cfg = Config::default();
+        for p in &mut cfg.profiles {
+            let heat = optimize::Heat { cpu: heat[0], gpu: heat[1], limit: [90.0, 83.0] };
+            p.fans = optimize::solve(&model, p, heat).unwrap().drives;
+        }
+        let mut v = View::new(cfg, Some(model));
+        let mut s = pc();
+        (s.status.snapshot.cpu_watts, s.status.snapshot.gpu_watts) = (Some(60.0), Some(35.0));
+        v.update(&s);
+        v
+    }
+
+    /// `secs` of sound at this level, as `monitor` sends it.
+    fn sound(v: &mut View, secs: f32, db: f32, seed: &mut u32) {
+        let mut rnd = || {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (*seed >> 16) as f32 / 65_536.0
+        };
+        let amp = 3.0 * 10f32.powf(db / 20.0);
+        for _ in 0..(secs * monitor::RATE_HZ as f32) as usize {
+            let wave = (0..5).map(|_| [-amp * (0.5 + 0.5 * rnd()), amp * (0.5 + 0.5 * rnd())]).collect();
+            v.hear(Heard::Sound { wave, db: db + rnd() - 0.5 });
+        }
+    }
+
+    #[test]
+    fn microphone_button_listens_and_zero_moves_the_scale() {
+        let mut v = calibrated();
+        assert_eq!(click(&mut v, MIC.x + 5, MIC.y + 5), [Action::Listen(true)]);
+        assert!(v.panel == Panel::Sound && v.heard().is_none());
+        v.hear(Heard::Open("USB".into()));
+        sound(&mut v, 5.0, -62.0, &mut 1);
+        assert!((v.heard().unwrap() - 10.0).abs() < 0.5, "over the calibrated room");
+        click(&mut v, ZERO.x + 5, ZERO.y + 5);
+        sound(&mut v, 8.0, -56.0, &mut 1);
+        assert!((v.heard().unwrap() - 6.0).abs() < 0.5, "over the user's zero");
+        sound(&mut v, 200.0, -56.0, &mut 1);
+        assert!(v.sound.wave.len() < WAVE.w as usize && v.sound.history.len() < HISTORY.w as usize);
+        // It stays on while the user edits a curve, and goes off with the button.
+        click(&mut v, PANELS[0].2.x + 5, PANELS[0].2.y + 8);
+        assert!(v.panel == Panel::Curve && v.heard().is_some());
+        assert_eq!(click(&mut v, MIC.x + 5, MIC.y + 5), [Action::Listen(false)]);
+        assert!(v.heard().is_none());
+        v.hear(Heard::Failed("Unplugged.".into()));
+        assert_eq!(v.status_line(), "Unplugged.");
+    }
+
+    #[test]
+    fn compares_profiles_and_unsaved_changes() {
+        let mut v = calibrated();
+        click(&mut v, PANELS[2].2.x + 5, PANELS[2].2.y + 8);
+        let names = |v: &View| v.lines.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&v), ["Silent", "Balanced", "Gaming", "Max Cooling"]);
+        let full = |v: &View, n: usize| v.lines[n].at[STEPS - 1].unwrap();
+        assert!(full(&v, 0).db < full(&v, 3).db && full(&v, 0).cpu > full(&v, 3).cpu);
+        // A louder fan in the chosen profile shows next to what is stored.
+        select_row(&mut v, "ite/2");
+        v.set_drive(&["ite/2".to_string()], Drive::Manual(100.0));
+        v.input(Input::Move(0, 0));
+        assert_eq!(names(&v), ["Silent", "Balanced", "as saved", "Gaming", "Max Cooling"]);
+        assert!(full(&v, 1).db > full(&v, 2).db + 3.0 && full(&v, 1).cpu < full(&v, 2).cpu);
+        // The table follows the pointer, and a click on a line uses that profile.
+        v.input(Input::Move(CMP_DB.x + 1, CMP_DB.y + 5));
+        assert_eq!(v.cursor, 0.0);
+        let r = compare_row(0);
+        assert!(matches!(click(&mut v, r.x + 50, r.y + 5).as_slice(), [Action::Apply(_), Action::Save(_)]));
+        assert!(v.cfg.active == "Silent" && v.lines[0].active);
+        // A fan that the BIOS drives cannot be predicted.
+        v.set_drive(&["ite/0".to_string()], Drive::Firmware);
+        v.input(Input::Move(0, 0));
+        assert!(v.lines[0].at.iter().all(Option::is_none));
+        let _ = v.draw();
+    }
+
+    #[test]
+    fn every_tab_stop_can_be_reached_and_drawn() {
+        let mut v = calibrated();
+        for (p, ..) in PANELS {
+            v.show_panel(p);
+            v.compare_profiles();
+            for f in v.stops() {
+                v.focus = f;
+                let _ = v.draw();
+                key(&mut v, Key::Right);
+                key(&mut v, Key::Left);
+                assert!(v.focus == f && v.panel == p);
+            }
+        }
+    }
+
+    #[test]
+    fn fans_turn_at_their_speed() {
+        let mut v = view();
+        for _ in 0..300 {
+            v.spin(1.0 / 30.0);
+        }
+        let rpm = |k: &str| v.spins[k].0;
+        assert!((rpm("ite/0") - 850.0).abs() < 1.0 && (rpm("ite/2") - 1136.0).abs() < 1.0);
+        assert_eq!(v.spins["nvml0/0"], (0.0, 0.0), "a stopped fan stands still");
+        let before = v.spins["ite/0"].1;
+        v.spin(0.1);
+        let turned = (v.spins["ite/0"].1 - before).rem_euclid(1.0);
+        assert!((turned - 850.0 / 60.0 / SLOWER * 0.1).abs() < 1e-3);
+        // Fast enough to see, too slow to seem to turn backwards: less than half a blade per frame.
+        const { assert!(3300.0 / 60.0 / SLOWER * BLADES / 30.0 < 0.5) };
+    }
+
     #[test]
     fn pictures_for_review() {
+        let mut v = calibrated();
+        v.show_panel(Panel::Sound);
+        write_bmp("target/rpm-sound-off.bmp", &v.draw(), 2);
+        v.switch_mic();
+        v.hear(Heard::Open("Microphone (TONOR TC30 Audio Device)".into()));
+        let seed = &mut 7;
+        sound(&mut v, 20.0, -70.0, seed);
+        v.running = "Max Cooling".into();
+        for i in 0..20 {
+            sound(&mut v, 0.5, -70.0 + 0.8 * i as f32, seed);
+        }
+        sound(&mut v, 30.0, -54.0, seed);
+        v.running = "Balanced".into();
+        for i in 0..20 {
+            sound(&mut v, 0.4, -54.0 - 0.6 * i as f32, seed);
+        }
+        sound(&mut v, 10.0, -66.0, seed);
+        write_bmp("target/rpm-sound.bmp", &v.draw(), 2);
+        v.show_panel(Panel::Compare);
+        v.compare_profiles();
+        write_bmp("target/rpm-compare.bmp", &v.draw(), 2);
+        select_row(&mut v, "ite/2");
+        v.set_drive(&["ite/2".to_string()], Drive::Manual(60.0));
+        v.input(Input::Move(CMP_DB.x + 130, CMP_DB.y + 5));
+        write_bmp("target/rpm-compare-edit.bmp", &v.draw(), 2);
+        let mut v = View::new(Config::default(), None);
+        v.update(&pc());
+        v.show_panel(Panel::Compare);
+        write_bmp("target/rpm-compare-empty.bmp", &v.draw(), 2);
+
         let mut v = view();
         select_row(&mut v, "ite/0");
         let _ = v.draw();
@@ -3027,7 +3869,7 @@ mod tests {
 
         // Calibration: the question, a run, the report and a failure.
         let mut v = view();
-        click(&mut v, 20, 363);
+        click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5);
         let built_in = Mic { raw: false, ..mic("Built-in microphone", true, None) };
         v.mics(vec![built_in, mic("USB audio device", false, None)]);
         write_bmp("target/rpm-cal-ask.bmp", &v.draw(), 2);
@@ -3076,7 +3918,7 @@ mod tests {
             cpu_fan: 0,
             gpu_fan: 0,
         };
-        Model { room_db: 30.0, fans: vec![], thermal }
+        Model { room_db: 30.0, heat: None, fans: vec![], thermal }
     }
 
     fn row(name: &str, noise: Option<f32>, cooling: [f32; 2]) -> crate::calibrate::Row {
@@ -3144,7 +3986,7 @@ mod tests {
 
     /// Clicks Calibrate, answers with one microphone and clicks Start. Returns the actions of Start.
     fn ask_and_start(v: &mut View) -> Vec<Action> {
-        click(v, 20, 363);
+        click(v, CALIBRATE.x + 8, CALIBRATE.y + 5);
         v.mics(vec![mic("Desk", true, None)]);
         click(v, CAL_START.x + 5, CAL_START.y + 5)
     }
@@ -3152,7 +3994,7 @@ mod tests {
     #[test]
     fn calibrate_asks_and_starts_by_mouse() {
         let mut v = view();
-        assert_eq!(click(&mut v, 20, 363), vec![Action::ListMics]);
+        assert_eq!(click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5), vec![Action::ListMics]);
         v.mics(vec![
             mic("Desk", false, None),
             mic("Headset", true, None),
@@ -3241,7 +4083,7 @@ mod tests {
     #[test]
     fn microphone_popup_and_filtered_hint() {
         let mut v = view();
-        click(&mut v, 20, 363);
+        click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5);
         let raw_off = Mic { raw: false, ..mic("Desk", true, None) };
         v.mics(vec![raw_off, mic("Headset", false, None)]);
         let Cal::Ask { mics, pick, reason } = v.cal.clone() else { panic!() };
@@ -3259,7 +4101,7 @@ mod tests {
     #[test]
     fn refused_and_missing_microphones() {
         let mut v = view();
-        click(&mut v, 20, 363);
+        click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5);
         let bt = mic("Bluetooth", true, Some("Bluetooth headsets are not used."));
         v.mics(vec![bt, mic("Virtual Cable", false, Some("Virtual device"))]);
         let Cal::Ask { mics, pick, reason } = v.cal.clone() else { panic!() };
@@ -3277,7 +4119,7 @@ mod tests {
         v.focus = Focus::Curve;
         key(&mut v, Key::Up);
         assert!(v.dirty());
-        assert!(click(&mut v, 20, 363).is_empty());
+        assert!(click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5).is_empty());
         assert_eq!(v.message.as_deref(), Some("Save or revert your changes first."));
         assert!(!v.cal_active());
     }
@@ -3384,7 +4226,7 @@ mod tests {
         v.update(&shared_with(Some(Calibration::Failed(words.clone()))));
         let _ = v.draw();
         let mut v = view();
-        click(&mut v, 20, 363);
+        click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5);
         v.mics(vec![mic(&long, true, None)]);
         click(&mut v, CAL_MIC.x + 5, CAL_MIC.y + 5);
         let _ = v.draw();

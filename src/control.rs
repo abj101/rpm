@@ -947,6 +947,7 @@ mod tests {
         let card = [[30.0, 1000.0], [50.0, 1657.0], [100.0, 3291.0]];
         Model {
             room_db: 30.0,
+            heat: None,
             fans: vec![
                 f("nvml0/0", Role::Gpu, &card, 30.0, -110.0),
                 f("nvml0/1", Role::Gpu, &card, 30.0, -110.0),

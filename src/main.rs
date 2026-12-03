@@ -13,6 +13,7 @@ mod hw;
 mod limits;
 mod load;
 mod model;
+mod monitor;
 mod optimize;
 mod shell;
 mod ui;

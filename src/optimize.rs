@@ -190,12 +190,18 @@ pub fn settle(m: &Model, drives: &BTreeMap<String, Drive>, p_cpu: f32, p_gpu: f3
     for _ in 0..500 {
         let mut pcts = Vec::with_capacity(m.fans.len());
         for (f, on) in m.fans.iter().zip(&mut on) {
-            let want = match drives.get(&f.id)? {
-                Drive::Curve { cpu, gpu } => interp(cpu, t.0).max(interp(gpu, t.1)),
-                Drive::Manual(v) => *v,
-                // solve never makes these, so they cannot be settled here.
-                Drive::Firmware | Drive::Same { .. } => return None,
+            let own = |d: &Drive| match d {
+                Drive::Curve { cpu, gpu } => Some(interp(cpu, t.0).max(interp(gpu, t.1))),
+                Drive::Manual(v) => Some(*v),
+                // Nobody knows what the firmware does.
+                Drive::Firmware | Drive::Same { .. } => None,
             };
+            let want = match drives.get(&f.id)? {
+                Drive::Same { fan, offset } => own(drives.get(fan)?)? + offset,
+                d => own(d)?,
+            };
+            // A fixed speed is obeyed, if need be with the lowest one that turns the fan.
+            let want = if matches!(drives[&f.id], Drive::Manual(v) if v > 0.0) { want.max(lowest(f)) } else { want };
             *on |= want >= lowest(f);
             // Below its lowest speed a fan is stopped, whatever the curve says between its points.
             pcts.push(if *on { want.max(lowest(f)) } else { 0.0 });
@@ -208,6 +214,34 @@ pub fn settle(m: &Model, drives: &BTreeMap<String, Drive>, p_cpu: f32, p_gpu: f3
         t = (t.0 + (nc - t.0) / 2.0, t.1 + (ng - t.1) / 2.0);
     }
     None
+}
+
+/// What a profile does at a steady load.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Forecast {
+    /// dB above the quiet room.
+    pub db: f32,
+    pub cpu: f32,
+    pub gpu: f32,
+}
+
+/// Watts of a typical PC, idle and full, for models that do not have them.
+const HEAT: [[f32; 2]; 2] = [[45.0, 100.0], [15.0, 115.0]];
+
+/// Load of the CPU and of the GPU, 0 idle and 1 as in the calibration.
+pub fn load_of(m: &Model, watts: [f32; 2]) -> [f32; 2] {
+    let h = m.heat.unwrap_or(HEAT);
+    [0, 1].map(|i| ((watts[i] - h[i][0]) / (h[i][1] - h[i][0]).max(1.0)).clamp(0.0, 1.0))
+}
+
+/// `family`: 0 loads the CPU, 1 the GPU, 2 both. `None` if a fan is left to the firmware, or if the fans would hunt.
+// ponytail: ignores the Min and Max of the fan's Info box. Pass the config's fans if people really use them.
+pub fn forecast(m: &Model, drives: &BTreeMap<String, Drive>, family: usize, load: f32) -> Option<Forecast> {
+    check_model(m).ok()?;
+    let [cpu, gpu] = m.heat.unwrap_or(HEAT);
+    let (pc, pg) = loads(Heat { cpu, gpu, limit: [0.0; 2] }, family, load);
+    let (cpu, gpu, pcts) = settle(m, drives, pc, pg)?;
+    Some(Forecast { db: m.level(&pcts) - m.room_db, cpu, gpu })
 }
 
 /// Rejects models the search cannot use, so that no index or division goes wrong.
@@ -739,7 +773,7 @@ mod tests {
             cpu_fan: 0,
             gpu_fan: fans - 1,
         };
-        Model { room_db: 30.0, fans: list, thermal }
+        Model { room_db: 30.0, heat: None, fans: list, thermal }
     }
 
     /// Curve rules of config::check_drive, and the plan's slope and no-meaningless-values rules.
@@ -845,6 +879,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn forecast_follows_the_fans() {
+        let m = random_model(&mut Rng(3), 6);
+        let fixed =
+            |v: f32| -> BTreeMap<String, Drive> { m.fans.iter().map(|f| (f.id.clone(), Drive::Manual(v))).collect() };
+        let at = |d: &BTreeMap<String, Drive>, load| forecast(&m, d, 2, load).unwrap();
+        let (slow, fast) = (at(&fixed(40.0), 1.0), at(&fixed(80.0), 1.0));
+        assert!(fast.db > slow.db + 5.0 && fast.cpu < slow.cpu && fast.gpu < slow.gpu, "{slow:?} {fast:?}");
+        assert!(at(&fixed(40.0), 0.0).cpu < slow.cpu);
+        // A follower does what its leader does.
+        let mut same = fixed(40.0);
+        same.insert("test/2".into(), Drive::Same { fan: "test/1".into(), offset: 0.0 });
+        assert_eq!(at(&same, 1.0), slow);
+        same.insert("test/1".into(), Drive::Firmware);
+        assert_eq!(forecast(&m, &same, 2, 1.0), None);
+        assert_eq!(load_of(&m, [0.0, 65.0]), [0.0, 0.5]);
     }
 
     #[test]
