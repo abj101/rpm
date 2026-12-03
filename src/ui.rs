@@ -474,6 +474,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        // Windows may resize a window when the screen or its scaling changes. This one is as large as what it draws.
+        WM_WINDOWPOSCHANGING if !unsafe { IsIconic(hwnd) }.as_bool() => {
+            // SAFETY: the message comes with a WINDOWPOS that the receiver may change.
+            if let Some(p) = unsafe { (lp.0 as *mut WINDOWPOS).as_mut() } {
+                (p.cx, p.cy) = (WIDTH * scale, HEIGHT * scale);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             unsafe { SetCapture(hwnd) };
             feed(hwnd, Input::Down(pos(lp, scale).0, pos(lp, scale).1));
@@ -585,6 +593,37 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 t.show();
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext;
+
+    #[test]
+    fn keeps_its_size_whatever_windows_wants() {
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let class = w!("rpm-test");
+            let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), lpszClassName: class, ..Default::default() };
+            RegisterClassW(&wc);
+            let hwnd =
+                CreateWindowExW(WS_EX_APPWINDOW, class, class, WS_POPUP, 10, 10, WIDTH, HEIGHT, None, None, None, None)
+                    .unwrap();
+            // Seen on the dev PC after its scaling had gone from 150% to 100%.
+            let _ = SetWindowPos(hwnd, None, 20, 30, 341, 267, SWP_NOZORDER | SWP_NOACTIVATE);
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r).unwrap();
+            for how in [SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE] {
+                let _ = ShowWindow(hwnd, how);
+            }
+            let mut back = RECT::default();
+            GetWindowRect(hwnd, &mut back).unwrap();
+            let _ = DestroyWindow(hwnd);
+            assert_eq!(r, RECT { left: 20, top: 30, right: 20 + WIDTH, bottom: 30 + HEIGHT });
+            assert_eq!(back, r, "after minimising");
         }
     }
 }
