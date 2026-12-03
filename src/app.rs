@@ -251,7 +251,7 @@ fn calibrate(cfg: &Config, pc: &mut Pc, mic: Option<String>, rx: &Receiver<Cmd>,
     };
     let (mut interrupted, mut rival) = (None, None);
     let mut n = 0;
-    // Nobody touches the mouse for a quarter of an hour, and the PC must not fall asleep.
+    // Nobody touches the mouse for half an hour, and the PC must not fall asleep.
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
     let result = calibrate::run(rig, cfg, &mut |p, snapshot| {
         {

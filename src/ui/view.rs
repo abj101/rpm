@@ -121,7 +121,7 @@ const CAL_OK: Rect = Rect::new(420, 368, 80, 24);
 const WAIT_UPDATES: u8 = 10;
 /// Longest microphone name in the popup, in characters.
 const MAX_MIC: usize = 40;
-const ASK_TEXT: &str = "This takes about 16 minutes. The fans will get loud and the PC hot. Put the microphone where your head is, close other programs and keep the room quiet.";
+const ASK_TEXT: &str = "This takes about 23 minutes. The fans will get loud and the PC hot. Put the microphone where your head is, close other programs and keep the room quiet.";
 
 // Starting curves for a fan that leaves BIOS control (PLAN section 8 and the task brief).
 const CPU_CURVE: [[f32; 2]; 4] = [[40.0, 30.0], [60.0, 45.0], [75.0, 75.0], [85.0, 100.0]];

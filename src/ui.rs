@@ -252,12 +252,7 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
                     app.configure(&report.config, Some(&report.model));
                     app.dismiss_calibration();
                 }
-                let save = |d: &PathBuf| {
-                    let text = toml::to_string(&report.model).map_err(|e| e.to_string())?;
-                    std::fs::write(d.join("model.toml"), text).map_err(|e| e.to_string())?;
-                    report.config.save(&d.join("config.toml"))
-                };
-                match u.dir.as_ref().map_or(Ok(()), save) {
+                match u.dir.as_ref().map_or(Ok(()), |d| report.save(d)) {
                     Ok(()) => u.view.saved(report.config.clone()),
                     Err(e) => u.view.message(&format!("Save failed: {e}")),
                 }

@@ -426,4 +426,30 @@ mod tests {
     fn list_works_on_this_pc() {
         list().unwrap();
     }
+
+    /// Spike S4: `cargo test hears_the_room -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a microphone"]
+    fn hears_the_room() {
+        use crate::dsp;
+        let mics = list().unwrap();
+        for m in &mics {
+            println!("{m:?}");
+        }
+        let mut cap = Capture::open(&mics[0].id).unwrap();
+        println!("{}: raw {}, channels {}, gain {:.2}", mics[0].name, cap.raw(), cap.channels, cap.gain);
+        for _ in 0..3 {
+            let s = cap.record(6.0).unwrap();
+            let peak = s.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            let spec = dsp::Spectrum::of(&s);
+            let secs = dsp::per_second(&s);
+            println!(
+                "level {:.1} dB, peak {peak:.5}, clipped {}, per second {secs:.1?}",
+                spec.level(),
+                dsp::clipped(&s)
+            );
+            println!("  tones {:.1?}", spec.tones());
+            assert!(peak > 0.0, "only digital silence");
+        }
+    }
 }

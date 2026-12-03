@@ -387,8 +387,10 @@ impl Sim {
             f.rpm = if stalled {
                 0.0
             } else {
-                // Time constant 1.5 s. Below 1 RPM a fan is simply stopped, so it reads exactly 0.
-                let r = f.rpm + (target - f.rpm) * (1.0 - (-dt / 1.5).exp());
+                // Time constant 1.5 s, but board fans ramp no faster than this, as measured on the dev PC.
+                // Below 1 RPM a fan is simply stopped, so it reads exactly 0.
+                let ramp = spec.max() / if spec.id.starts_with("ite") { 19.0 } else { 5.0 } * dt;
+                let r = f.rpm + ((target - f.rpm) * (1.0 - (-dt / 1.5).exp())).clamp(-ramp, ramp);
                 if r < 1.0 { 0.0 } else { r }
             };
         }
@@ -530,7 +532,7 @@ mod tests {
                     Err(_) => assert!(id.starts_with("nvml") && duty < 30.0, "{id} at {duty} %"),
                 }
             }
-            s.advance(10.0);
+            s.advance(30.0);
             let snap = s.read();
             for (id, rpm) in table {
                 if id.starts_with("nvml") && duty < 30.0 {

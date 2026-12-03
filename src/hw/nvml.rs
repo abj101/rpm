@@ -1,7 +1,10 @@
 //! NVIDIA GPU temperature and fans through the driver's own nvml.dll.
 
 use super::{Fan, Mode, Res, Snapshot, Temp};
-use std::ffi::{CStr, c_char, c_void};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use windows::{
     Win32::{
         Foundation::HMODULE,
@@ -17,6 +20,21 @@ type SetAt = unsafe extern "C" fn(Dev, u32, u32) -> i32;
 type Auto = unsafe extern "C" fn(Dev, u32) -> i32;
 type Range = unsafe extern "C" fn(Dev, *mut u32, *mut u32) -> i32;
 type GetRpm = unsafe extern "C" fn(Dev, *mut FanSpeedInfo) -> i32;
+
+/// Device, what to sample, newer than this, type of the values, size of the buffer, buffer.
+type GetSamples = unsafe extern "C" fn(Dev, i32, u64, *mut i32, *mut u32, *mut Sample) -> i32;
+
+/// `value` is a union of 8 bytes. Power is an `unsigned int` in its first half.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    /// Microseconds since 1970.
+    time: u64,
+    value: [u32; 2],
+}
+const TOTAL_POWER_SAMPLES: i32 = 0;
+/// Power is averaged over this long.
+const POWER_WINDOW: Duration = Duration::from_secs(1);
 
 #[repr(C)]
 struct FanSpeedInfo {
@@ -41,6 +59,8 @@ pub struct Nvml {
     rpm: Option<GetRpm>,
     /// Milliwatts. Missing on some cards.
     power: Option<GetU32>,
+    /// The only way to read the power on some drivers, seen with 610.88 and an RTX 4060.
+    samples: Option<GetSamples>,
     /// All three or nothing: a fan we cannot hand back must never be taken.
     write: Option<(SetAt, Auto, Range)>,
 }
@@ -86,6 +106,7 @@ impl Nvml {
                 policy: sym(lib, c"nvmlDeviceGetFanControlPolicy_v2")?,
                 rpm: sym(lib, c"nvmlDeviceGetFanSpeedRPM").ok(),
                 power: sym(lib, c"nvmlDeviceGetPowerUsage").ok(),
+                samples: sym(lib, c"nvmlDeviceGetSamples").ok(),
                 write: sym(lib, c"nvmlDeviceSetFanSpeed_v2")
                     .and_then(|set| Ok((set, sym(lib, c"nvmlDeviceSetDefaultFanSpeed_v2")?)))
                     .and_then(|(set, auto)| Ok((set, auto, sym(lib, c"nvmlDeviceGetMinMaxFanSpeed")?)))
@@ -120,16 +141,27 @@ impl Nvml {
         Ok((g.dev, self.write.ok_or("this driver cannot control fans")?))
     }
 
+    fn watts(&self, dev: Dev) -> Option<f32> {
+        let mut mw = 0;
+        if self.power.is_some_and(|f| unsafe { f(dev, &mut mw) } == 0) {
+            return Some(mw as f32 / 1000.0);
+        }
+        let since = (SystemTime::now() - POWER_WINDOW).duration_since(UNIX_EPOCH).ok()?.as_micros() as u64;
+        let mut buf = [Sample::default(); 256];
+        let (mut kind, mut n) = (0, buf.len() as u32);
+        // SAFETY: the driver writes at most `n` samples.
+        let code = unsafe { self.samples?(dev, TOTAL_POWER_SAMPLES, since, &mut kind, &mut n, buf.as_mut_ptr()) };
+        let got = buf.get(..n as usize).filter(|b| code == 0 && !b.is_empty())?;
+        Some(got.iter().map(|s| s.value[0] as f32 / 1000.0).sum::<f32>() / got.len() as f32)
+    }
+
     pub fn read(&self, s: &mut Snapshot) {
         for (g, gpu) in self.gpus.iter().enumerate() {
             let get = |f: GetU32At, i: u32| {
                 let mut v = 0;
                 (unsafe { f(gpu.dev, i, &mut v) } == 0).then_some(v)
             };
-            let mut mw = 0;
-            if s.gpu_watts.is_none() && self.power.is_some_and(|f| unsafe { f(gpu.dev, &mut mw) } == 0) {
-                s.gpu_watts = Some(mw as f32 / 1000.0);
-            }
+            s.gpu_watts = s.gpu_watts.or_else(|| self.watts(gpu.dev));
             s.temps.push(Temp {
                 id: format!("nvml{g}"),
                 name: gpu.name.clone(),
@@ -178,6 +210,19 @@ fn check(code: i32, what: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads only: `cargo test reads_gpu_power -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs an NVIDIA card"]
+    fn reads_gpu_power() {
+        let n = Nvml::open().unwrap();
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(500));
+            let mut s = Snapshot::default();
+            n.read(&mut s);
+            println!("{:?} W at {:?} C", s.gpu_watts, s.temps[0].celsius);
+        }
+    }
 
     #[test]
     fn level_stays_in_the_cards_range() {

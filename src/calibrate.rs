@@ -12,6 +12,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
 };
@@ -69,6 +70,15 @@ pub struct Report {
     pub notes: Vec<String>,
 }
 
+impl Report {
+    /// Writes the model and the config into this folder.
+    pub fn save(&self, dir: &Path) -> Res<()> {
+        let text = toml::to_string(&self.model).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("model.toml"), text).map_err(|e| e.to_string())?;
+        self.config.save(&dir.join("config.toml"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stop {
     /// `progress` returned false.
@@ -77,7 +87,7 @@ pub enum Stop {
     Failed(String),
 }
 
-/// Runs the whole sequence, about 16 minutes. `progress` returns false to stop. Whatever happens, also on a panic,
+/// Runs the whole sequence, about 23 minutes. `progress` returns false to stop. Whatever happens, also on a panic,
 /// the load is off and every fan is back with the firmware when this returns.
 /// A panic inside `progress` (or anywhere else) is turned into `Stop::Failed` after the fans are released.
 pub fn run(
@@ -267,14 +277,20 @@ const SETTLE_S: f32 = 3.0;
 const DRIFT_S: f32 = 3.0;
 /// Failed hardware calls in a row before the run gives up.
 const HW_TRIES: u32 = 3;
+/// Recordings that may fail in a row before the run goes on without sound.
+const MIC_TRIES: u32 = 4;
+/// Fans that are still changing speed after this are measured as they are.
+const STEADY_MAX_S: f32 = 25.0;
 /// After a limit abort: fans at 100% until both temperatures are below these, or the time is up.
 const COOL_CPU_C: f32 = 75.0;
 const COOL_GPU_C: f32 = 70.0;
 const COOL_MAX_S: f32 = 60.0;
 const RELEASE_TRIES: u32 = 20;
+/// Until the fans have reached the speeds of a cooling run. Its temperatures count from here.
+const RAMP_S: f32 = 12.0;
 /// Length of the steps in seconds, for the progress bar: everything but the noise sweep, and the sweep per group.
-const FIXED_S: f32 = 680.0;
-const GROUP_S: f32 = 48.0;
+const FIXED_S: f32 = 860.0;
+const GROUP_S: f32 = 85.0;
 /// A cooling run stops early here and is repeated with less heat or more air. Below the limits that abort.
 const HOT_CPU_C: f32 = 87.0;
 const HOT_GPU_C: f32 = 80.0;
@@ -289,6 +305,7 @@ const NO_MIC_ROOM_DB: f32 = 30.0;
 /// Fallback watts when the PC does not report them, as the plan says.
 const FALLBACK_W: [f32; 2] = [75.0, 105.0];
 const IDLE_W: [f32; 2] = [30.0, 10.0];
+const GPU_IDLE_MAX_W: f32 = 15.0;
 
 /// Case fans are slower than this. A faster one may be a pump, which must never stop.
 const PUMP_RPM: f32 = 3500.0;
@@ -431,6 +448,21 @@ impl<'a, 'b> Cal<'a, 'b> {
         Ok(())
     }
 
+    /// Waits until every fan has reached its speed. Real fans ramp: from 100% to 25% takes about 15 s.
+    fn steady(&mut self) -> R<()> {
+        let speeds = |s: &Snapshot| -> Vec<f32> { s.fans.iter().map(|f| f.rpm.unwrap_or(0.0)).collect() };
+        self.wait(3.0)?;
+        let t0 = self.now;
+        while self.now - t0 < STEADY_MAX_S {
+            let was = speeds(&self.snap);
+            self.wait(2.0)?;
+            if speeds(&self.snap).iter().zip(&was).all(|(n, w)| (n - w).abs() <= (0.01 * w).max(15.0)) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn heat_abort<T>(&mut self, msg: String) -> R<T> {
         self.limit_abort = true;
         fail(msg)
@@ -564,6 +596,12 @@ impl<'a, 'b> Cal<'a, 'b> {
     }
 }
 
+/// Whether two readings, 1 s apart, come from a fan that turns. A fan that barely moves gives no reading, or one
+/// that jumps about far above what it can do.
+fn turns([was, now]: [Option<f32>; 2], most: f32) -> bool {
+    was.zip(now).is_some_and(|(w, n)| w > 0.0 && n > 0.0 && w <= most && n <= most && n > 0.8 * w && n < 2.0 * w)
+}
+
 /// Fan duty used for a role while other groups are measured. Case fans stay above their stop point.
 fn quiet_pct(role: Role) -> f32 {
     match role {
@@ -600,7 +638,7 @@ impl Cal<'_, '_> {
             for f in &fans {
                 self.set(&f.id, pct, false)?;
             }
-            self.wait(6.0)?;
+            self.steady()?;
             seen.push(self.snap.clone());
         }
         let mut units: Vec<Unit> = Vec::new();
@@ -688,7 +726,7 @@ impl Cal<'_, '_> {
             let pct = if u.role == Role::Gpu { 0.0 } else { quiet_pct(u.role) };
             self.hold(u, pct, true)?;
         }
-        self.wait(5.0)
+        self.steady()
     }
 
     fn no_sound(&mut self, why: &str) {
@@ -697,22 +735,31 @@ impl Cal<'_, '_> {
 
     /// Records `secs` of sound while ticking. `None` if the mic is not usable (a note explains why).
     fn record(&mut self, secs: f32) -> R<Option<Vec<f32>>> {
-        if let Err(e) = self.rig.listen(secs) {
-            self.no_sound(&e);
-            return Ok(None);
-        }
-        let limit = self.now + secs + 10.0;
-        while self.now <= limit {
-            match self.rig.heard() {
-                Some(Ok(v)) => return Ok(Some(v)),
-                Some(Err(e)) => {
-                    self.no_sound(&e);
-                    return Ok(None);
+        let mut why = String::new();
+        // A busy PC may lose some samples, which is no reason to go on without sound.
+        for _ in 0..MIC_TRIES {
+            if let Err(e) = self.rig.listen(secs) {
+                why = e;
+                break;
+            }
+            let limit = self.now + secs + 10.0;
+            let got = loop {
+                match self.rig.heard() {
+                    Some(r) => break Some(r),
+                    None if self.now > limit => break None,
+                    None => self.tick()?,
                 }
-                None => self.tick()?,
+            };
+            match got {
+                Some(Ok(v)) => return Ok(Some(v)),
+                Some(Err(e)) => why = e,
+                None => {
+                    why = "the microphone did not answer".into();
+                    break;
+                }
             }
         }
-        self.no_sound("the microphone did not answer");
+        self.no_sound(why.trim_end_matches('.'));
         Ok(None)
     }
 
@@ -731,7 +778,7 @@ impl Cal<'_, '_> {
                 self.hold(u, pct, true)?;
             }
             self.say(2, format!("Listening to the fans at {pct:.0}%"));
-            self.wait(4.0)?;
+            self.steady()?;
             let Some(s) = self.record(6.0)? else { return Ok(None) };
             loud.push(s);
         }
@@ -769,18 +816,21 @@ impl Cal<'_, '_> {
             for &i in &turning {
                 self.hold(&units[i], d, false)?;
             }
-            self.wait(3.5)?;
+            self.steady()?;
             let before = self.snap.clone();
             self.wait(1.0)?;
-            turning.retain(|&i| {
-                let [was, rpm] = [&before, &self.snap].map(|s| rpm_of(s, &units[i].id).unwrap_or(0.0));
-                // A turning fan has reached its speed by now; a stopping one keeps slowing down.
-                let turns = rpm > 0.0 && rpm > 0.8 * was;
-                if turns {
-                    low[i] = [d, rpm];
-                }
-                turns
+            let (on, off): (Vec<usize>, Vec<usize>) = turning.iter().partition(|&&i| {
+                // Less duty cannot make it faster.
+                let pair = [&before, &self.snap].map(|s| rpm_of(s, &units[i].id));
+                turns(pair, 1.1 * low[i][1])
             });
+            for &i in &on {
+                low[i] = [d, rpm_of(&self.snap, &units[i].id).unwrap_or(0.0)];
+            }
+            for &i in &off {
+                self.hold(&units[i], 0.0, false)?;
+            }
+            turning = on;
             d -= 3.0;
         }
         for &i in &case {
@@ -802,10 +852,12 @@ impl Cal<'_, '_> {
                 self.hold(&units[i], d, false)?;
             }
             self.wait(3.0)?;
+            let before = self.snap.clone();
+            self.wait(1.0)?;
             for &i in &still {
                 units[i].start = (d + 3.0).clamp(units[i].stop, 100.0);
             }
-            still.retain(|&i| rpm(self, i, units) <= 0.0);
+            still.retain(|&i| !turns([&before, &self.snap].map(|s| rpm_of(s, &units[i].id)), 1.1 * units[i].max_rpm));
             d += 3.0;
         }
         for &i in &case {
@@ -833,7 +885,7 @@ impl Cal<'_, '_> {
         for &d in duties {
             self.say(3, format!("Listening to {} at {d:.0}%", u.name));
             self.hold(&u, d, true)?;
-            self.wait(3.0)?;
+            self.steady()?;
             let rpm = rpm_of(&self.snap, &u.id).unwrap_or(0.0);
             if let Some(r) = room.as_ref() {
                 match self.record(6.0)? {
@@ -904,7 +956,7 @@ impl Cal<'_, '_> {
                 self.quiet_others(units, &[a, b])?;
                 self.hold(x, 70.0, true)?;
                 self.hold(y, 70.0, true)?;
-                self.wait(4.0)?;
+                self.steady()?;
                 let Some(s) = self.record(6.0)? else {
                     *room = None;
                     return Ok(());
@@ -980,8 +1032,7 @@ impl Cal<'_, '_> {
                 self.gpu_low += 15.0;
                 return Ok(None);
             }
-            // The fans need a moment to reach their speed.
-            if t >= 3.0 {
+            if t >= RAMP_S {
                 for (l, v) in log.iter_mut().zip(temps) {
                     l.extend(v.map(|v| [t, v]));
                 }
@@ -1021,7 +1072,8 @@ impl Cal<'_, '_> {
     fn cooling(&mut self, units: &[Unit]) -> R<(Vec<Run>, [f32; 2])> {
         let (sum, n) = self.idle;
         let idle = if n > 0.0 {
-            sum.map(|w| w / n)
+            // ponytail: an RTX 4060 says 52 W at idle and cannot mean it, so no card is believed above this.
+            [sum[0] / n, (sum[1] / n).min(GPU_IDLE_MAX_W)]
         } else {
             self.note("The PC does not report its power use, so typical values were used.");
             IDLE_W
@@ -1038,7 +1090,7 @@ impl Cal<'_, '_> {
                 let low = |u: &Unit| if u.role == Role::Gpu { self.gpu_low } else { 35.0 };
                 let duties: Vec<f32> = units.iter().zip(high).map(|(u, &h)| if h { 100.0 } else { low(u) }).collect();
                 let share = self.share;
-                if let Some(run) = self.watch(units, &duties, 60.0)? {
+                if let Some(run) = self.watch(units, &duties, 60.0 + RAMP_S)? {
                     break run;
                 }
                 if self.share != share {
@@ -1181,7 +1233,8 @@ fn run_balanced(
         c.hold(u, pct, pct > 0.0)?;
     }
     c.start_load()?;
-    let run = c.watch(units, &pcts, 45.0)?.ok_or(Stop::Failed("the new curves let the PC get too hot".into()))?;
+    let run =
+        c.watch(units, &pcts, 48.0 + RAMP_S)?.ok_or(Stop::Failed("the new curves let the PC get too hot".into()))?;
     c.set_load(0.0, false)?;
     runs.push(run);
     c.settled(runs)?;
@@ -1525,6 +1578,17 @@ mod tests {
     }
 
     #[test]
+    fn knows_a_turning_fan() {
+        // Readings of the dev PC. Its System Fan 4 cannot do more than 1660.
+        assert!(turns([Some(398.0), Some(397.0)], 500.0));
+        assert!(turns([Some(684.0), Some(890.0)], 1660.0), "spinning up");
+        for (was, now) in [(Some(645.0), Some(330.0)), (Some(0.0), Some(0.0)), (None, None), (Some(684.0), None)] {
+            assert!(!turns([was, now], 1500.0), "{was:?} {now:?}");
+        }
+        assert!(!turns([Some(8133.0), Some(8882.0)], 1660.0));
+    }
+
+    #[test]
     fn full_run_on_three_pcs() {
         for seed in [1u64, 2, 3] {
             let mut sim = Sim::new(seed);
@@ -1545,7 +1609,7 @@ mod tests {
             let rep = res.unwrap_or_else(|e| panic!("seed {seed}: {e:?}"));
             assert!(mono, "progress went back");
             assert_eq!(bad_extend, 0);
-            assert!(total < 17.0 * 60.0, "seed {seed}: {total} s of simulated time");
+            assert!(total < 25.0 * 60.0, "seed {seed}: {total} s of simulated time");
             for p in &rep.config.profiles {
                 for f in &rep.model.fans {
                     assert!(p.fans.contains_key(&f.id), "{}: no drive for {}", p.name, f.id);
@@ -1623,20 +1687,20 @@ mod tests {
 
     #[test]
     fn every_abort_path_gives_up_with_help_and_cools_first() {
-        // Injection times: 100 s is in the sweep, 500 s in the cooling runs.
+        // Injection times: 100 s is in the sweep, 1000 s in the cooling runs.
         let cases: Vec<(&str, Vec<Inject>, &str, f32)> = vec![
             ("cpu sensor", vec![Inject::Fault(Fault::SensorMissing("cpu".into()))], "CPU", 100.0),
-            ("cpu sensor", vec![Inject::Fault(Fault::SensorMissing("cpu".into()))], "CPU", 500.0),
+            ("cpu sensor", vec![Inject::Fault(Fault::SensorMissing("cpu".into()))], "CPU", 1000.0),
             ("stalled", board_gpu(Fault::Stalled), "0 RPM", 100.0),
-            // At 500 s the GPU may already be near its limit, which stops the run first.
-            ("stalled", board_gpu(Fault::Stalled), "reached", 500.0),
+            // At 1000 s the GPU may already be near its limit, which stops the run first.
+            ("stalled", board_gpu(Fault::Stalled), "reached", 1000.0),
             ("stolen", board_gpu(|id| Fault::Stolen(id, 33.0)), "another program", 100.0),
-            ("stolen", board_gpu(|id| Fault::Stolen(id, 33.0)), "another program", 500.0),
+            ("stolen", board_gpu(|id| Fault::Stolen(id, 33.0)), "another program", 1000.0),
             ("write", board_gpu(Fault::WriteFails), "could not set", 100.0),
-            ("write", board_gpu(Fault::WriteFails), "could not set", 500.0),
+            ("write", board_gpu(Fault::WriteFails), "could not set", 1000.0),
             ("overheat", vec![Inject::Watts(400.0, 400.0)], "reached", 100.0),
-            ("overheat", vec![Inject::Watts(400.0, 400.0)], "reached", 500.0),
-            ("stuck", vec![Inject::Fault(Fault::SensorStuck("cpu".into()))], "stuck", 500.0),
+            ("overheat", vec![Inject::Watts(400.0, 400.0)], "reached", 1000.0),
+            ("stuck", vec![Inject::Fault(Fault::SensorStuck("cpu".into()))], "stuck", 1000.0),
         ];
         for (name, faults, word, at) in cases {
             let mut sim = Sim::new(5);

@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod cal_test;
 mod calibrate;
 mod config;
 mod control;
@@ -41,6 +42,7 @@ fn main() {
         ["--gpu-latch", dir] => std::process::exit(gpu_test::latch(dir)),
         ["--gpu-hold"] => std::process::exit(gpu_test::hold()),
         ["--gpu-restore", dir] => std::process::exit(gpu_test::restore_only(dir)),
+        ["--calibrate", dir] => std::process::exit(cal_test::run(dir)),
         ["--watchdog", pid] => std::process::exit(watchdog::run(pid)),
         ["--watchdog-test", dir] => std::process::exit(watchdog_test::run(dir)),
         ["--watchdog-victim", how] => std::process::exit(watchdog_test::victim(how)),
