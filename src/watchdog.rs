@@ -37,14 +37,22 @@ pub enum Taken {
 }
 
 impl Taken {
-    fn to_text(&self) -> String {
+    /// The id of this fan, as in `hw::Fan`.
+    pub fn fan(&self) -> String {
+        match self {
+            Taken::Board(s) => format!("ite/{}", s.channel()),
+            Taken::Gpu { gpu, fan } => format!("nvml{gpu}/{fan}"),
+        }
+    }
+
+    pub fn to_text(&self) -> String {
         match self {
             Taken::Board(s) => format!("board {}", s.to_text()),
             Taken::Gpu { gpu, fan } => format!("gpu {gpu} {fan}"),
         }
     }
 
-    fn parse(line: &str) -> Option<Self> {
+    pub fn parse(line: &str) -> Option<Self> {
         match line.split_once(' ')? {
             ("board", s) => Saved::parse(s).map(Taken::Board),
             ("gpu", s) => {
@@ -204,7 +212,7 @@ fn watch(rx: &Receiver<String>, tick: Duration, reply: impl Fn(&str)) -> (Vec<Ta
 }
 
 /// Opens the devices only now: NVML costs 19 MB, and handles from before a sleep may be dead.
-fn restore(mut taken: Vec<Taken>) -> Res<()> {
+pub fn restore(mut taken: Vec<Taken>) -> Res<()> {
     // The CPU fan must not wait for the graphics driver.
     taken.sort_by_key(|t| matches!(t, Taken::Gpu { .. }));
     let mut last = String::new();

@@ -8,9 +8,14 @@ pub mod sim;
 
 use crate::{
     shell,
-    watchdog::{Taken, Watchdog},
+    watchdog::{self, Taken, Watchdog},
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
 
 pub type Res<T> = Result<T, String>;
 
@@ -70,6 +75,10 @@ pub struct Real {
     pub gpu: Option<nvml::Nvml>,
     dog: Option<Watchdog>,
     taken: BTreeMap<String, Taken>,
+    /// Lists `taken` on disk, for `recover`. `None` in tests.
+    note: Option<PathBuf>,
+    /// The note is from an earlier run and not dealt with yet. Nothing is taken before it is.
+    stale: bool,
     /// Why a device is missing, for the user.
     pub problems: Vec<String>,
 }
@@ -82,7 +91,64 @@ impl Real {
         let ite = ite::Ite::open().map_err(|e| keep("Motherboard", e)).ok();
         let cpu = amd::Cpu::open().map_err(|e| keep("CPU", e)).ok();
         let gpu = nvml::Nvml::open().map_err(|e| keep("NVIDIA GPU", e)).ok();
-        Self { ite, cpu, gpu, dog: None, taken: BTreeMap::new(), problems }
+        Self { ite, cpu, gpu, dog: None, taken: BTreeMap::new(), note: None, stale: false, problems }
+    }
+
+    /// For the app. `note` is a file that says which fans rpm holds and how to give them back.
+    /// If rpm and its watchdog were both killed, the fans of that run are given back first.
+    pub fn open_with_note(note: PathBuf) -> Self {
+        let mut hw = Self { note: Some(note), stale: true, ..Self::open() };
+        if let Err(e) = hw.recover() {
+            hw.problems.push(e);
+        }
+        hw
+    }
+
+    fn recover(&mut self) -> Res<()> {
+        let Some(note) = self.note.clone().filter(|_| self.stale) else { return Ok(()) };
+        self.give_back_old(&note).map_err(|e| format!("The fans of the last run are not back yet: {e}"))?;
+        self.stale = false;
+        Ok(())
+    }
+
+    fn give_back_old(&mut self, note: &Path) -> Res<()> {
+        let text = match fs::read_to_string(note) {
+            Ok(t) => t,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        // After a reboot the firmware is in charge again, and its settings may have changed since.
+        let now = self.read();
+        let held = held(&text, |id| now.fans.iter().any(|f| f.id == id && f.mode != Mode::Firmware));
+        if !held.is_empty() {
+            if let Some(app) = shell::conflict()? {
+                return Err(format!("{app} is running; close it first"));
+            }
+            watchdog::restore(held)?;
+        }
+        fs::remove_file(note).map_err(|e| e.to_string())
+    }
+
+    fn write_note(&self) -> Res<()> {
+        let Some(p) = &self.note else { return Ok(()) };
+        let write = || -> std::io::Result<()> {
+            if self.taken.is_empty() {
+                return fs::remove_file(p);
+            }
+            let text: String = self
+                .taken
+                .values()
+                .map(|t| {
+                    t.to_text()
+                        + "
+"
+                })
+                .collect();
+            let mut f = fs::File::create(p)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        };
+        write().map_err(|e| format!("cannot write {}: {e}", p.display()))
     }
 
     fn board(&self) -> Res<&ite::Ite> {
@@ -101,6 +167,7 @@ impl Real {
         if let Some(app) = shell::conflict()? {
             return Err(format!("{app} is running; close it first"));
         }
+        self.recover()?;
         let t = match parse(fan).ok_or_else(|| format!("no fan called {fan}"))? {
             Dev::Board(ch) => Taken::Board(self.board()?.save(ch)?),
             Dev::Gpu(gpu, fan) => {
@@ -113,6 +180,10 @@ impl Real {
         }
         self.dog.as_mut().unwrap().guard(t.clone())?;
         self.taken.insert(fan.into(), t.clone());
+        if let Err(e) = self.write_note() {
+            self.taken.remove(fan);
+            return Err(e);
+        }
         Ok(t)
     }
 }
@@ -147,6 +218,8 @@ impl Hw for Real {
             Some(Taken::Gpu { gpu, fan }) => self.card()?.auto(*gpu, *fan)?,
         }
         self.taken.remove(fan);
+        // An old note does no harm: `recover` looks at who is in charge.
+        let _ = self.write_note();
         Ok(())
     }
 
@@ -156,6 +229,7 @@ impl Hw for Real {
             self.taken.clear();
             // Gives all fans back from here, because the watchdog is dead.
             self.dog.take().unwrap().release()?;
+            let _ = self.write_note();
             Err(e)
         })
     }
@@ -165,6 +239,11 @@ impl Hw for Real {
 enum Dev {
     Board(usize),
     Gpu(usize, u32),
+}
+
+/// Fans in the note that nobody gave back yet.
+fn held(note: &str, still: impl Fn(&str) -> bool) -> Vec<Taken> {
+    note.lines().filter_map(Taken::parse).filter(|t| still(&t.fan())).collect()
 }
 
 /// Fan ids as made by `ite` and `nvml`.
@@ -180,6 +259,19 @@ fn parse(fan: &str) -> Option<Dev> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovers_only_fans_that_are_still_held() {
+        let note = "board 3 130 80 7
+gpu 0 0
+gpu 0 1
+board 9
+junk
+";
+        let got = held(note, |id| id != "nvml0/0");
+        assert_eq!(got.iter().map(Taken::fan).collect::<Vec<_>>(), ["ite/3", "nvml0/1"]);
+        assert!(held(note, |_| false).is_empty());
+    }
 
     #[test]
     fn parses_fan_ids() {

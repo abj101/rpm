@@ -4,7 +4,7 @@ mod draw;
 mod font;
 mod view;
 
-use crate::{app::App, config::Config, model::Model};
+use crate::{app::App, config::Config, model::Model, shell};
 use draw::Canvas;
 use std::{
     cell::RefCell,
@@ -15,13 +15,24 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::w,
+    core::{HSTRING, PCWSTR, w},
 };
 
 const TIMER: usize = 1;
+/// A click on the tray icon.
+const TRAY: u32 = WM_APP;
+/// Sent by a second rpm, which then ends: show the window.
+const SHOW: u32 = WM_APP + 1;
+
+// Tray menu commands. Profiles count up from PROFILES.
+const OPEN: usize = 1;
+const PAUSE: usize = 2;
+const AUTOSTART: usize = 3;
+const QUIT: usize = 4;
+const PROFILES: usize = 100;
 
 /// Everything the window owns. Lives in a `RefCell` behind GWLP_USERDATA. Never hold a borrow across
 /// a call that can send a message to the window (the move loop, DestroyWindow): it re-enters `wndproc`.
@@ -30,8 +41,11 @@ struct Ui {
     /// `None` after the window is closed, so that the fans are given back.
     app: Option<App>,
     model: Option<Model>,
-    /// Where Save writes. `None` in the simulator, which never writes a file.
-    path: Option<PathBuf>,
+    /// The data folder. `None` in the simulator, which never writes a file.
+    dir: Option<PathBuf>,
+    tray: Option<shell::Tray>,
+    /// Explorer sends this when it has (re)started and lost all tray icons.
+    taskbar: u32,
     /// Scale the window has now.
     scale: i32,
     /// Last canvas shown, to repaint only on change.
@@ -40,18 +54,42 @@ struct Ui {
     user_paused: bool,
 }
 
-/// Runs the window until it is closed. `sim` runs on a simulated PC and writes no file.
-pub fn run(sim: bool) {
-    let dir = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_default().join("rpm");
-    let (cfg, cfg_note) = if sim {
-        (Config::default(), None)
-    } else {
-        match Config::load(&dir.join("config.toml")) {
-            Ok(c) => (c, None),
-            Err(e) => (Config::default(), Some(format!("Config ignored: {e}"))),
+/// A window class of its own for the simulator, so that it can run next to the real one.
+fn class_of(sim: bool) -> PCWSTR {
+    if sim { w!("rpm-sim") } else { w!("rpm") }
+}
+
+/// Runs until the user quits. `sim` runs on a simulated PC and writes no file. `hidden` starts in the tray.
+pub fn run(sim: bool, hidden: bool) {
+    let class = class_of(sim);
+    unsafe {
+        // One rpm per user; this works without administrator rights.
+        if let Ok(other) = FindWindowW(class, None) {
+            let _ = PostMessageW(Some(other), SHOW, WPARAM(0), LPARAM(0));
+            return;
         }
+        if !sim && !shell::elevated() {
+            shell::elevate(if hidden { "--tray" } else { "" });
+            return;
+        }
+        // And one per PC, also when another user is logged on. The handle stays open until the process ends.
+        if !sim {
+            let one = CreateMutexW(None, false, w!(r"Global\rpm-fan-control"));
+            if one.is_err() || GetLastError() == ERROR_ALREADY_EXISTS {
+                return alert("rpm is already running, perhaps for another user of this PC.");
+            }
+        }
+    }
+    let dir = match if sim { Ok(None) } else { shell::data_dir().map(Some) } {
+        Ok(d) => d,
+        Err(e) => return alert(&e),
     };
-    let (model, model_note) = if sim { (None, None) } else { load_model(&dir.join("model.toml")) };
+    let (cfg, cfg_note) = match dir.as_ref().map(|d| Config::load(&d.join("config.toml"))) {
+        None => (Config::default(), None),
+        Some(Ok(c)) => (c, None),
+        Some(Err(e)) => (Config::default(), Some(format!("Config ignored: {e}"))),
+    };
+    let (model, model_note) = dir.as_ref().map_or((None, None), |d| load_model(&d.join("model.toml")));
     let mut view = View::new(cfg.clone(), model.clone());
     if let Some(n) = cfg_note.or(model_note) {
         view.message(&n);
@@ -59,9 +97,11 @@ pub fn run(sim: bool) {
     let scale = view.scale();
     let ui = Ui {
         view,
-        app: Some(App::start(cfg, model.clone(), sim)),
+        app: Some(App::start(cfg, model.clone(), dir.as_ref().map(|d| d.join("held.txt")))),
         model,
-        path: (!sim).then(|| dir.join("config.toml")),
+        dir,
+        tray: None,
+        taskbar: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         scale,
         shown: Vec::new(),
         user_paused: false,
@@ -69,22 +109,24 @@ pub fn run(sim: bool) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-        let class = WNDCLASSW {
+        let wc = WNDCLASSW {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: inst,
-            lpszClassName: w!("rpm"),
+            lpszClassName: class,
+            hIcon: shell::icon(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
             ..Default::default()
         };
-        RegisterClassW(&class);
+        RegisterClassW(&wc);
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
+            class,
             w!("rpm"),
-            w!("rpm"),
-            WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
+            // A popup window knows no CW_USEDEFAULT: that would put it in the corner.
+            (GetSystemMetrics(SM_CXSCREEN) - WIDTH * scale) / 2,
+            (GetSystemMetrics(SM_CYSCREEN) - HEIGHT * scale) / 2,
             WIDTH * scale,
             HEIGHT * scale,
             None,
@@ -96,12 +138,34 @@ pub fn run(sim: bool) {
         // Set after creation: messages sent during CreateWindowEx see no state and use the default handling.
         let raw = Box::into_raw(Box::new(RefCell::new(ui)));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        // A program without administrator rights may send these two, nothing else.
+        for m in [SHOW, (*raw).borrow().taskbar] {
+            let _ = ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None);
+        }
+        let tip = (*raw).borrow().view.summary();
+        (*raw).borrow_mut().tray = Some(shell::Tray::new(hwnd, TRAY, &tip));
         SetTimer(Some(hwnd), TIMER, 1000, None);
+        if !hidden {
+            show(hwnd);
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+/// For problems before there is a window.
+fn alert(text: &str) {
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("rpm"), MB_OK | MB_ICONWARNING) };
+}
+
+fn show(hwnd: HWND) {
+    unsafe {
+        on_timer(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 
@@ -139,15 +203,14 @@ fn feed(hwnd: HWND, i: Input) {
         let mut u = st.borrow_mut();
         u.view.input(i)
     };
-    if !run_actions(hwnd, acts) {
-        refresh(hwnd);
-    }
+    run_actions(hwnd, acts);
+    refresh(hwnd);
 }
 
-/// Runs what the view asked for. Returns true when the window was closed.
-fn run_actions(hwnd: HWND, acts: Vec<Action>) -> bool {
+/// Runs what the view asked for.
+fn run_actions(hwnd: HWND, acts: Vec<Action>) {
     for a in acts {
-        let Some(st) = (unsafe { state(hwnd) }) else { return true };
+        let Some(st) = (unsafe { state(hwnd) }) else { return };
         match a {
             Action::Apply(c) => {
                 let u = &mut *st.borrow_mut();
@@ -155,16 +218,12 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) -> bool {
                     app.configure(&c, u.model.as_ref());
                 }
             }
+            // Only the file: what is in force came with an earlier `Apply` and may have newer edits.
             Action::Save(c) => {
                 let u = &mut *st.borrow_mut();
-                if let Some(app) = &u.app {
-                    app.configure(&c, u.model.as_ref());
-                }
-                if let Some(path) = &u.path {
-                    let _ = path.parent().map(std::fs::create_dir_all);
-                    if let Err(e) = c.save(path) {
-                        u.view.message(&format!("Save failed: {e}"));
-                    }
+                match u.dir.as_ref().map_or(Ok(()), |d| c.save(&d.join("config.toml"))) {
+                    Ok(()) => u.view.saved(*c),
+                    Err(e) => u.view.message(&format!("Save failed: {e}")),
                 }
             }
             Action::Pause => {
@@ -181,15 +240,16 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) -> bool {
                     app.resume();
                 }
             }
-            Action::Calibrate => st.borrow_mut().view.message("Calibration is not built yet."),
+            Action::ListMics => {
+                let mics = crate::audio::list().unwrap_or_default();
+                st.borrow_mut().view.mics(mics);
+            }
+            Action::Calibrate(_) | Action::StopCalibration | Action::Use(_) | Action::DismissCalibration => {}
             Action::Close => {
-                // Dropping the app gives the fans back. Then the window goes; the state is freed on WM_NCDESTROY.
-                let app = st.borrow_mut().app.take();
-                drop(app);
+                st.borrow_mut().shown = Vec::new();
                 unsafe {
-                    let _ = DestroyWindow(hwnd);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
                 }
-                return true;
             }
             Action::MoveWindow => unsafe {
                 // Nothing is borrowed here: the move loop sends messages to this window.
@@ -198,7 +258,71 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) -> bool {
             },
         }
     }
-    false
+}
+
+/// Gives the fans back and ends the program.
+fn quit(hwnd: HWND) {
+    let Some(st) = (unsafe { state(hwnd) }) else { return };
+    let app = st.borrow_mut().app.take();
+    drop(app);
+    // Frees the state on WM_NCDESTROY.
+    let _ = unsafe { DestroyWindow(hwnd) };
+}
+
+fn tray_menu(hwnd: HWND) {
+    let Some(st) = (unsafe { state(hwnd) }) else { return };
+    let (profiles, idle, real) = {
+        let u = st.borrow();
+        (u.view.profiles(), u.view.idle(), u.dir.is_some())
+    };
+    let auto = real && shell::autostart();
+    let picked = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let add = |id: usize, text: &str, on: bool| {
+            let _ = AppendMenuW(menu, if on { MF_CHECKED } else { MF_STRING }, id, &HSTRING::from(text));
+        };
+        let line = || drop(AppendMenuW(menu, MF_SEPARATOR, 0, None));
+        add(OPEN, "Open rpm", false);
+        let _ = SetMenuDefaultItem(menu, OPEN as u32, 0);
+        line();
+        for (i, (name, on)) in profiles.iter().enumerate() {
+            add(PROFILES + i, &name.replace('&', "&&"), *on);
+        }
+        line();
+        add(PAUSE, if idle { "Resume" } else { "Pause" }, false);
+        if real {
+            add(AUTOSTART, "Start with Windows", auto);
+        }
+        line();
+        add(QUIT, "Quit", false);
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        // Without this the menu stays open when the user clicks elsewhere.
+        let _ = SetForegroundWindow(hwnd);
+        // Nothing is borrowed here: the menu runs its own message loop.
+        let r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None);
+        let _ = DestroyMenu(menu);
+        r.0 as usize
+    };
+    match picked {
+        0 => {}
+        OPEN => show(hwnd),
+        PAUSE => run_actions(hwnd, vec![if idle { Action::Resume } else { Action::Pause }]),
+        AUTOSTART => {
+            let u = &mut *st.borrow_mut();
+            if let Some(d) = &u.dir
+                && let Err(e) = shell::set_autostart(!auto, d)
+            {
+                u.view.message(&format!("Start with Windows: {e}"));
+            }
+        }
+        QUIT => quit(hwnd),
+        n => {
+            let acts = st.borrow_mut().view.choose_profile(n - PROFILES);
+            run_actions(hwnd, acts);
+            refresh(hwnd);
+        }
+    }
 }
 
 /// Applies a new scale if the view chose one, and asks for a repaint.
@@ -224,6 +348,15 @@ fn refresh(hwnd: HWND) {
 
 fn on_timer(hwnd: HWND) {
     let Some(st) = (unsafe { state(hwnd) }) else { return };
+    // Taken out for the call: it waits for Explorer, and other messages may arrive meanwhile.
+    let (tip, tray) = {
+        let mut u = st.borrow_mut();
+        (u.view.summary(), u.tray.take())
+    };
+    if let Some(mut t) = tray {
+        t.tip(&tip);
+        st.borrow_mut().tray = Some(t);
+    }
     let changed = {
         let u = &mut *st.borrow_mut();
         if let Some(s) = u.app.as_ref().map(App::shared) {
@@ -324,6 +457,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
+            unsafe { SetCapture(hwnd) };
             let (x, y) = pos(lp, scale);
             feed(hwnd, Input::Double(x, y));
             LRESULT(0)
@@ -385,15 +519,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             LRESULT(1)
         }
-        // Logoff or shutdown: the fans go back before the session ends.
-        WM_QUERYENDSESSION => {
-            pause_app(hwnd);
-            LRESULT(1)
-        }
+        // Logoff or shutdown is certain now, and the process ends when this returns: the fans go back first.
         WM_ENDSESSION => {
             if wp.0 != 0 {
                 pause_app(hwnd);
             }
+            LRESULT(0)
+        }
+        TRAY => {
+            match lp.0 as u32 {
+                WM_LBUTTONUP => show(hwnd),
+                WM_RBUTTONUP => tray_menu(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        SHOW => {
+            show(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -411,6 +553,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        _ => {
+            if let Some(st) = unsafe { state(hwnd) }
+                && let Ok(u) = st.try_borrow()
+                && msg == u.taskbar
+                && let Some(t) = &u.tray
+            {
+                t.show();
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
     }
 }

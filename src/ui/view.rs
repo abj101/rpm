@@ -1,13 +1,15 @@
 //! The main window without Windows: layout, state, editing and drawing. `ui.rs` feeds it input and shows the canvas.
-#![allow(dead_code)] // until ui.rs uses it
 
 use super::draw::{Align, Button, Canvas, Ink, Rect, text_width};
 use crate::{
     app::Shared,
+    audio::Mic,
+    calibrate::Report,
     config::{Config, Drive, FanCfg, Profile, Role},
     hw::{Fan, Mode},
     model::{FanModel, Model},
 };
+use std::sync::Arc;
 
 /// Window content in unscaled pixels.
 pub const WIDTH: i32 = 512;
@@ -50,7 +52,16 @@ pub enum Action {
     Save(Box<Config>),
     Pause,
     Resume,
-    Calibrate,
+    /// The user wants to calibrate: answer with `View::mics`.
+    ListMics,
+    /// With this `audio::Mic::id`, or without sound.
+    Calibrate(Option<String>),
+    /// Stop a running calibration.
+    StopCalibration,
+    /// The user accepted the report: use and store its config and its model.
+    Use(Arc<Report>),
+    /// The result was dealt with: clear `Shared::calibration`.
+    DismissCalibration,
     /// Close the window; rpm goes on in the tray.
     Close,
     /// Drag the window by its title bar from here on.
@@ -173,16 +184,8 @@ enum Pick {
     Role(Role),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Owner {
-    Profile,
-    Mode,
-    Role,
-}
-
 #[derive(Clone, Debug)]
 struct Menu {
-    owner: Owner,
     rect: Rect,
     /// Label, pick, ticked.
     items: Vec<(String, Pick, bool)>,
@@ -309,7 +312,14 @@ impl View {
             return self.menu_input(i);
         }
         if self.dialog.is_some() {
-            return self.dialog_input(i);
+            if matches!(i, Input::Down(..) | Input::Double(..) | Input::Char(_) | Input::Key(_)) {
+                self.set_message_in_dialog(String::new());
+            }
+            return self.dialog_input(match i {
+                // A quick second click on a check box counts.
+                Input::Double(x, y) => Input::Down(x, y),
+                i => i,
+            });
         }
         self.main_input(i)
     }
@@ -330,6 +340,38 @@ impl View {
     /// The last save failed, or another message for the user. Shown until dismissed.
     pub fn message(&mut self, text: &str) {
         self.message = Some(text.into());
+    }
+
+    /// Answer to `Action::ListMics`.
+    pub fn mics(&mut self, mics: Vec<Mic>) {
+        let _ = mics;
+        self.message("Calibration is not built yet.");
+    }
+
+    /// These settings are on disk now.
+    pub fn saved(&mut self, cfg: Config) {
+        self.stored = cfg;
+    }
+
+    /// For the tray icon: what its tip says.
+    pub fn summary(&self) -> String {
+        let name = if self.running.is_empty() { &self.cfg.active } else { &self.running };
+        let state = if self.idle { "not controlling" } else { name };
+        format!(
+            "rpm: {state}
+CPU {}°  GPU {}°",
+            temp_text(self.temps[0]),
+            temp_text(self.temps[1])
+        )
+    }
+
+    /// For the tray menu: name and whether it is the chosen one.
+    pub fn profiles(&self) -> Vec<(String, bool)> {
+        self.cfg.profiles.iter().map(|p| (p.name.clone(), p.name == self.cfg.active)).collect()
+    }
+
+    pub fn idle(&self) -> bool {
+        self.idle
     }
 
     /// Window scale chosen by the user, 1 or 2.
@@ -519,7 +561,7 @@ impl View {
                 if std::mem::take(&mut self.swallow_double) {
                     return vec![];
                 }
-                self.add_at(x, y)
+                if PLOT.contains(x, y) { self.add_at(x, y) } else { self.main_down(x, y) }
             }
             Input::Move(x, y) => {
                 self.drag_move(x, y);
@@ -581,7 +623,7 @@ impl View {
     fn buttons_at(&mut self, x: i32, y: i32) -> Vec<Action> {
         if CALIBRATE.contains(x, y) {
             self.focus = Focus::Calibrate;
-            return vec![Action::Calibrate];
+            return vec![Action::ListMics];
         }
         if INFO.contains(x, y) {
             self.focus = Focus::Info;
@@ -738,7 +780,7 @@ impl View {
                 self.set_tab(Tab::Gpu);
                 vec![]
             }
-            Focus::Calibrate => vec![Action::Calibrate],
+            Focus::Calibrate => vec![Action::ListMics],
             Focus::Info => self.open_fan_dialog(),
             Focus::Revert => self.revert(),
             Focus::Save => self.save(),
@@ -807,7 +849,6 @@ impl View {
     }
 
     fn save(&mut self) -> Vec<Action> {
-        self.stored = self.cfg.clone();
         vec![Action::Save(Box::new(self.cfg.clone()))]
     }
 
@@ -829,7 +870,7 @@ impl View {
         items.push(sep());
         items.push(("Double Size".into(), Pick::Double, self.cfg.scale == 2));
         items.push((if self.idle { "Resume" } else { "Pause rpm" }.into(), Pick::Pause, false));
-        self.menu = Some(Menu::new(Owner::Profile, PROFILE.x, PROFILE.y + PROFILE.h, items));
+        self.menu = Some(Menu::new(PROFILE.x, PROFILE.y + PROFILE.h, items));
     }
 
     fn open_mode_menu(&mut self) {
@@ -850,14 +891,14 @@ impl View {
         }
         let fw = if row.card() { "Card" } else { "BIOS" };
         items.push((fw.into(), Pick::Mode(Choice::Firmware), matches!(cur, Drive::Firmware)));
-        self.menu = Some(Menu::new(Owner::Mode, MODE.x, MODE.y + MODE.h, items));
+        self.menu = Some(Menu::new(MODE.x, MODE.y + MODE.h, items));
     }
 
     fn open_role_menu(&mut self) -> Vec<Action> {
         let Some(Dialog::Fan { role, .. }) = &self.dialog else { return vec![] };
         let cur = *role;
         let items = ROLES.iter().map(|&r| (role_name(r).to_string(), Pick::Role(r), r == cur)).collect();
-        self.menu = Some(Menu::new(Owner::Role, 170, 128, items));
+        self.menu = Some(Menu::new(170, 128, items));
         vec![]
     }
 
@@ -931,8 +972,7 @@ impl View {
             }
             Pick::Double => {
                 self.cfg.scale = 3 - self.cfg.scale;
-                self.stored.scale = self.cfg.scale;
-                vec![self.apply(), Action::Save(Box::new(self.stored.clone()))]
+                vec![self.apply(), Action::Save(Box::new(Config { scale: self.cfg.scale, ..self.stored.clone() }))]
             }
             Pick::Pause => vec![if self.idle { Action::Resume } else { Action::Pause }],
             Pick::Mode(c) => self.set_mode(c),
@@ -946,12 +986,11 @@ impl View {
     }
 
     /// Choosing the active profile is stored at once. Other unsaved edits stay unsaved.
-    fn choose_profile(&mut self, i: usize) -> Vec<Action> {
-        let name = self.cfg.profiles[i].name.clone();
+    pub fn choose_profile(&mut self, i: usize) -> Vec<Action> {
+        let Some(name) = self.cfg.profiles.get(i).map(|p| p.name.clone()) else { return vec![] };
         self.cfg.active = name.clone();
         if self.stored.profiles.iter().any(|p| p.name == name) {
-            self.stored.active = name;
-            vec![self.apply(), Action::Save(Box::new(self.stored.clone()))]
+            vec![self.apply(), Action::Save(Box::new(Config { active: name, ..self.stored.clone() }))]
         } else {
             vec![self.apply()]
         }
@@ -1268,7 +1307,10 @@ impl View {
                                 }
                                 self.cfg.profiles[i] = p;
                             }
-                            None => self.cfg.profiles.push(p),
+                            None => {
+                                self.cfg.active = p.name.clone();
+                                self.cfg.profiles.push(p);
+                            }
                         }
                         self.dialog = None;
                         self.focus = Focus::Fans;
@@ -1479,12 +1521,12 @@ impl View {
 }
 
 impl Menu {
-    fn new(owner: Owner, x: i32, y: i32, items: Vec<(String, Pick, bool)>) -> Self {
+    fn new(x: i32, y: i32, items: Vec<(String, Pick, bool)>) -> Self {
         let widest = items.iter().map(|i| text_width(&i.0)).max().unwrap_or(0);
         let w = (widest + 40).max(120);
         let h = 18 * items.len() as i32 + 4;
         let hot = items.iter().position(|i| i.2).or_else(|| items.iter().position(|i| i.1 != Pick::Sep)).unwrap_or(0);
-        Self { owner, rect: Rect::new(x, y, w, h), items, hot }
+        Self { rect: Rect::new(x, y, w, h), items, hot }
     }
 
     /// Moves the hot item by `d`, skipping separators.
@@ -1653,10 +1695,10 @@ fn guess(f: &Fan) -> FanCfg {
     let card = is_card(&f.id);
     let role = if card {
         Role::Gpu
-    } else if f.name.contains("CPU") {
+    } else if f.name == "CPU Fan" {
         Role::Cpu
-    } else if f.name.contains("Pump") {
-        Role::Pump
+    } else if f.name == "CPU Optional" {
+        Role::Pump // often one, and never stopping a fan is safe
     } else {
         Role::Case
     };
@@ -1664,7 +1706,8 @@ fn guess(f: &Fan) -> FanCfg {
         id: f.id.clone(),
         name: if card { "GPU".into() } else { f.name.clone() },
         role,
-        min: if card { 30.0 } else { 20.0 },
+        // Above 0 a fan can never stop.
+        min: if matches!(role, Role::Gpu | Role::Case) { 0.0 } else { 20.0 },
         max: 100.0,
         start: 30.0,
         stop: if card { 30.0 } else { 20.0 },
@@ -1870,6 +1913,7 @@ mod tests {
             status: Status { snapshot: Snapshot { temps, fans, ..Default::default() }, ..Default::default() },
             profile: "Balanced".into(),
             idle: false,
+            calibration: None,
         }
     }
 
@@ -1937,7 +1981,6 @@ mod tests {
         let mut v = view();
         assert!(click(&mut v, 20, 30).is_empty(), "opening the menu does not act");
         let menu = v.menu.clone().unwrap();
-        assert_eq!(menu.owner, Owner::Profile);
         let silent = menu.items.iter().position(|i| i.0 == "Silent").unwrap();
         let y = menu.rect.y + 1 + 18 * silent as i32 + 9;
         let acts = click(&mut v, menu.rect.x + 30, y);
@@ -1995,7 +2038,9 @@ mod tests {
         }
         let acts = key(&mut v, Key::Space);
         assert!(matches!(acts.as_slice(), [Action::Save(c)] if c.fans.len() >= 2), "{acts:?}");
-        assert_eq!(v.stored, v.cfg);
+        assert!(v.dirty(), "not saved before the file is written");
+        v.saved(config_of(&acts).unwrap());
+        assert!(!v.dirty());
         validate(&v.stored).unwrap();
     }
 

@@ -1,6 +1,7 @@
 //! The control thread: owns the hardware, runs `Control` every second, follows the running programs.
 
 use crate::{
+    calibrate::{Progress, Report},
     config::Config,
     control::{Control, Status},
     hw::{Hw, Real, sim::Sim},
@@ -8,6 +9,7 @@ use crate::{
     shell,
 };
 use std::{
+    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
@@ -28,7 +30,6 @@ enum Cmd {
 }
 
 /// What the window and the tray show.
-#[allow(dead_code)] // until the window uses it
 #[derive(Clone, Debug, Default)]
 pub struct Shared {
     pub status: Status,
@@ -36,6 +37,17 @@ pub struct Shared {
     pub profile: String,
     /// rpm only watches: paused by the user, or another fan program is running.
     pub idle: bool,
+    /// `None` when no calibration was started, or its result was dealt with.
+    pub calibration: Option<Calibration>,
+}
+
+#[allow(dead_code)] // until calibration is wired up
+#[derive(Clone, Debug)]
+pub enum Calibration {
+    Running(Progress),
+    Done(Arc<Report>),
+    /// Why it stopped, for the user.
+    Failed(String),
 }
 
 /// Dropping it gives the fans back and ends the thread.
@@ -45,15 +57,15 @@ pub struct App {
     thread: Option<JoinHandle<()>>,
 }
 
-#[allow(dead_code)] // until the window uses it
 impl App {
-    /// `sim` runs on a simulated PC and touches no hardware.
-    pub fn start(cfg: Config, model: Option<Model>, sim: bool) -> Self {
+    /// `note` is where to remember the fans that rpm holds, see `Real::open_with_note`. `None` runs on a
+    /// simulated PC and touches no hardware.
+    pub fn start(cfg: Config, model: Option<Model>, note: Option<PathBuf>) -> Self {
         let (tx, rx) = channel();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let out = shared.clone();
         // The hardware handles must be opened and dropped on the thread that uses them.
-        let thread = spawn(move || run(cfg, model, sim, &rx, &out));
+        let thread = spawn(move || run(cfg, model, note, &rx, &out));
         Self { tx: Some(tx), shared, thread: Some(thread) }
     }
 
@@ -104,8 +116,15 @@ enum Pc {
     Sim(Box<Sim>),
 }
 
-fn run(mut cfg: Config, mut model: Option<Model>, sim: bool, rx: &Receiver<Cmd>, out: &Mutex<Shared>) {
-    let mut pc = if sim { Pc::Sim(Box::new(Sim::new(1))) } else { Pc::Real(Box::new(Real::open())) };
+fn open(note: &Option<PathBuf>) -> Pc {
+    match note {
+        Some(n) => Pc::Real(Box::new(Real::open_with_note(n.clone()))),
+        None => Pc::Sim(Box::new(Sim::new(1))),
+    }
+}
+
+fn run(mut cfg: Config, mut model: Option<Model>, note: Option<PathBuf>, rx: &Receiver<Cmd>, out: &Mutex<Shared>) {
+    let mut pc = open(&note);
     let mut active = cfg.active.clone();
     let mut control = Control::new(&cfg, model.as_ref());
     let (mut paused, mut rival) = (false, None);
@@ -124,7 +143,15 @@ fn run(mut cfg: Config, mut model: Option<Model>, sim: bool, rx: &Receiver<Cmd>,
                     give_back(&mut control, &mut pc);
                     let _ = done.send(());
                 }
-                Ok(Cmd::Resume) => paused = false,
+                Ok(Cmd::Resume) if paused => {
+                    paused = false;
+                    if let Pc::Real(old) = pc {
+                        // Handles may be dead after a sleep. The old value goes first, it gives back what it holds.
+                        drop(old);
+                        pc = open(&note);
+                    }
+                }
+                Ok(Cmd::Resume) => {}
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return give_back(&mut control, &mut pc),
             }
@@ -133,7 +160,7 @@ fn run(mut cfg: Config, mut model: Option<Model>, sim: bool, rx: &Receiver<Cmd>,
         next = (next + TICK).max(Instant::now());
         if n.is_multiple_of(PROCESSES) {
             let names = shell::processes().unwrap_or_default();
-            let now = if sim { None } else { shell::rival(&names) };
+            let now = if note.is_none() { None } else { shell::rival(&names) };
             if now.is_some() && rival.is_none() {
                 give_back(&mut control, &mut pc);
             }
@@ -162,7 +189,7 @@ fn run(mut cfg: Config, mut model: Option<Model>, sim: bool, rx: &Receiver<Cmd>,
         if let Some(r) = &rival {
             status.alerts.push(format!("{r} is running, so rpm only watches."));
         }
-        *lock(out) = Shared { status, profile: active.clone(), idle };
+        *lock(out) = Shared { status, profile: active.clone(), idle, calibration: None };
     }
 }
 
@@ -209,7 +236,7 @@ mod tests {
         use crate::{config::Drive, hw::Mode};
         let mut cfg = Config::default();
         cfg.profiles[1].fans = [("ite/3".to_string(), Drive::Manual(60.0))].into();
-        let app = App::start(cfg, None, true);
+        let app = App::start(cfg, None, None);
         let mode_is = |want: Mode| {
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(8) {

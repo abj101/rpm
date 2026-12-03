@@ -42,6 +42,10 @@ pub struct Saved {
 }
 
 impl Saved {
+    pub fn channel(&self) -> usize {
+        self.channel
+    }
+
     pub fn to_text(&self) -> String {
         format!("{} {} {} {}", self.channel, self.control, self.duty, self.main)
     }
