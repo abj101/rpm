@@ -269,7 +269,7 @@ impl View {
         let acts = match i {
             Input::Down(x, y) => self.setup_down(x, y),
             // A quick second click would press the same button or place twice: it is ignored.
-            Input::Double(..) | Input::Char(_) => vec![],
+            Input::Double(..) | Input::Right(..) | Input::Char(_) => vec![],
             Input::Move(x, y) => {
                 self.drag_move(x, y);
                 self.rig_hover(x, y);
@@ -691,8 +691,8 @@ impl View {
         }
         c.fill(Rect::new(1, FOOT_LINE, WIDTH - 2, 1), Ink::Black);
         c.text_in(STATUS, &self.setup_footer(), Align::Left);
-        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
-        c.faded(WIDTH - 10 - text_width(&version), STATUS.y, &version);
+        let version = super::version();
+        c.text(WIDTH - 10 - text_width(&version), STATUS.y, &version);
     }
 
     /// Step 3's card: the fan asked about, its live speed, its name, and the Where popup.

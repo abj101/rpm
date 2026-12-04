@@ -61,6 +61,8 @@ pub enum Input {
     Down(i32, i32),
     /// Second press of a double click, instead of `Down`.
     Double(i32, i32),
+    /// Press of the right button.
+    Right(i32, i32),
     Move(i32, i32),
     Up(i32, i32),
     Key(Key),
@@ -91,7 +93,7 @@ pub enum Action {
     Settings,
     /// Start with Windows like this from now on.
     Startup(Startup),
-    /// Close the window. rpm goes on in the tray, unless `View::quits`.
+    /// Close the window. rpm goes on in the tray.
     Close,
     /// Drag the window by its title bar from here on.
     MoveWindow,
@@ -152,6 +154,8 @@ const BIG_Y: i32 = 244;
 const SIDE: Rect = Rect::new(8, 292, 144, 16);
 const SOUND_TEXT: Rect = Rect::new(16, 266, 480, 16);
 const TURN_ON: Rect = Rect::new(166, 294, 180, 24);
+/// Under the number, in the middle of the left column.
+const TURN_OFF: Rect = Rect::new(8, 322, 144, 24);
 const WAVE: Rect = Rect::new(178, 160, 326, 122);
 const HISTORY: Rect = Rect::new(178, 302, 326, 122);
 /// Columns of the level graph per second.
@@ -187,7 +191,7 @@ const INFO: Rect = Rect::new(392, 157, 110, 22);
 const PLOT: Rect = Rect::new(52, 187, 452, 235);
 const PLOT_PAD: i32 = 8;
 /// Footer: a line, then the status on the left and the version on the right.
-const STATUS: Rect = Rect::new(10, 450, 440, 16);
+const STATUS: Rect = Rect::new(10, 452, 440, 16);
 /// Rows of the Edit fan window. Limits has only the last four.
 const FAN_FIELDS: [(Focus, &str, &str); 6] = [
     (Focus::Name, "Name", ""),
@@ -199,18 +203,16 @@ const FAN_FIELDS: [(Focus, &str, &str); 6] = [
 ];
 const PROFILE_DLG: Rect = Rect::new(40, 24, 432, 352);
 /// Taller than before: the first-start steps are reached from here.
-const SETTINGS_DLG: Rect = Rect::new(76, 36, 360, 320);
+const SETTINGS_DLG: Rect = Rect::new(76, 36, 360, 272);
 const SET_BOOT: Rect = Rect::new(96, 74, 320, 18);
 const SET_DELAY: Rect = Rect::new(170, 98, 190, 22);
 const SET_HIDDEN: Rect = Rect::new(115, 124, 300, 18);
-const SET_TRAY: Rect = Rect::new(96, 162, 320, 18);
-const SET_DOUBLE: Rect = Rect::new(96, 186, 320, 18);
-const SET_TURN: Rect = Rect::new(96, 210, 320, 18);
+const SET_TURN: Rect = Rect::new(96, 162, 320, 18);
 /// Closes the dialog without storing it, and starts the first-start steps.
-const SET_CALIBRATE: Rect = Rect::new(96, 274, 120, 24);
-const SET_ABOUT: Rect = Rect::new(224, 274, 190, 24);
-const SET_OK: Rect = Rect::new(336, 318, 80, 24);
-const SET_CANCEL: Rect = Rect::new(244, 318, 80, 24);
+const SET_CALIBRATE: Rect = Rect::new(96, 226, 120, 24);
+const SET_ABOUT: Rect = Rect::new(224, 226, 190, 24);
+const SET_OK: Rect = Rect::new(336, 270, 80, 24);
+const SET_CANCEL: Rect = Rect::new(244, 270, 80, 24);
 /// Seconds between signing in and the start of rpm.
 const DELAYS: [(u32, &str); 3] = [(0, "Right after sign-in"), (30, "30 seconds later"), (120, "2 minutes later")];
 
@@ -311,8 +313,6 @@ enum Focus {
     Boot,
     Delay,
     Hidden,
-    Tray,
-    Double,
     Turn,
     Ok,
     Cancel,
@@ -429,8 +429,6 @@ enum Dialog {
         start: Startup,
         /// rpm starts with Windows at the moment.
         was_on: bool,
-        tray: bool,
-        double: bool,
         turn: bool,
     },
 }
@@ -731,7 +729,7 @@ impl View {
     fn input_to(&mut self, i: Input) -> Vec<Action> {
         match i {
             Input::Key(Key::Tab | Key::BackTab) => self.tabbed = true,
-            Input::Down(..) | Input::Double(..) => self.tabbed = false,
+            Input::Down(..) | Input::Double(..) | Input::Right(..) => self.tabbed = false,
             _ => {}
         }
         // Any press or key dismisses a message, so it stays until the user has seen it.
@@ -834,16 +832,6 @@ impl View {
         self.idle
     }
 
-    /// Window scale chosen by the user, 1 or 2.
-    pub fn scale(&self) -> i32 {
-        i32::from(self.cfg.scale)
-    }
-
-    /// Closing the window ends rpm. Not during a calibration, which goes on without the window.
-    pub fn quits(&self) -> bool {
-        self.cfg.quit_on_close && !self.cal_active()
-    }
-
     /// The fans in the window turn.
     pub fn turning(&self) -> bool {
         !self.cfg.still_fans
@@ -851,13 +839,7 @@ impl View {
 
     /// Answer to `Action::Settings`. Its Calibrate button starts the setup.
     pub fn open_settings(&mut self, start: Startup) {
-        self.dialog = Some(Dialog::Settings {
-            start,
-            was_on: start.on,
-            tray: !self.cfg.quit_on_close,
-            double: self.cfg.scale == 2,
-            turn: self.turning(),
-        });
+        self.dialog = Some(Dialog::Settings { start, was_on: start.on, turn: self.turning() });
         self.focus = Focus::Boot;
     }
 
@@ -911,8 +893,7 @@ impl View {
                 }
             }
             Panel::Rig => v.extend(self.rig_controls().into_iter().map(|(c, r)| (Focus::Rig(c), r))),
-            Panel::Sound if self.sound.state == Listening::Off => v.push((Focus::TurnOn, TURN_ON)),
-            Panel::Sound => {}
+            Panel::Sound => v.push((Focus::TurnOn, self.mic_button())),
             Panel::Compare if !self.lines.is_empty() => {
                 v.extend(SCENES.iter().enumerate().map(|(i, s)| (Focus::Scene(i), s.2)));
             }
@@ -1054,7 +1035,7 @@ impl View {
             return "Changes are not saved yet. Save keeps them.".into();
         }
         match (self.panel, &self.sound.state) {
-            (Panel::Curve, _) => "Drag points. Double-click adds. Delete removes.".into(),
+            (Panel::Curve, _) => "Drag points. Double-click adds. Right-click removes.".into(),
             (Panel::Rig, _) => self.rig_status(),
             (Panel::Sound, Listening::On(name)) => format!("{}. Nothing is recorded.", short(name)),
             (Panel::Sound, _) => String::new(),
@@ -1167,6 +1148,7 @@ impl View {
                 self.rig_hover(x, y);
                 vec![]
             }
+            Input::Right(x, y) => self.remove_at(x, y),
             Input::Up(..) => self.drag_end(),
             Input::Key(k) => self.main_key(k),
             Input::Char(_) => vec![],
@@ -1267,9 +1249,13 @@ impl View {
         vec![Action::Listen(on)]
     }
 
+    /// The button of the Noise tab. It switches the microphone, as the one at the top does.
+    fn mic_button(&self) -> Rect {
+        if self.sound.state == Listening::Off { TURN_ON } else { TURN_OFF }
+    }
+
     fn sound_down(&mut self, x: i32, y: i32) -> Vec<Action> {
-        let off = self.sound.state == Listening::Off;
-        if off && TURN_ON.contains(x, y) {
+        if self.mic_button().contains(x, y) {
             return self.switch_mic();
         }
         self.buttons_at(x, y)
@@ -1437,6 +1423,15 @@ impl View {
         }
     }
 
+    /// Right click on a point of the curve removes it. The last one stays.
+    fn remove_at(&mut self, x: i32, y: i32) -> Vec<Action> {
+        let list = self.curve().filter(|_| self.panel == Panel::Curve && self.drag.is_none()).unwrap_or_default();
+        let Some(i) = point_at(PLOT.inset(PLOT_PAD), &list, x, y) else { return vec![] };
+        self.focus = Focus::Curve;
+        self.point = i;
+        if self.with_curve(del_point) { vec![self.apply()] } else { vec![] }
+    }
+
     fn main_key(&mut self, k: Key) -> Vec<Action> {
         self.swallow_double = false;
         if self.focus == Focus::Rig(Ctl::Stage) && self.rig_stage_key(k) {
@@ -1498,13 +1493,6 @@ impl View {
                 let key = self.rows[self.rows.len() - 1].key().to_string();
                 self.select(key);
                 vec![]
-            }
-            Key::Delete | Key::Backspace if self.focus == Focus::Curve => {
-                if self.with_curve(del_point) {
-                    vec![self.apply()]
-                } else {
-                    vec![]
-                }
             }
             _ => vec![],
         }
@@ -1935,8 +1923,6 @@ impl View {
             (Some(Dialog::Profile { stop_gpu, .. }), Focus::StopGpu) => stop_gpu,
             (Some(Dialog::Settings { start, .. }), Focus::Boot) => &mut start.on,
             (Some(Dialog::Settings { start, .. }), Focus::Hidden) => &mut start.hidden,
-            (Some(Dialog::Settings { tray, .. }), Focus::Tray) => tray,
-            (Some(Dialog::Settings { double, .. }), Focus::Double) => double,
             (Some(Dialog::Settings { turn, .. }), Focus::Turn) => turn,
             _ => return,
         };
@@ -2044,13 +2030,8 @@ impl View {
         let Some(d) = self.dialog.clone() else { return vec![] };
         match d {
             // Stored at once. Unsaved edits of the curves stay unsaved.
-            Dialog::Settings { start, was_on, tray, double, turn } => {
-                let set = |c: &Config| Config {
-                    scale: if double { 2 } else { 1 },
-                    quit_on_close: !tray,
-                    still_fans: !turn,
-                    ..c.clone()
-                };
+            Dialog::Settings { start, was_on, turn } => {
+                let set = |c: &Config| Config { still_fans: !turn, ..c.clone() };
                 let stored = set(&self.stored);
                 self.cfg = set(&self.cfg);
                 self.dialog = None;
@@ -2458,13 +2439,13 @@ impl View {
         }
         c.fill(Rect::new(1, FOOT_LINE, WIDTH - 2, 1), Ink::Black);
         let line = self.status_line();
-        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let version = version();
         let x = WIDTH - 10 - text_width(&version);
         // A long line gets the place of the version.
         let fits = STATUS.x + text_width(&line) < x;
         c.text_in(Rect { w: if fits { x } else { WIDTH - 10 } - STATUS.x, ..STATUS }, &line, Align::Left);
         if fits {
-            c.faded(x, STATUS.y, &version);
+            c.text(x, STATUS.y, &version);
         }
     }
 
@@ -2494,11 +2475,12 @@ impl View {
 
     fn draw_sound(&self, c: &mut Canvas) {
         let s = &self.sound;
-        if s.state == Listening::Off {
+        let off = s.state == Listening::Off;
+        let st = Button { focus: self.focus == Focus::TurnOn, ..Button::default() };
+        c.button(self.mic_button(), if off { "Turn on microphone" } else { "Turn off microphone" }, st);
+        if off {
             let text = "Hear how loud the PC is right now, and what a change does to it.";
-            c.text_in(SOUND_TEXT, text, Align::Centre);
-            let st = Button { focus: self.focus == Focus::TurnOn, ..Button::default() };
-            return c.button(TURN_ON, "Turn on microphone", st);
+            return c.text_in(SOUND_TEXT, text, Align::Centre);
         }
         let Some(db) = self.heard() else {
             return c.text_in(SOUND_TEXT, "Listening...", Align::Centre);
@@ -2874,7 +2856,7 @@ impl View {
                     Button { default: true, focus: f == Focus::Ok, ..Button::default() },
                 );
             }
-            Dialog::Settings { start, tray, double, turn, .. } => {
+            Dialog::Settings { start, turn, .. } => {
                 c.check(SET_BOOT, "Start with Windows", start.on, f == Focus::Boot);
                 let delay = DELAYS.iter().find(|d| d.0 == start.delay);
                 let delay = delay.map_or(format!("{} seconds later", start.delay), |d| d.1.into());
@@ -2897,12 +2879,10 @@ impl View {
                     c.faded(SET_HIDDEN.x + 19, SET_HIDDEN.y + 1, hidden);
                 }
                 c.fill(Rect::new(SET_BOOT.x, 150, SET_BOOT.w, 1), Ink::Black);
-                c.check(SET_TRAY, "Keep running in the tray when closed", *tray, f == Focus::Tray);
-                c.check(SET_DOUBLE, "Double size", *double, f == Focus::Double);
                 c.check(SET_TURN, "Turn the fans in the list", *turn, f == Focus::Turn);
                 // First start again: its own steps, reached from here without storing these settings.
-                c.fill(Rect::new(SET_BOOT.x, 242, SET_BOOT.w, 1), Ink::Black);
-                c.text(SET_BOOT.x, 252, "Find the fans again, name and place them.");
+                c.fill(Rect::new(SET_BOOT.x, 194, SET_BOOT.w, 1), Ink::Black);
+                c.text(SET_BOOT.x, 204, "Find the fans again, name and place them.");
                 c.button(SET_CALIBRATE, "Calibrate...", Button { focus: f == Focus::Setup, ..Button::default() });
                 c.text_in(SET_ABOUT, "About 2 minutes", Align::Left);
                 c.button(SET_CANCEL, "Cancel", Button { focus: f == Focus::Cancel, ..Button::default() });
@@ -3088,6 +3068,11 @@ fn draw_cog(c: &mut Canvas, x: i32, y: i32, ink: Ink) {
             c.fill(Rect::new(x + dx as i32, y + dy as i32, 1, 1), ink);
         }
     }
+}
+
+/// The program's version for the footer. With the letter O: the dot in the font's zero makes so short a text busy.
+pub(super) fn version() -> String {
+    concat!("v", env!("CARGO_PKG_VERSION")).replace('0', "O")
 }
 
 fn title_action(x: i32, y: i32) -> Action {
@@ -3325,8 +3310,12 @@ fn dialog_controls(d: &Dialog) -> Vec<(Focus, Rect)> {
             if start.on {
                 v.extend([(Focus::Delay, SET_DELAY), (Focus::Hidden, SET_HIDDEN)]);
             }
-            v.extend([(Focus::Tray, SET_TRAY), (Focus::Double, SET_DOUBLE), (Focus::Turn, SET_TURN)]);
-            v.extend([(Focus::Setup, SET_CALIBRATE), (Focus::Ok, SET_OK), (Focus::Cancel, SET_CANCEL)]);
+            v.extend([
+                (Focus::Turn, SET_TURN),
+                (Focus::Setup, SET_CALIBRATE),
+                (Focus::Ok, SET_OK),
+                (Focus::Cancel, SET_CANCEL),
+            ]);
             v
         }
     }
@@ -3731,12 +3720,21 @@ mod tests {
         let acts = v.input(Input::Double(x_of(PLOT.inset(PLOT_PAD), 50.0), y_of(PLOT.inset(PLOT_PAD), 40.0)));
         assert_eq!(curve_of(&v, "ite/0", true).len(), n + 1);
         assert!(matches!(acts.as_slice(), [Action::Apply(_)]));
-        // Delete it again, then keep deleting: the last point stays.
+        // A right click beside it does nothing, and neither does the key. On it, it removes it.
+        let right = |v: &mut View, t: f32, p: f32| {
+            let r = PLOT.inset(PLOT_PAD);
+            v.input(Input::Right(x_of(r, t), y_of(r, p)))
+        };
+        assert_eq!(right(&mut v, 50.0, 90.0), []);
         v.focus = Focus::Curve;
         key(&mut v, Key::Delete);
+        assert_eq!(curve_of(&v, "ite/0", true).len(), n + 1);
+        assert!(matches!(right(&mut v, 50.0, 40.0).as_slice(), [Action::Apply(_)]));
         assert_eq!(curve_of(&v, "ite/0", true).len(), n);
+        // The last point stays.
         for _ in 0..10 {
-            key(&mut v, Key::Delete);
+            let p = curve_of(&v, "ite/0", true)[0];
+            right(&mut v, p[0], p[1]);
         }
         assert_eq!(curve_of(&v, "ite/0", true).len(), 1);
         validate(&v.cfg).unwrap();
@@ -3943,12 +3941,13 @@ mod tests {
             Key::End,
         ];
         for step in 0..20_000 {
-            let ev = match next(6) {
+            let ev = match next(7) {
                 0 => Input::Down(next(560) as i32 - 24, next(512) as i32 - 20),
                 1 => Input::Double(next(560) as i32 - 24, next(512) as i32 - 20),
                 2 => Input::Move(next(560) as i32 - 24, next(512) as i32 - 20),
                 3 => Input::Up(next(560) as i32 - 24, next(512) as i32 - 20),
                 4 => Input::Key(keys[next(keys.len() as u64) as usize]),
+                5 => Input::Right(next(560) as i32 - 24, next(512) as i32 - 20),
                 _ => Input::Char(char::from(32 + next(95) as u8)),
             };
             let acts = if step % 2_000 == 0 {
@@ -4052,6 +4051,10 @@ mod tests {
         assert!(v.panel == Panel::Curve && v.heard().is_some());
         assert_eq!(click(&mut v, MIC.x + 5, MIC.y + 5), [Action::Listen(false)]);
         assert!(v.heard().is_none());
+        // The Noise tab has a button for both.
+        v.show_panel(Panel::Sound);
+        assert_eq!(click(&mut v, TURN_ON.x + 5, TURN_ON.y + 5), [Action::Listen(true)]);
+        assert_eq!(click(&mut v, TURN_OFF.x + 5, TURN_OFF.y + 5), [Action::Listen(false)]);
         v.hear(Heard::Failed("Unplugged.".into()));
         assert_eq!(v.status_line(), "Unplugged.");
     }
@@ -4131,11 +4134,11 @@ mod tests {
         v.open_settings(Startup::default());
         // Without the first option, its details do nothing.
         click(&mut v, SET_HIDDEN.x + 5, SET_HIDDEN.y + 5);
-        click(&mut v, SET_TRAY.x + 5, SET_TRAY.y + 5);
+        click(&mut v, SET_TURN.x + 5, SET_TURN.y + 5);
         let acts = click(&mut v, SET_OK.x + 5, SET_OK.y + 5);
-        assert_eq!(acts[1..], [Action::Save(Box::new(Config { quit_on_close: true, ..stored }))]);
-        assert!(v.quits() && v.cfg != v.stored);
-        v.saved(Config { quit_on_close: true, ..v.stored.clone() });
+        assert_eq!(acts[1..], [Action::Save(Box::new(Config { still_fans: true, ..stored }))]);
+        assert!(!v.turning() && v.cfg != v.stored);
+        v.saved(Config { still_fans: true, ..v.stored.clone() });
 
         v.open_settings(Startup::default());
         click(&mut v, SET_BOOT.x + 5, SET_BOOT.y + 5);
@@ -4745,7 +4748,7 @@ mod tests {
     fn footer_shows_the_version() {
         let v = view();
         let c = v.draw();
-        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let version = version();
         let w = text_width(&version);
         assert!(ink_in(&c, Rect::new(WIDTH - 10 - w, STATUS.y, w, 16)) > 0, "{version} at the right of the footer");
         assert!(ink_in(&c, Rect::new(0, FOOT_LINE + 1, WIDTH, HEIGHT - FOOT_LINE - 1)) > 0, "the footer is drawn");

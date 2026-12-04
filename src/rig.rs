@@ -35,13 +35,13 @@ impl Case {
         }
     }
 
-    /// Length, height and width in mm. ATX is after the NZXT H6 Flow (415 long, 435 high), shortened to the user's taste,
-    /// and Micro-ATX after its smaller sister, the H3 Flow (389 long, 400 high with its feet), by the same measure.
+    /// Length, height and width in mm. ATX is after the NZXT H6 Flow (415 long, 435 high), and Micro-ATX after
+    /// its smaller sister, the H3 Flow (389 long, 400 high with its feet), shortened to the user's taste.
     pub fn dims(self) -> V3 {
         match self {
             Self::Itx => [335.0, 320.0, 200.0],
             Self::Matx => [355.0, 380.0, 220.0],
-            Self::Atx => [385.0, 440.0, 225.0],
+            Self::Atx => [415.0, 440.0, 225.0],
         }
     }
 

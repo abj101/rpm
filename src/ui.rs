@@ -36,6 +36,10 @@ const TIMER: usize = 1;
 /// Turning fans and live sound, only while the window is visible.
 const ANIMATION: usize = 2;
 const FRAME_MS: u32 = 33;
+/// Pixels at the edges of the window that resize it.
+const EDGE: i32 = 6;
+/// In the data folder: the width of the window. Not in the config, which older versions would then refuse.
+const SIZE_FILE: &str = "window.txt";
 /// A click on the tray icon.
 const TRAY: u32 = WM_APP;
 /// Sent by a second rpm, which then ends: show the window.
@@ -58,8 +62,10 @@ struct Ui {
     tray: Option<shell::Tray>,
     /// Explorer sends this when it has (re)started and lost all tray icons.
     taskbar: u32,
-    /// Scale the window has now.
-    scale: i32,
+    /// Of the window, in pixels. Its height follows, see `height`.
+    width: i32,
+    /// The user drags an edge or corner: which one, where the window was, and where the mouse was.
+    sizing: Option<(u32, RECT, (i32, i32))>,
     /// Last canvas, to repaint only on change.
     shown: Option<Canvas>,
     /// `shown` is what the view looks like now.
@@ -127,14 +133,17 @@ pub fn run(sim: bool, hidden: bool) {
     if let Some(n) = cfg_note.or(model_note).or(rig_note) {
         view.message(&n);
     }
-    let scale = view.scale();
+    // First, or the screen would be measured in other pixels than the window.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let w = width(dir.as_deref(), cfg.scale);
     let ui = Ui {
         view,
         app: Some(App::start(cfg, model, dir.as_ref().map(|d| d.join("held.txt")))),
         dir,
         tray: None,
         taskbar: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
-        scale,
+        width: w,
+        sizing: None,
         shown: None,
         fresh: false,
         mic: None,
@@ -144,10 +153,9 @@ pub fn run(sim: bool, hidden: bool) {
         animating: false,
     };
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let wc = WNDCLASSW {
-            style: CS_DBLCLKS,
+            style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: inst,
             lpszClassName: class,
@@ -162,10 +170,10 @@ pub fn run(sim: bool, hidden: bool) {
             w!("rpm"),
             WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
             // A popup window knows no CW_USEDEFAULT: that would put it in the corner.
-            (GetSystemMetrics(SM_CXSCREEN) - WIDTH * scale) / 2,
-            (GetSystemMetrics(SM_CYSCREEN) - HEIGHT * scale) / 2,
-            WIDTH * scale,
-            HEIGHT * scale,
+            (GetSystemMetrics(SM_CXSCREEN) - w) / 2,
+            (GetSystemMetrics(SM_CYSCREEN) - height(w)) / 2,
+            w,
+            height(w),
             None,
             None,
             Some(inst),
@@ -294,11 +302,14 @@ unsafe fn state<'a>(hwnd: HWND) -> Option<&'a RefCell<Ui>> {
     unsafe { p.as_ref() }
 }
 
+fn point(lp: LPARAM) -> (i32, i32) {
+    ((lp.0 as usize & 0xffff) as i16 as i32, ((lp.0 as usize >> 16) & 0xffff) as i16 as i32)
+}
+
 /// Window pixel position from a mouse message, in unscaled canvas pixels.
-fn pos(lp: LPARAM, scale: i32) -> (i32, i32) {
-    let x = (lp.0 as usize & 0xffff) as i16 as i32;
-    let y = ((lp.0 as usize >> 16) & 0xffff) as i16 as i32;
-    (x.div_euclid(scale), y.div_euclid(scale))
+fn pos(lp: LPARAM, width: i32) -> (i32, i32) {
+    let (x, y) = point(lp);
+    ((x * WIDTH).div_euclid(width), (y * WIDTH).div_euclid(width))
 }
 
 fn feed(hwnd: HWND, i: Input) {
@@ -394,7 +405,6 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
                     u.view.message(&format!("Save failed: {e}"));
                 }
             }
-            Action::Close if st.borrow().view.quits() => return quit(hwnd),
             Action::Close => {
                 {
                     // Nobody expects a closed window to listen.
@@ -483,26 +493,11 @@ fn tray_menu(hwnd: HWND) {
     }
 }
 
-/// Applies a new scale if the view chose one, and asks for a repaint.
+/// Asks for a repaint.
 fn refresh(hwnd: HWND) {
     let Some(st) = (unsafe { state(hwnd) }) else { return };
-    let k = {
-        let u = st.borrow();
-        u.view.scale()
-    };
-    let changed = {
-        let mut u = st.borrow_mut();
-        let changed = u.scale != k;
-        u.scale = k;
-        u.fresh = false;
-        changed
-    };
-    unsafe {
-        if changed {
-            let _ = SetWindowPos(hwnd, None, 0, 0, WIDTH * k, HEIGHT * k, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
+    st.borrow_mut().fresh = false;
+    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
 }
 
 fn on_timer(hwnd: HWND) {
@@ -557,15 +552,43 @@ fn resume_app(hwnd: HWND) {
     }
 }
 
-/// Canvas to the screen: one 32-bit DIB, stretched by whole numbers with nearest neighbour.
-unsafe fn blit(dc: HDC, c: &Canvas, scale: i32) {
-    let px: Vec<u32> = c.px.iter().map(|&p| if p == 1 { 0x0000_0000 } else { 0x00FF_FFFF }).collect();
+/// The canvas in the size of the window, `w` pixels wide. A pixel is as large as a pixel of the canvas, or larger, so it
+/// lies on one or two of them in each direction and gets the mix: whole sizes stay sharp, and lines stay even in others.
+fn stretch(c: &Canvas, w: i32) -> Vec<u32> {
+    // For each pixel: the canvas pixel where it starts, the one where it ends, and the share of the latter in 256ths.
+    let share = |n: i32, of: i32| -> Vec<(usize, usize, u32)> {
+        (0..n)
+            .map(|i| {
+                let (from, to) = (i * of, (i + 1) * of);
+                let last = (to - 1) / n;
+                let over = if last > from / n { (to - last * n) * 256 / of } else { 0 };
+                ((from / n) as usize, last as usize, over as u32)
+            })
+            .collect()
+    };
+    let (xs, ys) = (share(w, c.w), share(height(w), c.h));
+    let mut out = Vec::with_capacity(xs.len() * ys.len());
+    for &(y0, y1, v) in &ys {
+        let row = |y: usize| &c.px[y * c.w as usize..][..c.w as usize];
+        let (a, b) = (row(y0), row(y1));
+        out.extend(xs.iter().map(|&(x0, x1, u)| {
+            let mix = |r: &[u8]| u32::from(r[x0]) * (256 - u) + u32::from(r[x1]) * u;
+            let white = 255 - (mix(a) * (256 - v) + mix(b) * v) * 255 / 65536;
+            white * 0x0001_0101
+        }));
+    }
+    out
+}
+
+unsafe fn blit(dc: HDC, c: &Canvas, w: i32) {
+    let h = height(w);
+    let px = stretch(c, w);
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: c.w,
+            biWidth: w,
             // Negative height: rows top-down, as the canvas stores them.
-            biHeight: -c.h,
+            biHeight: -h,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -573,28 +596,64 @@ unsafe fn blit(dc: HDC, c: &Canvas, scale: i32) {
         },
         bmiColors: [RGBQUAD::default()],
     };
-    unsafe {
-        SetStretchBltMode(dc, COLORONCOLOR);
-        StretchDIBits(
-            dc,
-            0,
-            0,
-            c.w * scale,
-            c.h * scale,
-            0,
-            0,
-            c.w,
-            c.h,
-            Some(px.as_ptr().cast()),
-            &bmi,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
+    unsafe { StretchDIBits(dc, 0, 0, w, h, 0, 0, w, h, Some(px.as_ptr().cast()), &bmi, DIB_RGB_COLORS, SRCCOPY) };
+}
+
+/// Height of a window that is `w` wide. It always has the shape of the canvas.
+fn height(w: i32) -> i32 {
+    (w * HEIGHT + WIDTH / 2) / WIDTH
+}
+
+/// Width to start with: as the user left it (`window.txt`), or from the config. At least the canvas, at most the screen.
+fn width(dir: Option<&Path>, scale: u8) -> i32 {
+    let kept = dir.and_then(|d| std::fs::read_to_string(d.join(SIZE_FILE)).ok()?.trim().parse().ok());
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    kept.unwrap_or(i32::from(scale) * WIDTH).min(w).min(h * WIDTH / HEIGHT).max(WIDTH)
+}
+
+/// The edge or corner of the window under `(x, y)`, as Windows calls it.
+fn edge(r: &RECT, x: i32, y: i32) -> u32 {
+    let side = |at: i32, lo: i32, hi: i32| i32::from(at >= hi - EDGE) - i32::from(at < lo + EDGE);
+    match (side(x, r.left, r.right), side(y, r.top, r.bottom)) {
+        (-1, -1) => HTTOPLEFT,
+        (0, -1) => HTTOP,
+        (1, -1) => HTTOPRIGHT,
+        (-1, 0) => HTLEFT,
+        (1, 0) => HTRIGHT,
+        (-1, 1) => HTBOTTOMLEFT,
+        (0, 1) => HTBOTTOM,
+        (1, 1) => HTBOTTOMRIGHT,
+        _ => HTCLIENT,
+    }
+}
+
+/// The user dragged the edge or corner `by` this far. The other side stays, and so does the shape.
+fn drag(r: &mut RECT, by: u32, dx: i32, dy: i32) {
+    let left = matches!(by, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT);
+    let top = matches!(by, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT);
+    let w = r.right - r.left + if left { -dx } else { dx };
+    let h = (r.bottom - r.top + if top { -dy } else { dy }) * WIDTH / HEIGHT;
+    let w = match by {
+        WMSZ_LEFT | WMSZ_RIGHT => w,
+        WMSZ_TOP | WMSZ_BOTTOM => h,
+        _ => w.max(h),
+    }
+    .max(WIDTH);
+    if left {
+        r.left = r.right - w;
+    } else {
+        r.right = r.left + w;
+    }
+    if top {
+        r.top = r.bottom - height(w);
+    } else {
+        r.bottom = r.top + height(w);
     }
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let scale = unsafe { state(hwnd) }.map_or(1, |st| st.borrow().scale);
+    let width = unsafe { state(hwnd) }.map_or(WIDTH, |st| st.borrow().width);
+    let sizing = unsafe { state(hwnd) }.and_then(|st| st.borrow().sizing);
     match msg {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -607,7 +666,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         u.fresh = true;
                     }
                     if let Some(c) = &u.shown {
-                        blit(dc, c, u.scale);
+                        blit(dc, c, u.width);
                     }
                 }
                 let _ = EndPaint(hwnd, &ps);
@@ -615,27 +674,80 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        // Windows may resize a window when the screen or its scaling changes. This one is as large as what it draws.
+        // Windows may resize a window when the screen or its scaling changes. This one only
+        // has the size that the user gave it.
         WM_WINDOWPOSCHANGING if !unsafe { IsIconic(hwnd) }.as_bool() => {
             // SAFETY: the message comes with a WINDOWPOS that the receiver may change.
             if let Some(p) = unsafe { (lp.0 as *mut WINDOWPOS).as_mut() } {
-                (p.cx, p.cy) = (WIDTH * scale, HEIGHT * scale);
+                (p.cx, p.cy) = (width, height(width));
             }
+            LRESULT(0)
+        }
+        WM_NCHITTEST => {
+            let mut r = RECT::default();
+            let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+            let (x, y) = point(lp);
+            LRESULT(edge(&r, x, y) as isize)
+        }
+        // Windows itself resizes only windows with a frame of its own.
+        WM_NCLBUTTONDOWN if (HTLEFT..=HTBOTTOMRIGHT).contains(&(wp.0 as u32)) => {
+            if let Some(st) = unsafe { state(hwnd) } {
+                let mut r = RECT::default();
+                let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+                // The edges have the same order in both sets of names.
+                st.borrow_mut().sizing = Some((wp.0 as u32 - HTLEFT + WMSZ_LEFT, r, point(lp)));
+                unsafe { SetCapture(hwnd) };
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE if sizing.is_some() => {
+            if let (Some(st), Some((by, mut r, from))) = (unsafe { state(hwnd) }, sizing) {
+                let mut p = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut p) };
+                drag(&mut r, by, p.x - from.0, p.y - from.1);
+                let w = r.right - r.left;
+                st.borrow_mut().width = w;
+                unsafe {
+                    let _ = SetWindowPos(hwnd, None, r.left, r.top, w, height(w), SWP_NOZORDER | SWP_NOACTIVATE);
+                    let _ = UpdateWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        // The button is up, or something else took the mouse.
+        WM_CAPTURECHANGED => {
+            if let Some(st) = unsafe { state(hwnd) }
+                && let Ok(mut u) = st.try_borrow_mut()
+                && u.sizing.take().is_some()
+                && let Some(d) = &u.dir
+            {
+                // Not worth a message: it would only open in another size next time.
+                let _ = std::fs::write(d.join(SIZE_FILE), width.to_string());
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP if sizing.is_some() => {
+            let _ = unsafe { ReleaseCapture() };
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             unsafe { SetCapture(hwnd) };
-            feed(hwnd, Input::Down(pos(lp, scale).0, pos(lp, scale).1));
+            feed(hwnd, Input::Down(pos(lp, width).0, pos(lp, width).1));
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let (x, y) = pos(lp, width);
+            feed(hwnd, Input::Right(x, y));
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
             unsafe { SetCapture(hwnd) };
-            let (x, y) = pos(lp, scale);
+            let (x, y) = pos(lp, width);
             feed(hwnd, Input::Double(x, y));
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let (x, y) = pos(lp, scale);
+            let (x, y) = pos(lp, width);
             feed(hwnd, Input::Move(x, y));
             // Windows sends the timer only when nothing else waits, so the fans would stutter while the mouse moves.
             let due = unsafe { state(hwnd) }.is_some_and(|st| {
@@ -648,7 +760,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (x, y) = pos(lp, scale);
+            let (x, y) = pos(lp, width);
             let _ = unsafe { ReleaseCapture() };
             feed(hwnd, Input::Up(x, y));
             LRESULT(0)
@@ -768,6 +880,43 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 mod tests {
     use super::*;
     use windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext;
+
+    #[test]
+    fn resizing_keeps_the_shape_and_the_other_side() {
+        let start = RECT { left: 100, top: 100, right: 100 + 2 * WIDTH, bottom: 100 + 2 * HEIGHT };
+        // The right edge out, the top edge down, and a corner as far in as it goes.
+        let mut r = start;
+        drag(&mut r, WMSZ_RIGHT, WIDTH, 77);
+        assert_eq!(r, RECT { left: 100, top: 100, right: 100 + 3 * WIDTH, bottom: 100 + 3 * HEIGHT });
+        let mut r = start;
+        drag(&mut r, WMSZ_TOP, 77, HEIGHT / 2);
+        assert_eq!((r.bottom, r.bottom - r.top, r.right - r.left), (start.bottom, HEIGHT * 3 / 2, WIDTH * 3 / 2));
+        let mut r = start;
+        drag(&mut r, WMSZ_TOPLEFT, 2000, 2000);
+        assert_eq!(r, RECT { left: start.right - WIDTH, top: start.bottom - HEIGHT, ..start });
+        for (x, y, at) in [(101, 101, HTTOPLEFT), (500, 500, HTCLIENT), (start.right - 1, 500, HTRIGHT)] {
+            assert_eq!(edge(&start, x, y), at);
+        }
+    }
+
+    #[test]
+    fn stretches_whole_sizes_sharp_and_others_evenly() {
+        let mut c = Canvas::new(WIDTH, HEIGHT);
+        c.px.iter_mut().enumerate().for_each(|(i, p)| *p = (i % 7 == 0) as u8);
+        let twice = stretch(&c, 2 * WIDTH);
+        for (i, p) in twice.iter().enumerate() {
+            let (x, y) = (i / 2 % WIDTH as usize, i / (4 * WIDTH as usize));
+            assert_eq!(*p == 0, c.px[y * WIDTH as usize + x] == 1, "{x} {y}");
+            assert!([0, 0x00FF_FFFF].contains(p));
+        }
+        // Between whole sizes the picture keeps its brightness: no row or column is lost or doubled.
+        for w in [WIDTH + 1, 700, 1000, 1500] {
+            let px = stretch(&c, w);
+            assert_eq!(px.len(), (w * height(w)) as usize);
+            let white = px.iter().map(|p| (p & 255) as f32 / 255.0).sum::<f32>() / px.len() as f32;
+            assert!((white - 6.0 / 7.0).abs() < 0.01, "{w}: {white}");
+        }
+    }
 
     #[test]
     fn keeps_its_size_whatever_windows_wants() {

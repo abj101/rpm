@@ -7,14 +7,13 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub version: u32,
-    /// Window pixel scale, 1 or 2.
+    /// Size of the window until the user has resized it (see `ui::width`): 1 or 2 times its pixels.
     pub scale: u8,
     pub active: String,
-    /// Closing the window ends rpm, instead of leaving it in the tray. Off is not written: older versions refuse
-    /// what they do not know.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// No longer used: closing the window always leaves rpm in the tray. Files of older versions may have it.
+    #[serde(default, skip_serializing)]
     pub quit_on_close: bool,
-    /// The fans in the window do not turn.
+    /// The fans in the window do not turn. Off is not written: older versions refuse what they do not know.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub still_fans: bool,
     #[serde(default)]
@@ -97,7 +96,7 @@ impl Default for Config {
         };
         Self {
             version: 1,
-            scale: 1,
+            scale: 2,
             active: "Balanced".into(),
             quit_on_close: false,
             still_fans: false,

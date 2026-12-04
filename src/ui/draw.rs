@@ -246,7 +246,7 @@ impl Canvas {
         self.draw_str(x, y, s, Ink::Grey, None);
     }
 
-    /// A 120 mm case fan from the front, `n` px square, 20 or more (see `small_fan`): square frame, four screw holes
+    /// A 120 mm case fan from the front, `n` px square, 20 or more: square frame, four screw holes
     /// (from 24 px), and swept blades around the hub, `turn` revolutions clockwise.
     pub fn fan(&mut self, x: i32, y: i32, n: i32, turn: f32) {
         const BLADES: f32 = 7.0;
@@ -295,21 +295,6 @@ impl Canvas {
         self.frame(frame);
         for (cx, cy) in [(0, 0), (n - 1, 0), (0, n - 1), (n - 1, n - 1)] {
             self.paint(x + cx, y + cy, Ink::White);
-        }
-    }
-
-    /// The same in 16 px, where seven blades are mush: four, placed by hand, standing still.
-    pub fn small_fan(&mut self, x: i32, y: i32) {
-        // Row, first and last column of the top blade within the frame. The others are it turned by 90 degrees.
-        const BLADE: [(i32, i32, i32); 5] = [(1, 4, 7), (2, 3, 7), (3, 4, 8), (4, 5, 8), (6, 6, 6)];
-        self.fill(Rect::new(x, y, 16, 16), Ink::White);
-        for (r, c) in BLADE.into_iter().flat_map(|(r, a, b)| (a..=b).map(move |c| (r, c))) {
-            for (dx, dy) in [(c, r), (13 - r, c), (13 - c, 13 - r), (r, 13 - c)] {
-                self.paint(x + 1 + dx, y + 1 + dy, Ink::Black);
-            }
-        }
-        for (a, b) in [((1, 0), (14, 0)), ((1, 15), (14, 15)), ((0, 1), (0, 14)), ((15, 1), (15, 14))] {
-            self.line((x + a.0, y + a.1), (x + b.0, y + b.1));
         }
     }
 
@@ -735,7 +720,7 @@ mod tests {
         c.button(Rect::new(ox + 16, oy + 334, 120, 22), "Calibrate...", btn(false));
         c.button(Rect::new(ox + 250, oy + 334, 80, 22), "Revert", btn(false));
         c.button(Rect::new(ox + 400, oy + 334, 80, 22), "Save", btn(true));
-        c.text(ox + 16, oy + 370, "Drag points. Double-click adds. Delete removes.");
+        c.text(ox + 16, oy + 370, "Drag points. Double-click adds. Right-click removes.");
 
         // Right column: every control in every state.
         let x = 540;
@@ -819,23 +804,25 @@ mod tests {
     fn writes_icon() {
         let sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
         let images = sizes.map(|n: i32| {
-            // Large ones are small ones with big pixels, as everything in the window.
+            // Large ones are small ones with big pixels, as everything in the window. The small ones, for the tray, are
+            // a larger one shrunk to greys: so few pixels in black and white would not look like it.
             let k = if n >= 128 { n / 64 } else { 1 };
-            let mut c = Canvas::new(n / k, n / k);
-            match n {
-                16 => c.small_fan(0, 0),
-                _ => c.fan(0, 0, n / k, 0.02),
-            }
+            let shrink = [(16, 3), (20, 2), (24, 2)].iter().find(|s| s.0 == n).map_or(1, |s| s.1);
+            let mut c = Canvas::new(n * shrink / k, n * shrink / k);
+            c.fan(0, 0, c.w, 0.02);
             let mut b: Vec<u8> = [40, n, 2 * n].iter().flat_map(|v| v.to_le_bytes()).collect();
             b.extend([1, 0, 32, 0]);
             b.resize(40, 0);
             for y in (0..n / k).rev().flat_map(|y| std::iter::repeat_n(y, k as usize)) {
                 for x in (0..n / k).flat_map(|x| std::iter::repeat_n(x, k as usize)) {
-                    let v = if c.px[(y * c.w + x) as usize] == 1 { 0 } else { 255 };
-                    let corner = [0, c.w - 1].contains(&x) && [0, c.h - 1].contains(&y);
-                    let outside = corner || (c.w >= 32 && corner_gap(Rect::new(0, 0, c.w, c.h), x, y));
-                    let a = if outside { 0 } else { 255 };
-                    b.extend([v, v, v, a]);
+                    // Of the pixels that become this one: how many are in the rounded frame, and how many of them white.
+                    let from = (0..shrink * shrink).map(|i| (x * shrink + i % shrink, y * shrink + i / shrink));
+                    let inside = from.filter(|&(x, y)| !corner_gap(Rect::new(0, 0, c.w, c.h), x, y));
+                    let (all, white) = inside.fold((0, 0), |(all, white), (x, y)| {
+                        (all + 1, white + 1 - i32::from(c.px[(y * c.w + x) as usize]))
+                    });
+                    let v = (255 * white / all.max(1)) as u8;
+                    b.extend([v, v, v, (255 * all / (shrink * shrink)) as u8]);
                 }
             }
             // The old 1-bit mask, unused with alpha.
@@ -863,7 +850,6 @@ mod tests {
         for (x, n) in [(46, 20), (70, 24), (98, 32), (134, 48), (186, 64), (254, 65)] {
             c.fan(x, 38, n, 0.02);
         }
-        c.small_fan(4, 38);
         write_bmp("target/fan-sheet.bmp", &c, 4);
     }
 

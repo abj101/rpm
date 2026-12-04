@@ -289,17 +289,11 @@ impl Scene {
             );
         }
         self.quad([-l, -h, -w], [2.0 * l, 0.0, 0.0], [0.0, 2.0 * h, 0.0], 0, |_, _, x, y, _| lit(Ink::Light, x, y));
-        // The mesh of the back and the top, each lighter than the tray and a bit different. Only their insides: from
-        // outside they are see-through.
+        // The mesh of the back, lighter than the tray. Only its inside: from outside it is see-through.
         const MESH: u16 = u16::MAX;
         if self.m[2][0] > 0.0 {
             self.quad([-l, -h, -w], [0.0, 2.0 * h, 0.0], [0.0, 0.0, 2.0 * w], MESH, |_, _, x, y, _| {
                 y % 2 == 0 && (x + y) % 4 == 0
-            });
-        }
-        if self.pitch < 0.0 {
-            self.quad([-l, h, -w], [2.0 * l, 0.0, 0.0], [0.0, 0.0, 2.0 * w], MESH, |_, _, x, y, _| {
-                y % 4 == 0 && x % 2 == 0
             });
         }
         // It hides nothing, so that the air that leaves still shows behind it.
@@ -1088,17 +1082,17 @@ mod tests {
     }
 
     #[test]
-    fn the_back_and_the_top_are_meshed_only_from_inside() {
+    fn only_the_back_is_meshed_and_only_from_inside() {
         let mut s = Scene::new();
         let r = rig(Case::Atx, 0, 1, 0);
         let pic = Pic::new(r);
         let [l, h, w] = Case::Atx.dims().map(|v| v / 2.0);
-        // Near the open side and the bottom of the back, and near the open side and the front of the top: nothing else
-        // is there.
+        // Near the open side and the bottom of the back, and near the open side and the front of the top, which is
+        // plain: nothing else is there.
         for (p, yaw, pitch, mesh) in [
             ([-l, 40.0 - h, w - 60.0], -0.8, 0.2, true),
             ([-l, 40.0 - h, w - 60.0], 1.1, 0.2, false),
-            ([l - 60.0, h, w - 60.0], -0.3, -0.6, true),
+            ([l - 60.0, h, w - 60.0], -0.3, -0.6, false),
         ] {
             view(&mut s, yaw, pitch);
             draw(&mut s, &mut Canvas::new(512, 472), Rect::new(1, 144, 510, 300), &pic);
