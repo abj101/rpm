@@ -72,6 +72,8 @@ pub enum Action {
     DismissCalibration,
     /// The user wants the settings: answer with `View::open_settings`.
     Settings,
+    /// Settings > Calibrate: the first-start steps. The settings were closed without storing them.
+    Setup,
     /// Start with Windows like this from now on.
     Startup(Startup),
     /// Close the window. rpm goes on in the tray, unless `View::quits`.
@@ -80,44 +82,56 @@ pub enum Action {
     MoveWindow,
 }
 
-// Layout, unscaled. Every control has one rect here, used for both drawing and hit tests.
+// Layout, unscaled. Every control has one rect, used for both drawing and hit tests: a constant here, or a
+// function of the view for the parts that move with the tab (`list_row`, `panel_tabs`, `save_rect`, ...).
 const TITLE_H: i32 = 20;
-const PROFILE: Rect = Rect::new(10, 26, 170, 22);
-/// Switches the microphone. Its level is next to it.
-const MIC: Rect = Rect::new(188, 26, 27, 22);
-const LEVEL: Rect = Rect::new(222, 26, 70, 22);
-const TEMPS: Rect = Rect::new(292, 26, 174, 22);
+const PROFILE: Rect = Rect::new(10, 26, 144, 22);
+/// Starts the long run. Drawn disabled while a calibration panel is shown.
+const OPTIMIZE: Rect = Rect::new(162, 26, 86, 22);
+/// Switches the microphone. Its level is right of it.
+const MIC: Rect = Rect::new(256, 26, 27, 22);
+/// "+10 dB" is 49 px. Beside it the temperatures get exactly the width of their widest text (three digits), with one
+/// space between the two parts: with two spaces the level and the temperatures would not fit in the 191 px before
+/// the cog. `level_and_temperatures_fit_in_the_top_row` checks it.
+const LEVEL: Rect = Rect::new(286, 26, 50, 22);
+const TEMPS: Rect = Rect::new(338, 26, 133, 22);
 const COG: Rect = Rect::new(474, 26, 28, 22);
-const LIST: Rect = Rect::new(8, 52, 496, 172);
+/// Top of the fan list's first row. The list is six rows on the other tabs, and two columns of three on My Rig.
 const LIST_Y: i32 = 54;
 const ROW_H: i32 = 28;
+const SHORT_ROW_H: i32 = 22;
 const VISIBLE: usize = 6;
+/// Content of the lower half ends above the footer line.
+const FOOT_LINE: i32 = 448;
+const CONTENT_END: i32 = 446;
 /// Fan picture of a row, and how many of them make it turn by one blade.
 const FAN: i32 = 25;
+const SMALL_FAN: i32 = 20;
 const FRAMES: usize = 32;
 const BLADES: f32 = 7.0;
 /// A picture cannot show 25 turns a second, so it shows one for this many. At 3300 rpm a blade then moves by a third of
 /// the gap to the next one from frame to frame: with more, it would seem to turn backwards.
 const SLOWER: f32 = 40.0;
 
-/// Folder tabs of the lower half.
-const PANELS: [(Panel, &str, Rect); 3] = [
-    (Panel::Curve, "Fan curve", Rect::new(12, 230, 92, 21)),
-    (Panel::Sound, "Noise", Rect::new(108, 230, 72, 21)),
-    (Panel::Compare, "Compare", Rect::new(184, 230, 84, 21)),
+/// Folder tabs of the lower half: name, left edge and width. Their rects come from `View::panel_tabs`.
+const TAB_NAMES: [(Panel, &str, i32, i32); 4] = [
+    (Panel::Curve, "Fan curve", 12, 88),
+    (Panel::Rig, "My Rig", 104, 72),
+    (Panel::Sound, "Noise", 180, 64),
+    (Panel::Compare, "Compare", 248, 80),
 ];
 
-// Sound panel: the number on the left, the waveform above the level of the last 80 seconds on the right.
-const BIG_Y: i32 = 284;
+// Noise tab: the number on the left, the waveform above the level of the last 80 seconds on the right.
+const BIG_Y: i32 = 296;
 /// What the number is compared with, below it. Both are in the middle of this width.
-const SIDE: Rect = Rect::new(8, 330, 144, 16);
-const TURN_ON: Rect = Rect::new(166, 328, 180, 24);
-const WAVE: Rect = Rect::new(178, 258, 326, 48);
-const HISTORY: Rect = Rect::new(178, 312, 326, 68);
+const SIDE: Rect = Rect::new(8, 344, 144, 16);
+const TURN_ON: Rect = Rect::new(166, 344, 180, 24);
+const WAVE: Rect = Rect::new(178, 258, 326, 76);
+const HISTORY: Rect = Rect::new(178, 352, 326, 76);
 /// Columns of the level graph per second.
 const PER_SEC: usize = 4;
 
-// Compare panel: a row of bars per profile, for one thing that the PC does.
+// Compare tab: a row of bars per profile, for one thing that the PC does.
 /// Name, load of the CPU and of the GPU (1 is as in the calibration), button.
 const SCENES: [(&str, [f32; 2], Rect); 4] = [
     ("Idle", [0.0, 0.0], Rect::new(122, 256, 60, 22)),
@@ -125,37 +139,44 @@ const SCENES: [(&str, [f32; 2], Rect); 4] = [
     ("Gaming", [0.4, 1.0], Rect::new(280, 256, 76, 22)),
     ("Full load", [1.0, 1.0], Rect::new(362, 256, 86, 22)),
 ];
-const CMP_HEAD: i32 = 282;
-const CMP_ROW: i32 = 300;
+const CMP_HEAD: i32 = 286;
+/// The rows are spread over the height that is left: one per `CMP_H`.
+const CMP_ROW: i32 = 308;
+const CMP_H: i32 = 22;
 const CMP_ROWS: usize = 6;
 /// Longest bar.
 const CMP_BAR: i32 = 72;
-const CMP_EMPTY: &str = "Calibrate first: it measures how loud each fan is and how well it cools. Then this shows the noise and the temperatures of every profile.";
-const MODE: Rect = Rect::new(12, 256, 170, 22);
-const TAB_CPU: Rect = Rect::new(192, 256, 92, 22);
-const TAB_GPU: Rect = Rect::new(290, 256, 92, 22);
+const CMP_EMPTY: &str = "Optimize first: it measures how loud each fan is and how well it cools. Then this shows the noise and the temperatures of every profile.";
+
+// Fan curve tab: a toolbar, then the plot. Its controls are one row under the tab row.
+const MODE: Rect = Rect::new(12, 257, 118, 22);
+const TAB_CPU: Rect = Rect::new(138, 257, 80, 22);
+const TAB_GPU: Rect = Rect::new(224, 257, 80, 22);
 /// Which sensor sets the speed of the selected fan.
-const LEADER: Rect = Rect::new(388, 256, 114, 22);
-const SLIDER: Rect = Rect::new(192, 258, 236, 18);
-const SLIDER_VALUE: Rect = Rect::new(432, 256, 68, 22);
-const PLOT: Rect = Rect::new(52, 284, 452, 92);
+const LEADER: Rect = Rect::new(308, 257, 76, 22);
+/// Fixed speed and "Same as": the slider, then its value. Both end before `INFO`.
+const SLIDER: Rect = Rect::new(138, 259, 170, 18);
+const SLIDER_VALUE: Rect = Rect::new(312, 257, 72, 22);
+const INFO: Rect = Rect::new(392, 257, 110, 22);
+const PLOT: Rect = Rect::new(52, 285, 452, 137);
 const PLOT_PAD: i32 = 8;
-const ALERT: Rect = Rect::new(12, 408, 488, 16);
-const CALIBRATE: Rect = Rect::new(12, 430, 116, 24);
-const INFO: Rect = Rect::new(136, 430, 76, 24);
-const REVERT: Rect = Rect::new(328, 430, 80, 24);
-const SAVE: Rect = Rect::new(420, 430, 80, 24);
+/// Footer: a line, then the status on the left and the version on the right.
+const STATUS: Rect = Rect::new(10, 450, 440, 16);
 const FAN_DLG: Rect = Rect::new(40, 40, 432, 300);
 const PROFILE_DLG: Rect = Rect::new(40, 24, 432, 352);
-const SETTINGS_DLG: Rect = Rect::new(76, 56, 360, 264);
-const SET_BOOT: Rect = Rect::new(96, 90, 320, 18);
-const SET_DELAY: Rect = Rect::new(170, 114, 190, 22);
-const SET_HIDDEN: Rect = Rect::new(115, 142, 300, 18);
-const SET_TRAY: Rect = Rect::new(96, 180, 320, 18);
-const SET_DOUBLE: Rect = Rect::new(96, 204, 320, 18);
-const SET_TURN: Rect = Rect::new(96, 228, 320, 18);
-const SET_OK: Rect = Rect::new(336, 276, 80, 24);
-const SET_CANCEL: Rect = Rect::new(244, 276, 80, 24);
+/// Taller than before: the first-start steps are reached from here.
+const SETTINGS_DLG: Rect = Rect::new(76, 36, 360, 320);
+const SET_BOOT: Rect = Rect::new(96, 74, 320, 18);
+const SET_DELAY: Rect = Rect::new(170, 98, 190, 22);
+const SET_HIDDEN: Rect = Rect::new(115, 124, 300, 18);
+const SET_TRAY: Rect = Rect::new(96, 162, 320, 18);
+const SET_DOUBLE: Rect = Rect::new(96, 186, 320, 18);
+const SET_TURN: Rect = Rect::new(96, 210, 320, 18);
+/// Closes the dialog without storing it, and starts the first-start steps.
+const SET_CALIBRATE: Rect = Rect::new(96, 274, 120, 24);
+const SET_ABOUT: Rect = Rect::new(224, 274, 190, 24);
+const SET_OK: Rect = Rect::new(336, 318, 80, 24);
+const SET_CANCEL: Rect = Rect::new(244, 318, 80, 24);
 /// Seconds between signing in and the start of rpm.
 const DELAYS: [(u32, &str); 3] = [(0, "Right after sign-in"), (30, "30 seconds later"), (120, "2 minutes later")];
 
@@ -211,6 +232,8 @@ enum Tab {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Panel {
     Curve,
+    /// Placeholder for now. Its list of fans is short.
+    Rig,
     Sound,
     Compare,
 }
@@ -218,6 +241,7 @@ enum Panel {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Focus {
     Profile,
+    Optimize,
     Mic,
     Settings,
     Fans,
@@ -230,7 +254,6 @@ enum Focus {
     GpuTab,
     Curve,
     Slider,
-    Calibrate,
     Info,
     Revert,
     Save,
@@ -255,6 +278,8 @@ enum Focus {
     Turn,
     Ok,
     Cancel,
+    /// Settings: starts the first-start steps.
+    Setup,
     // Calibration panel.
     CalMic,
     CalCancel,
@@ -472,8 +497,9 @@ pub struct View {
     dismissed: bool,
     panel: Panel,
     sound: Sound,
-    /// The fan picture at `FRAMES` angles within one blade.
+    /// The fan picture at `FRAMES` angles within one blade, at `FAN` and at `SMALL_FAN` px.
     frames: Vec<Canvas>,
+    small_frames: Vec<Canvas>,
     /// Speed shown and angle in turns, by row key.
     spins: BTreeMap<String, (f32, f32)>,
     /// What the profiles are compared at: index into `SCENES`.
@@ -512,13 +538,8 @@ impl View {
             dismissed: false,
             panel: Panel::Curve,
             sound: Sound::new(Listening::Off),
-            frames: (0..FRAMES)
-                .map(|i| {
-                    let mut c = Canvas::new(FAN, FAN);
-                    c.fan(0, 0, FAN, i as f32 / FRAMES as f32 / BLADES);
-                    c
-                })
-                .collect(),
+            frames: fan_frames(FAN),
+            small_frames: fan_frames(SMALL_FAN),
             spins: BTreeMap::new(),
             scene: 2,
             lines: Vec::new(),
@@ -737,6 +758,95 @@ impl View {
         self.focus = Focus::Boot;
     }
 
+    // ----- layout ------------------------------------------------------------------------
+
+    /// The fan list is short on My Rig. A calibration panel always has the long list.
+    fn short(&self) -> bool {
+        self.panel == Panel::Rig && !self.cal_active()
+    }
+
+    fn list_frame(&self) -> Rect {
+        if self.short() { Rect::new(8, 52, 496, 70) } else { Rect::new(8, 52, 496, 172) }
+    }
+
+    /// The `j`th row on screen, from the top. Short: two columns of three, filled column by column as in the
+    /// mockup.
+    fn list_row(&self, j: usize) -> Rect {
+        if self.short() {
+            let (col, row) = ((j / 3) as i32, (j % 3) as i32);
+            // Inside the frame with a gap at both sides and at the divider.
+            Rect::new(10 + col * 248, LIST_Y + row * SHORT_ROW_H, 244, SHORT_ROW_H)
+        } else {
+            Rect::new(9, LIST_Y + j as i32 * ROW_H, 494, ROW_H)
+        }
+    }
+
+    /// Top of the tab row, right under the fan list.
+    fn tabs_y(&self) -> i32 {
+        if self.short() { 128 } else { 230 }
+    }
+
+    /// The folder tabs of the lower half, with their rects.
+    fn panel_tabs(&self) -> [(Panel, &'static str, Rect); 4] {
+        TAB_NAMES.map(|(p, name, x, w)| (p, name, Rect::new(x, self.tabs_y(), w, 21)))
+    }
+
+    /// The line under the tabs.
+    fn tab_line(&self) -> i32 {
+        self.tabs_y() + 20
+    }
+
+    /// Revert and Save, at the right end of the tab row.
+    fn revert_rect(&self) -> Rect {
+        Rect::new(390, self.tabs_y() - 1, 56, 18)
+    }
+
+    fn save_rect(&self) -> Rect {
+        Rect::new(454, self.tabs_y() - 1, 48, 18)
+    }
+
+    /// The content under the tab row, down to the footer. Its rect for My Rig, and the same for the other tabs.
+    fn stage(&self) -> Rect {
+        let y = self.tab_line() + 1;
+        Rect::new(1, y, WIDTH - 2, CONTENT_END - y)
+    }
+
+    /// Every control of the main window in its current state, in Tab order: top row, list, tabs, then the
+    /// content. Drawing and clicks use the same rects. The tests check that none overlaps another.
+    fn controls(&self) -> Vec<(Focus, Rect)> {
+        let mut v = vec![
+            (Focus::Profile, PROFILE),
+            (Focus::Optimize, OPTIMIZE),
+            (Focus::Mic, MIC),
+            (Focus::Settings, COG),
+            (Focus::Fans, self.list_frame()),
+        ];
+        v.extend(self.panel_tabs().map(|(p, _, r)| (Focus::Panel(p), r)));
+        v.extend([(Focus::Revert, self.revert_rect()), (Focus::Save, self.save_rect())]);
+        match self.panel {
+            Panel::Curve => {
+                v.push((Focus::Mode, MODE));
+                match self.drive_kind() {
+                    Some(Drive::Curve { .. }) => v.extend([(Focus::CpuTab, TAB_CPU), (Focus::GpuTab, TAB_GPU)]),
+                    Some(Drive::Manual(_) | Drive::Same { .. }) => v.push((Focus::Slider, SLIDER)),
+                    _ => {}
+                }
+                v.push((Focus::Info, INFO));
+                if self.curve().is_some() {
+                    v.push((Focus::Curve, PLOT));
+                }
+            }
+            Panel::Rig => {}
+            Panel::Sound if self.sound.state == Listening::Off => v.push((Focus::TurnOn, TURN_ON)),
+            Panel::Sound => {}
+            Panel::Compare if !self.lines.is_empty() => {
+                v.extend(SCENES.iter().enumerate().map(|(i, s)| (Focus::Scene(i), s.2)));
+            }
+            Panel::Compare => {}
+        }
+        v
+    }
+
     // ----- state helpers -------------------------------------------------------------------
 
     fn active(&self) -> usize {
@@ -873,6 +983,7 @@ impl View {
         }
         match (self.panel, &self.sound.state) {
             (Panel::Curve, _) => "Drag points. Double-click adds. Delete removes.".into(),
+            (Panel::Rig, _) => String::new(),
             (Panel::Sound, Listening::On(name)) => format!("{}. Nothing is recorded.", short(name)),
             (Panel::Sound, _) => String::new(),
             (Panel::Compare, _) if self.lines.is_empty() => String::new(),
@@ -963,9 +1074,9 @@ impl View {
             self.open_profile_menu();
             return vec![];
         }
-        if LIST.contains(x, y) && y >= LIST_Y {
-            let n = self.top + ((y - LIST_Y) / ROW_H) as usize;
-            if let Some(row) = self.rows.get(n) {
+        if self.list_frame().contains(x, y) {
+            let hit = (0..VISIBLE).find(|&j| self.list_row(j).contains(x, y));
+            if let Some(row) = hit.and_then(|j| self.rows.get(self.top + j)) {
                 let key = row.key().to_string();
                 self.select(key);
             }
@@ -980,12 +1091,16 @@ impl View {
             self.focus = Focus::Settings;
             return vec![Action::Settings];
         }
-        if let Some((p, ..)) = PANELS.iter().find(|p| p.2.contains(x, y)) {
-            self.show_panel(*p);
+        if let Some((p, ..)) = self.panel_tabs().into_iter().find(|p| p.2.contains(x, y)) {
+            self.show_panel(p);
             return vec![];
+        }
+        if OPTIMIZE.contains(x, y) {
+            return self.buttons_at(x, y);
         }
         match self.panel {
             Panel::Curve => {}
+            Panel::Rig => return self.buttons_at(x, y),
             Panel::Sound => return self.sound_down(x, y),
             Panel::Compare => return self.compare_down(x, y),
         }
@@ -1107,20 +1222,21 @@ impl View {
         db.is_finite().then_some(db)
     }
 
+    /// Buttons that are the same on every tab. `Edit fan...` only exists on the fan curve tab.
     fn buttons_at(&mut self, x: i32, y: i32) -> Vec<Action> {
-        if CALIBRATE.contains(x, y) {
-            self.focus = Focus::Calibrate;
+        if OPTIMIZE.contains(x, y) {
+            self.focus = Focus::Optimize;
             return self.ask();
         }
-        if INFO.contains(x, y) {
+        if self.panel == Panel::Curve && INFO.contains(x, y) {
             self.focus = Focus::Info;
             return self.open_fan_dialog();
         }
-        if REVERT.contains(x, y) {
+        if self.revert_rect().contains(x, y) {
             self.focus = Focus::Revert;
             return self.revert();
         }
-        if SAVE.contains(x, y) {
+        if self.save_rect().contains(x, y) {
             self.focus = Focus::Save;
             return self.save();
         }
@@ -1217,14 +1333,23 @@ impl View {
                 Focus::Slider => self.nudge_slider(-1.0),
                 _ => vec![],
             },
+            // The short list has two columns of three: Left and Right move one column, as in `list_row`.
             Key::Left => match self.focus {
                 Focus::Curve => self.nudge_point(-1, 0),
                 Focus::Slider => self.nudge_slider(-1.0),
+                Focus::Fans if self.short() => {
+                    self.move_sel(-3);
+                    vec![]
+                }
                 _ => vec![],
             },
             Key::Right => match self.focus {
                 Focus::Curve => self.nudge_point(1, 0),
                 Focus::Slider => self.nudge_slider(1.0),
+                Focus::Fans if self.short() => {
+                    self.move_sel(3);
+                    vec![]
+                }
                 _ => vec![],
             },
             Key::Home if self.focus == Focus::Fans && !self.rows.is_empty() => {
@@ -1277,7 +1402,7 @@ impl View {
                 self.set_tab(Tab::Gpu);
                 vec![]
             }
-            Focus::Calibrate => self.ask(),
+            Focus::Optimize => self.ask(),
             Focus::Info => self.open_fan_dialog(),
             Focus::Revert => self.revert(),
             Focus::Save => self.save(),
@@ -1320,24 +1445,7 @@ impl View {
 
     /// Focus stops of the main window, in Tab order, for the current state.
     fn stops(&self) -> Vec<Focus> {
-        let mut v = vec![Focus::Profile, Focus::Mic, Focus::Settings, Focus::Fans];
-        v.extend(PANELS.map(|p| Focus::Panel(p.0)));
-        match self.panel {
-            Panel::Curve => {
-                v.push(Focus::Mode);
-                match self.drive_kind() {
-                    Some(Drive::Curve { .. }) => v.extend([Focus::CpuTab, Focus::GpuTab, Focus::Curve]),
-                    Some(Drive::Manual(_) | Drive::Same { .. }) => v.push(Focus::Slider),
-                    _ => {}
-                }
-            }
-            Panel::Sound if self.sound.state == Listening::Off => v.push(Focus::TurnOn),
-            Panel::Sound => {}
-            Panel::Compare if self.lines.is_empty() => {}
-            Panel::Compare => v.extend((0..SCENES.len()).map(Focus::Scene)),
-        }
-        v.extend([Focus::Calibrate, Focus::Info, Focus::Revert, Focus::Save]);
-        v
+        self.controls().into_iter().map(|c| c.0).collect()
     }
 
     fn drive_kind(&self) -> Option<Drive> {
@@ -1358,7 +1466,11 @@ impl View {
         vec![self.apply()]
     }
 
+    /// Save is disabled when nothing differs from the file, so Enter on another control does nothing then either.
     fn save(&mut self) -> Vec<Action> {
+        if !self.dirty() {
+            return vec![];
+        }
         vec![Action::Save(Box::new(self.cfg.clone()))]
     }
 
@@ -1622,6 +1734,7 @@ impl View {
                 Focus::Role => self.open_role_menu(),
                 Focus::Delay => self.open_delay_menu(),
                 Focus::Cancel => self.cancel(),
+                Focus::Setup => self.open_setup(),
                 _ => self.dialog_ok(),
             },
             Input::Key(Key::Space) => match self.focus {
@@ -1629,6 +1742,7 @@ impl View {
                 Focus::Delay => self.open_delay_menu(),
                 Focus::Ok => self.dialog_ok(),
                 Focus::Cancel => self.cancel(),
+                Focus::Setup => self.open_setup(),
                 f if is_text(f) => {
                     self.push_char(' ');
                     vec![]
@@ -1756,11 +1870,19 @@ impl View {
             }
             Focus::Ok => self.dialog_ok(),
             Focus::Cancel => self.cancel(),
+            Focus::Setup => self.open_setup(),
             _ => {
                 self.toggle(f);
                 vec![]
             }
         }
+    }
+
+    /// Settings > Calibrate: the dialog closes without storing its changes. The steps start in `ui.rs`.
+    fn open_setup(&mut self) -> Vec<Action> {
+        self.dialog = None;
+        self.focus = Focus::Settings;
+        vec![Action::Setup]
     }
 
     fn text_mut(&mut self, f: Focus) -> Option<&mut String> {
@@ -1901,7 +2023,7 @@ impl View {
 
     fn leave(&mut self) {
         self.dismissed = true;
-        self.focus = Focus::Calibrate;
+        self.focus = Focus::Optimize;
     }
 
     fn cal_default(&self) -> Focus {
@@ -1910,7 +2032,7 @@ impl View {
             Cal::Running { .. } => Focus::CalStop,
             Cal::Done { .. } => Focus::CalUse,
             Cal::Failed(_) => Focus::CalOk,
-            Cal::Off | Cal::Starting { .. } => Focus::Calibrate,
+            Cal::Off | Cal::Starting { .. } => Focus::Optimize,
         }
     }
 
@@ -1956,11 +2078,11 @@ impl View {
                 vec![]
             }
             (Cal::Starting { .. }, None) => {
-                self.message("Calibration did not start.");
+                self.message("Optimize did not start.");
                 vec![]
             }
             (Cal::Running { .. }, None) => {
-                self.message("Calibration stopped.");
+                self.message("Optimize stopped.");
                 vec![]
             }
             (_, Some(Calibration::Running(p))) => {
@@ -2038,7 +2160,7 @@ impl View {
             }
             Focus::CalCancel => {
                 self.cal = Cal::Off;
-                self.focus = Focus::Calibrate;
+                self.focus = Focus::Optimize;
                 vec![]
             }
             Focus::CalStart => self.start(),
@@ -2055,7 +2177,7 @@ impl View {
         }
     }
 
-    /// Calibrate pressed: only with nothing unsaved, since the report would replace the settings.
+    /// Optimize pressed: only with nothing unsaved, since the report would replace the settings.
     fn ask(&mut self) -> Vec<Action> {
         if self.dirty() {
             self.message("Save or revert your changes first.");
@@ -2164,7 +2286,10 @@ impl View {
             c.text_in(LEVEL, &format!("{:+.0} dB", whole(db)), Align::Left);
         }
         c.popup(PROFILE, &self.profile_label(), f == Focus::Profile);
-        let temps = format!("CPU {}°  GPU {}°", temp_text(self.temps[0]), temp_text(self.temps[1]));
+        // Off while a calibration panel is up: a second run would be started.
+        let optimize = Button { focus: f == Focus::Optimize, disabled: self.cal_active(), ..Button::default() };
+        c.button(OPTIMIZE, "Optimize", optimize);
+        let temps = format!("CPU {}° GPU {}°", temp_text(self.temps[0]), temp_text(self.temps[1]));
         c.text_in(TEMPS, &temps, Align::Right);
         let open = matches!(self.dialog, Some(Dialog::Settings { .. }));
         c.button(COG, "", Button { pressed: open, ..Button::default() });
@@ -2176,30 +2301,39 @@ impl View {
         self.draw_list(c);
         if self.cal_active() {
             c.fill(Rect::new(1, 232, WIDTH - 2, 1), Ink::Black);
+            // The panel's buttons are where the footer would be, so the footer is left out.
             return self.draw_cal(c);
         }
         self.draw_panels(c);
+        let dirty = self.dirty();
+        c.button(
+            self.revert_rect(),
+            "Revert",
+            Button { focus: f == Focus::Revert, disabled: !dirty, ..Button::default() },
+        );
+        c.button(self.save_rect(), "Save", Button { focus: f == Focus::Save, disabled: !dirty, ..Button::default() });
         match self.panel {
             Panel::Curve => {
                 if let Some(row) = self.sel_row() {
                     self.draw_mode(c, row);
                 }
+                c.button(INFO, "Edit fan...", Button { focus: f == Focus::Info, ..Button::default() });
             }
+            // A placeholder: the My Rig content comes in a later change.
+            Panel::Rig => c.text_in(self.stage(), "My Rig", Align::Centre),
             Panel::Sound => self.draw_sound(c),
             Panel::Compare => self.draw_compare(c),
         }
-        c.fill(Rect::new(1, 402, WIDTH - 2, 1), Ink::Black);
-        c.text_in(ALERT, &self.status_line(), Align::Left);
-        c.button(CALIBRATE, "Calibrate...", Button { focus: f == Focus::Calibrate, ..Button::default() });
-        c.button(INFO, "Info...", Button { focus: f == Focus::Info, ..Button::default() });
-        c.button(REVERT, "Revert", Button { focus: f == Focus::Revert, disabled: !self.dirty(), ..Button::default() });
-        c.button(SAVE, "Save", Button { default: true, focus: f == Focus::Save, ..Button::default() });
+        c.fill(Rect::new(1, FOOT_LINE, WIDTH - 2, 1), Ink::Black);
+        c.text_in(STATUS, &self.status_line(), Align::Left);
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        c.faded(WIDTH - 10 - text_width(&version), STATUS.y, &version);
     }
 
     fn draw_panels(&self, c: &mut Canvas) {
-        let line = PANELS[0].2.y + PANELS[0].2.h - 1;
+        let line = self.tab_line();
         c.fill(Rect::new(1, line, WIDTH - 2, 1), Ink::Black);
-        for (p, name, r) in PANELS {
+        for (p, name, r) in self.panel_tabs() {
             let on = self.panel == p;
             // The chosen one is open towards its content, and a little higher.
             let r = if on { r } else { Rect::new(r.x, r.y + 3, r.w, r.h - 3) };
@@ -2224,7 +2358,7 @@ impl View {
         let s = &self.sound;
         if s.state == Listening::Off {
             let text = "Hear how loud the PC is right now, and what a change does to it.";
-            c.text_in(Rect::new(16, 296, 480, 16), text, Align::Centre);
+            c.text_in(Rect::new(16, 316, 480, 16), text, Align::Centre);
             let st = Button { focus: self.focus == Focus::TurnOn, ..Button::default() };
             return c.button(TURN_ON, "Turn on microphone", st);
         }
@@ -2295,7 +2429,7 @@ impl View {
     fn draw_compare(&self, c: &mut Canvas) {
         if self.lines.is_empty() {
             for (i, l) in wrap(CMP_EMPTY, CAL_WIDTH).iter().enumerate() {
-                c.text(16, 284 + 16 * i as i32, l);
+                c.text(16, 290 + 16 * i as i32, l);
             }
             return;
         }
@@ -2306,7 +2440,7 @@ impl View {
         }
         for l in self.lines.iter().enumerate() {
             let r = compare_row(l.0);
-            c.text_in(Rect::new(14, r.y, 104, 16), &l.1.name, Align::Left);
+            c.text_in(Rect::new(14, r.y + 3, 104, 16), &l.1.name, Align::Left);
         }
         type Value = fn(&Forecast) -> f32;
         let columns: [(&str, Value); 3] = [("Noise", |f| f.db), ("CPU temp", |f| f.cpu), ("GPU temp", |f| f.gpu)];
@@ -2321,13 +2455,13 @@ impl View {
                 let y = compare_row(n).y;
                 let v = l.at.as_ref().map(value);
                 let w = v.map_or(0, |v| ((v - lo) / (hi - lo) * CMP_BAR as f32).round().max(1.0) as i32);
-                c.fill(Rect::new(CMP_COLS[k], y + 4, w, 9), Ink::Black);
+                c.fill(Rect::new(CMP_COLS[k], y + 6, w, 10), Ink::Black);
                 let text = match v {
                     None => "--".into(),
                     Some(v) if k == 0 => format!("{:+.0} dB", whole(v)),
                     Some(v) => format!("{v:.0}°"),
                 };
-                c.text(CMP_COLS[k] + w + 5, y, &text);
+                c.text(CMP_COLS[k] + w + 5, y + 3, &text);
             }
         }
         if let Some(n) = self.lines.iter().position(|l| l.active) {
@@ -2416,24 +2550,38 @@ impl View {
     }
 
     fn draw_list(&self, c: &mut Canvas) {
-        c.frame(LIST);
+        let frame = self.list_frame();
+        c.frame(frame);
         if self.rows.is_empty() {
-            c.text_in(LIST.inset(2), "No fans found yet.", Align::Centre);
+            c.text_in(frame.inset(2), "No fans found yet.", Align::Centre);
             return;
         }
-        for (n, row) in self.rows.iter().skip(self.top).take(VISIBLE).enumerate() {
-            let y = LIST_Y + n as i32 * ROW_H;
+        if self.short() {
+            c.fill(Rect::new(256, frame.y + 1, 1, frame.h - 2), Ink::Black);
+        }
+        for (j, row) in self.rows.iter().skip(self.top).take(VISIBLE).enumerate() {
+            let r = self.list_row(j);
             let selected = self.sel.as_deref() == Some(row.key());
-            c.text_in(Rect::new(46, y, 100, ROW_H), &self.name_of(row.key()), Align::Left);
-            let bar = Rect::new(150, y + 8, 140, 12);
-            c.bar(bar, self.fraction(row));
-            c.text_in(Rect::new(296, y, 100, ROW_H), &rpm_text(row.rpm), Align::Right);
-            c.text_in(Rect::new(398, y, 98, ROW_H), &duty_text(row), Align::Right);
             let turn = self.spins.get(row.key()).map_or(0.0, |s| s.1);
-            let frame = (turn * BLADES).fract() * FRAMES as f32;
-            c.stamp(14, y + 1, &self.frames[(frame as usize).min(FRAMES - 1)]);
+            let k = ((turn * BLADES).fract() * FRAMES as f32) as usize;
+            if self.short() {
+                c.stamp(r.x + 3, r.y + 1, &self.small_frames[k.min(FRAMES - 1)]);
+                c.text_in(Rect::new(r.x + 28, r.y, 88, r.h), &self.name_of(row.key()), Align::Left);
+                c.text_in(Rect::new(r.x + 116, r.y, 78, r.h), &rpm_text(row.rpm), Align::Right);
+                c.text_in(Rect::new(r.x + 196, r.y, 40, r.h), &duty_text(row), Align::Right);
+                if selected {
+                    c.fill(r, Ink::Invert);
+                }
+                continue;
+            }
+            c.text_in(Rect::new(46, r.y, 100, r.h), &self.name_of(row.key()), Align::Left);
+            let bar = Rect::new(150, r.y + 8, 140, 12);
+            c.bar(bar, self.fraction(row));
+            c.text_in(Rect::new(296, r.y, 100, r.h), &rpm_text(row.rpm), Align::Right);
+            c.text_in(Rect::new(398, r.y, 98, r.h), &duty_text(row), Align::Right);
+            c.stamp(14, r.y + 1, &self.frames[k.min(FRAMES - 1)]);
             if selected {
-                c.fill(Rect::new(9, y, 494, ROW_H), Ink::Invert);
+                c.fill(r, Ink::Invert);
                 // Back to normal: inverted, the filled part of the bar looks like the empty part.
                 c.fill(bar, Ink::Invert);
             }
@@ -2527,7 +2675,7 @@ impl View {
     fn draw_dialog(&self, c: &mut Canvas, d: &Dialog) {
         let r = dialog_rect(d);
         let title = match d {
-            Dialog::Fan { .. } => "Fan Info",
+            Dialog::Fan { .. } => "Edit fan",
             Dialog::Profile { .. } => "Profile",
             Dialog::Settings { .. } => "Settings",
         };
@@ -2615,10 +2763,15 @@ impl View {
                     c.faded(SET_DELAY.x + 5, SET_DELAY.y + 2, &delay);
                     c.faded(SET_HIDDEN.x + 19, SET_HIDDEN.y + 1, hidden);
                 }
-                c.fill(Rect::new(SET_BOOT.x, 170, SET_BOOT.w, 1), Ink::Black);
+                c.fill(Rect::new(SET_BOOT.x, 150, SET_BOOT.w, 1), Ink::Black);
                 c.check(SET_TRAY, "Keep running in the tray when closed", *tray, f == Focus::Tray);
                 c.check(SET_DOUBLE, "Double size", *double, f == Focus::Double);
                 c.check(SET_TURN, "Turn the fans in the list", *turn, f == Focus::Turn);
+                // First start again: its own steps, reached from here without storing these settings.
+                c.fill(Rect::new(SET_BOOT.x, 242, SET_BOOT.w, 1), Ink::Black);
+                c.text(SET_BOOT.x, 252, "Find the fans again, name and place them.");
+                c.button(SET_CALIBRATE, "Calibrate...", Button { focus: f == Focus::Setup, ..Button::default() });
+                c.text_in(SET_ABOUT, "About 2 minutes", Align::Left);
                 c.button(SET_CANCEL, "Cancel", Button { focus: f == Focus::Cancel, ..Button::default() });
                 c.button(SET_OK, "OK", Button { default: true, focus: f == Focus::Ok, ..Button::default() });
             }
@@ -2739,7 +2892,18 @@ impl Axis {
 }
 
 fn compare_row(n: usize) -> Rect {
-    Rect::new(9, CMP_ROW + 17 * n as i32, 494, 17)
+    Rect::new(9, CMP_ROW + CMP_H * n as i32, 494, CMP_H)
+}
+
+/// The fan picture at `FRAMES` angles, `n` px square.
+fn fan_frames(n: i32) -> Vec<Canvas> {
+    (0..FRAMES)
+        .map(|i| {
+            let mut c = Canvas::new(n, n);
+            c.fan(0, 0, n, i as f32 / FRAMES as f32 / BLADES);
+            c
+        })
+        .collect()
 }
 
 /// Where the bars of noise, CPU and GPU start, each with its number behind it.
@@ -3018,7 +3182,7 @@ fn dialog_controls(d: &Dialog) -> Vec<(Focus, Rect)> {
                 v.extend([(Focus::Delay, SET_DELAY), (Focus::Hidden, SET_HIDDEN)]);
             }
             v.extend([(Focus::Tray, SET_TRAY), (Focus::Double, SET_DOUBLE), (Focus::Turn, SET_TURN)]);
-            v.extend([(Focus::Ok, SET_OK), (Focus::Cancel, SET_CANCEL)]);
+            v.extend([(Focus::Setup, SET_CALIBRATE), (Focus::Ok, SET_OK), (Focus::Cancel, SET_CANCEL)]);
             v
         }
     }
@@ -3313,8 +3477,8 @@ mod tests {
     fn keyboard_walk_changes_mode_and_saves() {
         let mut v = view();
         select_row(&mut v, "ite/1");
-        // Tab from Fans over the three panels to Mode, open the menu, walk to "Fixed speed" and pick it.
-        for _ in 0..4 {
+        // Tab from Fans over the four tabs, Revert and Save to Mode, open the menu, walk to "Fixed speed" and pick it.
+        for _ in 0..7 {
             key(&mut v, Key::Tab);
         }
         assert_eq!(v.focus, Focus::Mode);
@@ -3744,7 +3908,8 @@ mod tests {
         sound(&mut v, 200.0, -56.0, &mut 1);
         assert!(v.sound.wave.len() < WAVE.w as usize && v.sound.history.len() < HISTORY.w as usize);
         // It stays on while the user edits a curve, and goes off with the button.
-        click(&mut v, PANELS[0].2.x + 5, PANELS[0].2.y + 8);
+        let curve_tab = v.panel_tabs()[0].2;
+        click(&mut v, curve_tab.x + 5, curve_tab.y + 8);
         assert!(v.panel == Panel::Curve && v.heard().is_some());
         assert_eq!(click(&mut v, MIC.x + 5, MIC.y + 5), [Action::Listen(false)]);
         assert!(v.heard().is_none());
@@ -3755,7 +3920,8 @@ mod tests {
     #[test]
     fn compares_profiles_and_unsaved_changes() {
         let mut v = calibrated();
-        click(&mut v, PANELS[2].2.x + 5, PANELS[2].2.y + 8);
+        let compare_tab = v.panel_tabs()[3].2;
+        click(&mut v, compare_tab.x + 5, compare_tab.y + 8);
         let names = |v: &View| v.lines.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&v), ["Silent", "Balanced", "Gaming", "Max Cooling"]);
         let full = |v: &View, n: usize| v.lines[n].at.unwrap();
@@ -3783,7 +3949,7 @@ mod tests {
     #[test]
     fn every_tab_stop_can_be_reached_and_drawn() {
         let mut v = calibrated();
-        for (p, ..) in PANELS {
+        for p in [Panel::Curve, Panel::Rig, Panel::Sound, Panel::Compare] {
             v.show_panel(p);
             v.compare_profiles();
             for f in v.stops() {
@@ -3876,6 +4042,12 @@ mod tests {
         v.show_panel(Panel::Compare);
         write_bmp("target/rpm-compare-empty.bmp", &v.draw(), 2);
 
+        // My Rig: the short fan list, with one fan selected. Its panel is still a placeholder.
+        let mut v = view();
+        v.show_panel(Panel::Rig);
+        select_row(&mut v, "ite/1");
+        write_bmp("target/rpm-rig.bmp", &v.draw(), 2);
+
         let mut v = view();
         select_row(&mut v, "ite/0");
         let _ = v.draw();
@@ -3933,7 +4105,7 @@ mod tests {
 
         // Calibration: the question, a run, the report and a failure.
         let mut v = view();
-        click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5);
+        click(&mut v, OPTIMIZE.x + 8, OPTIMIZE.y + 5);
         let built_in = Mic { raw: false, ..mic("Built-in microphone", true, None) };
         v.mics(vec![built_in, mic("USB audio device", false, None)]);
         write_bmp("target/rpm-cal-ask.bmp", &v.draw(), 2);
@@ -4050,15 +4222,15 @@ mod tests {
 
     /// Clicks Calibrate, answers with one microphone and clicks Start. Returns the actions of Start.
     fn ask_and_start(v: &mut View) -> Vec<Action> {
-        click(v, CALIBRATE.x + 8, CALIBRATE.y + 5);
+        click(v, OPTIMIZE.x + 8, OPTIMIZE.y + 5);
         v.mics(vec![mic("Desk", true, None)]);
         click(v, CAL_START.x + 5, CAL_START.y + 5)
     }
 
     #[test]
-    fn calibrate_asks_and_starts_by_mouse() {
+    fn optimize_asks_and_starts_by_mouse() {
         let mut v = view();
-        assert_eq!(click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5), vec![Action::ListMics]);
+        assert_eq!(click(&mut v, OPTIMIZE.x + 8, OPTIMIZE.y + 5), vec![Action::ListMics]);
         v.mics(vec![
             mic("Desk", false, None),
             mic("Headset", true, None),
@@ -4074,9 +4246,9 @@ mod tests {
     }
 
     #[test]
-    fn calibrate_by_keyboard() {
+    fn optimize_by_keyboard() {
         let mut v = view();
-        v.focus = Focus::Calibrate;
+        v.focus = Focus::Optimize;
         assert_eq!(key(&mut v, Key::Enter), vec![Action::ListMics]);
         v.mics(vec![mic("Desk", true, None)]);
         assert_eq!(v.focus, Focus::CalStart, "Start is the default button");
@@ -4088,9 +4260,9 @@ mod tests {
         assert_eq!(v.focus, Focus::CalCancel);
         assert_eq!(key(&mut v, Key::Enter), vec![], "Cancel only goes back");
         assert!(!v.cal_active());
-        assert_eq!(v.focus, Focus::Calibrate);
+        assert_eq!(v.focus, Focus::Optimize);
         // Again, and start with Enter on the default button.
-        v.focus = Focus::Calibrate;
+        v.focus = Focus::Optimize;
         key(&mut v, Key::Enter);
         v.mics(vec![mic("Desk", true, None)]);
         v.update(&pc());
@@ -4107,7 +4279,7 @@ mod tests {
         }
         v.update(&pc());
         assert!(!v.cal_active(), "gives up after ten updates");
-        assert_eq!(v.message.as_deref(), Some("Calibration did not start."));
+        assert_eq!(v.message.as_deref(), Some("Optimize did not start."));
 
         ask_and_start(&mut v);
         v.update(&pc());
@@ -4147,7 +4319,7 @@ mod tests {
     #[test]
     fn microphone_popup_and_filtered_hint() {
         let mut v = view();
-        click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5);
+        click(&mut v, OPTIMIZE.x + 8, OPTIMIZE.y + 5);
         let raw_off = Mic { raw: false, ..mic("Desk", true, None) };
         v.mics(vec![raw_off, mic("Headset", false, None)]);
         let Cal::Ask { mics, pick, reason } = v.cal.clone() else { panic!() };
@@ -4165,7 +4337,7 @@ mod tests {
     #[test]
     fn refused_and_missing_microphones() {
         let mut v = view();
-        click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5);
+        click(&mut v, OPTIMIZE.x + 8, OPTIMIZE.y + 5);
         let bt = mic("Bluetooth", true, Some("Bluetooth headsets are not used."));
         v.mics(vec![bt, mic("Virtual Cable", false, Some("Virtual device"))]);
         let Cal::Ask { mics, pick, reason } = v.cal.clone() else { panic!() };
@@ -4183,7 +4355,7 @@ mod tests {
         v.focus = Focus::Curve;
         key(&mut v, Key::Up);
         assert!(v.dirty());
-        assert!(click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5).is_empty());
+        assert!(click(&mut v, OPTIMIZE.x + 8, OPTIMIZE.y + 5).is_empty());
         assert_eq!(v.message.as_deref(), Some("Save or revert your changes first."));
         assert!(!v.cal_active());
     }
@@ -4290,7 +4462,7 @@ mod tests {
         v.update(&shared_with(Some(Calibration::Failed(words.clone()))));
         let _ = v.draw();
         let mut v = view();
-        click(&mut v, CALIBRATE.x + 8, CALIBRATE.y + 5);
+        click(&mut v, OPTIMIZE.x + 8, OPTIMIZE.y + 5);
         v.mics(vec![mic(&long, true, None)]);
         click(&mut v, CAL_MIC.x + 5, CAL_MIC.y + 5);
         let _ = v.draw();
@@ -4305,5 +4477,165 @@ mod tests {
             assert!(text_width(&line) <= 100, "{line:?}");
         }
         assert_eq!(wrap("", 100), vec![String::new()]);
+    }
+
+    fn ink_in(c: &Canvas, r: Rect) -> usize {
+        (r.y..r.y + r.h)
+            .flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| c.px[(y * c.w + x) as usize] == 1)
+            .count()
+    }
+
+    #[test]
+    fn short_list_selects_by_mouse_and_keys() {
+        let mut v = view();
+        v.show_panel(Panel::Rig);
+        assert!(v.short(), "My Rig has the short list");
+        // Two columns of three, filled column by column: the fourth fan is the top of the right column.
+        let fourth = v.list_row(3);
+        click(&mut v, fourth.x + 20, fourth.y + 5);
+        assert_eq!(v.sel.as_deref(), Some("nvml0/0"));
+        // Left and Right move one column, Up and Down one row of the list.
+        key(&mut v, Key::Left);
+        assert_eq!(v.sel.as_deref(), Some("ite/0"));
+        key(&mut v, Key::Right);
+        assert_eq!(v.sel.as_deref(), Some("nvml0/0"));
+        key(&mut v, Key::Up);
+        assert_eq!(v.sel.as_deref(), Some("ite/2"));
+        let _ = v.draw();
+    }
+
+    #[test]
+    fn long_lists_scroll_in_both_layouts() {
+        // Eight fans: more than the six rows on screen, on the short list as on the long one.
+        let mut s = pc();
+        s.status.snapshot.fans = (0..8)
+            .map(|i| fan(&format!("ite/{i}"), &format!("Fan {i}"), Some(500.0 + i as f32), Mode::Software, Some(10.0)))
+            .collect();
+        for panel in [Panel::Curve, Panel::Rig] {
+            let mut v = view();
+            v.show_panel(panel);
+            v.update(&s);
+            assert_eq!(v.rows.len(), 8);
+            select_row(&mut v, "ite/0");
+            v.focus = Focus::Fans;
+            for _ in 0..7 {
+                key(&mut v, Key::Down);
+            }
+            assert_eq!(v.sel.as_deref(), Some("ite/7"), "{panel:?}");
+            assert_eq!(v.top, 2, "{panel:?}: the last fan is the bottom row");
+            let _ = v.draw();
+        }
+    }
+
+    #[test]
+    fn footer_shows_the_version() {
+        let v = view();
+        let c = v.draw();
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let w = text_width(&version);
+        assert!(ink_in(&c, Rect::new(WIDTH - 10 - w, STATUS.y, w, 16)) > 0, "{version} at the right of the footer");
+        assert!(ink_in(&c, Rect::new(0, FOOT_LINE + 1, WIDTH, HEIGHT - FOOT_LINE - 1)) > 0, "the footer is drawn");
+    }
+
+    #[test]
+    fn level_and_temperatures_fit_in_the_top_row() {
+        // The widest case: a level of +10 dB and three-digit temperatures.
+        let level_end = LEVEL.x + text_width("+10 dB");
+        let temps_start = TEMPS.x + TEMPS.w - text_width("CPU 100° GPU 100°");
+        assert!(level_end < temps_start, "level ends at {level_end}, temperatures start at {temps_start}");
+        const { assert!(TEMPS.x + TEMPS.w <= COG.x - 2) };
+    }
+
+    #[test]
+    fn save_and_revert_work_on_every_tab() {
+        for (panel, mic) in [(Panel::Curve, false), (Panel::Rig, false), (Panel::Sound, true), (Panel::Compare, false)]
+        {
+            let mut v = view();
+            v.show_panel(panel);
+            if mic {
+                v.switch_mic();
+            }
+            let save = v.save_rect();
+            assert!(click(&mut v, save.x + 5, save.y + 5).is_empty(), "{panel:?}: nothing to save, Save is off");
+            v.set_drive(&["ite/2".to_string()], Drive::Manual(60.0));
+            let acts = click(&mut v, save.x + 5, save.y + 5);
+            assert!(matches!(acts.as_slice(), [Action::Save(_)]), "{panel:?}: {acts:?}");
+            v.saved(config_of(&acts).unwrap());
+            assert!(!v.dirty());
+            v.set_drive(&["ite/2".to_string()], Drive::Manual(70.0));
+            let stored = v.stored.clone();
+            let revert = v.revert_rect();
+            let acts = click(&mut v, revert.x + 5, revert.y + 5);
+            assert!(matches!(acts.as_slice(), [Action::Apply(_)]), "{panel:?}: {acts:?}");
+            assert_eq!(v.cfg, stored, "{panel:?}: back to the stored settings");
+        }
+    }
+
+    #[test]
+    fn optimize_is_off_while_its_panel_is_up() {
+        let mut v = view();
+        assert_eq!(click(&mut v, OPTIMIZE.x + 5, OPTIMIZE.y + 5), vec![Action::ListMics]);
+        v.mics(vec![mic("Desk", true, None)]);
+        assert_eq!(click(&mut v, OPTIMIZE.x + 5, OPTIMIZE.y + 5), vec![], "the panel shows, so Optimize does nothing");
+        assert!(matches!(v.cal, Cal::Ask { .. }));
+    }
+
+    #[test]
+    fn settings_calibrate_closes_without_storing() {
+        let mut v = view();
+        v.saved(v.cfg.clone());
+        v.open_settings(Startup::default());
+        click(&mut v, SET_BOOT.x + 5, SET_BOOT.y + 5);
+        let acts = click(&mut v, SET_CALIBRATE.x + 5, SET_CALIBRATE.y + 5);
+        assert_eq!(acts, [Action::Setup]);
+        assert!(v.dialog.is_none());
+        assert!(!v.dirty() && !v.cal_active());
+        // Also from the keyboard.
+        v.open_settings(Startup::default());
+        v.focus = Focus::Setup;
+        assert_eq!(key(&mut v, Key::Enter), [Action::Setup]);
+    }
+
+    #[test]
+    fn no_two_controls_overlap_on_any_tab() {
+        let kinds = [
+            Drive::Firmware,
+            Drive::Manual(50.0),
+            Drive::Same { fan: "ite/1".into(), offset: 0.0 },
+            Drive::Curve { cpu: CPU_CURVE.to_vec(), gpu: vec![] },
+        ];
+        // Each tab, with a mic on too. Every kind of drive for the selected fan.
+        for (panel, mic) in [
+            (Panel::Curve, false),
+            (Panel::Rig, false),
+            (Panel::Sound, false),
+            (Panel::Sound, true),
+            (Panel::Compare, false),
+        ] {
+            for drive in &kinds {
+                let mut v = calibrated();
+                v.show_panel(panel);
+                if mic {
+                    v.switch_mic();
+                }
+                select_row(&mut v, "ite/0");
+                v.set_drive(&["ite/0".to_string()], drive.clone());
+                v.compare_profiles();
+                let controls = v.controls();
+                for (i, (a, ra)) in controls.iter().enumerate() {
+                    assert!(
+                        ra.x >= 0 && ra.x + ra.w <= WIDTH && ra.y >= 0 && ra.y + ra.h <= CONTENT_END,
+                        "{a:?} {ra:?}"
+                    );
+                    for (b, rb) in &controls[i + 1..] {
+                        let overlap =
+                            ra.x < rb.x + rb.w && rb.x < ra.x + ra.w && ra.y < rb.y + rb.h && rb.y < ra.y + ra.h;
+                        assert!(!overlap, "{panel:?} {drive:?}: {a:?} {ra:?} overlaps {b:?} {rb:?}");
+                    }
+                }
+                let _ = v.draw();
+            }
+        }
     }
 }

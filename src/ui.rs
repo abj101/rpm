@@ -323,6 +323,7 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
                 let s = if u.dir.is_some() { shell::startup() } else { shell::Startup::default() };
                 u.view.open_settings(s);
             }
+            Action::Setup => {}
             Action::Startup(s) => {
                 let u = &mut *st.borrow_mut();
                 if let Some(d) = &u.dir
