@@ -289,6 +289,23 @@ impl Scene {
             );
         }
         self.quad([-l, -h, -w], [2.0 * l, 0.0, 0.0], [0.0, 2.0 * h, 0.0], 0, |_, _, x, y, _| lit(Ink::Light, x, y));
+        // The mesh of the back and the top, each lighter than the tray and a bit different. Only their insides: from
+        // outside they are see-through.
+        const MESH: u16 = u16::MAX;
+        if self.m[2][0] > 0.0 {
+            self.quad([-l, -h, -w], [0.0, 2.0 * h, 0.0], [0.0, 0.0, 2.0 * w], MESH, |_, _, x, y, _| {
+                y % 2 == 0 && (x + y) % 4 == 0
+            });
+        }
+        if self.pitch < 0.0 {
+            self.quad([-l, h, -w], [2.0 * l, 0.0, 0.0], [0.0, 0.0, 2.0 * w], MESH, |_, _, x, y, _| {
+                y % 4 == 0 && x % 2 == 0
+            });
+        }
+        // It hides nothing, so that the air that leaves still shows behind it.
+        for (id, depth) in self.id.iter_mut().zip(&mut self.depth).filter(|(id, _)| **id == MESH) {
+            (*id, *depth) = (0, f32::MIN);
+        }
         // The feet go first and stay below the bottom, which then covers them from above.
         for x in [-l + 22.0, l - 54.0] {
             for z in [-w + 20.0, w - 20.0] {
@@ -1067,6 +1084,27 @@ mod tests {
                 let floor = (s.depth[at] - s.pr([x, -h, z])[2]).abs() < 40.0;
                 assert!(!floor || !s.ink[at], "{:?}: {x} {z}", s.angles());
             }
+        }
+    }
+
+    #[test]
+    fn the_back_and_the_top_are_meshed_only_from_inside() {
+        let mut s = Scene::new();
+        let r = rig(Case::Atx, 0, 1, 0);
+        let pic = Pic::new(r);
+        let [l, h, w] = Case::Atx.dims().map(|v| v / 2.0);
+        // Near the open side and the bottom of the back, and near the open side and the front of the top: nothing else
+        // is there.
+        for (p, yaw, pitch, mesh) in [
+            ([-l, 40.0 - h, w - 60.0], -0.8, 0.2, true),
+            ([-l, 40.0 - h, w - 60.0], 1.1, 0.2, false),
+            ([l - 60.0, h, w - 60.0], -0.3, -0.6, true),
+        ] {
+            view(&mut s, yaw, pitch);
+            draw(&mut s, &mut Canvas::new(512, 472), Rect::new(1, 144, 510, 300), &pic);
+            let (x, y) = s.on_screen(p);
+            let black = (0..64).filter(|i| s.ink[s.at(x - 4 + i % 8, y - 4 + i / 8)]).count();
+            assert_eq!(black == 8, mesh, "{p:?} at {yaw} {pitch}: {black}");
         }
     }
 
