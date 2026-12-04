@@ -183,11 +183,13 @@ fn unstop(m: &Model, sets: &[FanSet], drives: &mut BTreeMap<String, Drive>) {
 /// It warms up from a cold PC, and a fan that has started keeps turning: the control loop's run time and stop
 /// hysteresis do the same. Otherwise every stopping fan would look like hunting, as starting it cools its sensor.
 pub fn settle(m: &Model, drives: &BTreeMap<String, Drive>, p_cpu: f32, p_gpu: f32) -> Option<(f32, f32, Vec<f32>)> {
-    // Damped by half: a loop gain above 1 still settles, and a fixed point is the same either way.
+    // Damped by half: a loop gain up to 3 still settles, and a fixed point is the same either way. Steep curves at low
+    // speeds have more, so then in smaller steps. The control loop's are smaller still: 1 s against coolers of 20 s or more.
     let room = m.thermal.room;
     let mut t = (room, room);
     let mut on = vec![false; m.fans.len()];
-    for _ in 0..500 {
+    for k in 0..500 {
+        let step = if k < 100 { 0.5 } else { 0.1 };
         let mut pcts = Vec::with_capacity(m.fans.len());
         for (f, on) in m.fans.iter().zip(&mut on) {
             let own = |d: &Drive| match d {
@@ -211,7 +213,7 @@ pub fn settle(m: &Model, drives: &BTreeMap<String, Drive>, p_cpu: f32, p_gpu: f3
         if (nc - t.0).abs().max((ng - t.1).abs()) < 0.2 {
             return Some((nc, ng, pcts));
         }
-        t = (t.0 + (nc - t.0) / 2.0, t.1 + (ng - t.1) / 2.0);
+        t = (t.0 + (nc - t.0) * step, t.1 + (ng - t.1) * step);
     }
     None
 }

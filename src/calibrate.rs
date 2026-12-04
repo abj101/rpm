@@ -7,7 +7,7 @@ use crate::{
     hw::{Fan, Hw, Mode, Res, Snapshot, sim::Sim},
     limits,
     load::Load,
-    model::{self, FanModel, Model, NoiseLaw, Run, Thermal},
+    model::{self, FanModel, Model, NoiseLaw, Run, Sample, Thermal},
     optimize,
 };
 use std::{
@@ -88,7 +88,7 @@ pub enum Stop {
     Failed(String),
 }
 
-/// Runs the whole sequence, about 18 minutes. `progress` returns false to stop. Whatever happens, also on a panic,
+/// Runs the whole sequence, about 20 minutes. `progress` returns false to stop. Whatever happens, also on a panic,
 /// the load is off and every fan is back with the firmware when this returns.
 /// A panic inside `progress` (or anywhere else) is turned into `Stop::Failed` after the fans are released.
 pub fn run(
@@ -292,7 +292,7 @@ const RELEASE_TRIES: u32 = 20;
 /// Until the fans have reached the speeds of a cooling run. Its temperatures count from here.
 const RAMP_S: f32 = 12.0;
 /// Length of the steps in seconds, for the progress bar: everything but the noise sweep, and the sweep per group.
-const FIXED_S: f32 = 650.0;
+const FIXED_S: f32 = 790.0;
 const GROUP_S: f32 = 60.0;
 /// This far below the limits that abort, a cooling run stops early and is repeated with less heat or more air.
 const HOT_MARGIN_C: f32 = 3.0;
@@ -310,6 +310,15 @@ const AUDIBLE_DB: f32 = 1.0;
 /// Length of a cooling run after the ramp. The first one starts cold and needs longer.
 const RUN_S: f32 = 36.0;
 const FIRST_RUN_S: f32 = 60.0;
+/// Length of the check of the new curves. From a shorter one the settled temperature cannot be told to 1 °C.
+const CHECK_S: f32 = 180.0;
+/// The settled temperatures may be this far from the last ones of the check, in °C. More is a bad fit.
+const CHECK_REACH_C: f32 = 5.0;
+/// The check listens this long with the load on, and again this long after it stopped, at the same fan speeds.
+const CHECK_LISTEN_S: f32 = 2.0 * LISTEN_S;
+const LOAD_OFF_S: f32 = 5.0;
+/// The PC must be this much louder with the load on before the report blames something other than the fans.
+const LOAD_NOISE_DB: f32 = 2.0;
 /// Room level used without a microphone (a guess on the same scale as the fans).
 const NO_MIC_ROOM_DB: f32 = 30.0;
 /// Fallback watts when the PC does not report them, as the plan says.
@@ -375,6 +384,8 @@ struct Cal<'a, 'b> {
     idle: ([f32; 2], f32),
     /// CPU and GPU temperatures of each finished cooling run, `[seconds, celsius]`.
     logs: [Vec<Vec<[f32; 2]>>; 2],
+    /// Everything that happened in the last run.
+    line: Vec<Sample>,
     /// Set by a temperature or sensor limit. Such a run cools down before the fans are released.
     limit_abort: bool,
 }
@@ -411,6 +422,7 @@ impl<'a, 'b> Cal<'a, 'b> {
             total: FIXED_S + 6.0 * GROUP_S,
             idle: ([0.0; 2], 0.0),
             logs: [vec![], vec![]],
+            line: vec![],
             limit_abort: false,
         }
     }
@@ -1013,6 +1025,7 @@ impl Cal<'_, '_> {
         let mut log = [vec![], vec![]];
         let mut watts = ([0.0f32; 2], 0.0f32);
         let mut speeds = (vec![0.0f32; units.len()], 0.0f32);
+        self.line.clear();
         while self.now - t0 < secs - 1e-3 {
             self.tick()?;
             let t = self.now - t0;
@@ -1034,11 +1047,15 @@ impl Cal<'_, '_> {
             if let Some((c, g)) = self.snap.cpu_watts.zip(self.snap.gpu_watts) {
                 watts = ([watts.0[0] + c, watts.0[1] + g], watts.1 + 1.0);
             }
+            let now: Vec<f32> =
+                units.iter().map(|u| rpm_of(&self.snap, &u.id).unwrap_or(0.0) / u.max_rpm.max(1.0)).collect();
             if t >= secs - 20.0 {
                 speeds.1 += 1.0;
-                for (s, u) in speeds.0.iter_mut().zip(units) {
-                    *s += rpm_of(&self.snap, &u.id).unwrap_or(0.0) / u.max_rpm.max(1.0);
-                }
+                speeds.0.iter_mut().zip(&now).for_each(|(s, n)| *s += n);
+            }
+            if let [Some(c), Some(g)] = temps {
+                let w = self.snap.cpu_watts.zip(self.snap.gpu_watts).map_or(FALLBACK_W, |(c, g)| [c, g]);
+                self.line.push(Sample { t, watts: w, speeds: now, temps: [c, g] });
             }
         }
         if log[0].iter().all(|p| p[1] == log[0][0][1]) {
@@ -1207,8 +1224,37 @@ fn heat_of(runs: &[Run], idle: [f32; 2], limit: [f32; 2]) -> optimize::Heat {
     optimize::Heat { cpu: [idle[0], top(|r| r.p_cpu, 0)], gpu: [idle[1], top(|r| r.p_gpu, 1)], limit }
 }
 
+/// Where the temperatures of the check are heading, from the check alone. Fitting it together with the cooling runs does
+/// not work, as they outvote it, and neither does one exponential: both were up to 2 °C off in real recordings, this
+/// 0.5 °C (docs/CALIBRATION-V2.md).
+fn heading(line: &[Sample], run: &Run, roles: &[Role]) -> Result<[f32; 2], String> {
+    // The load and its readings need a moment to start.
+    let line: Vec<Sample> = line.iter().filter(|s| s.t >= 3.0).cloned().collect();
+    let tail = &line[line.len().saturating_sub((20.0 / TICK_S) as usize)..];
+    let last = [0, 1].map(|i| tail.iter().map(|s| s.temps[i]).sum::<f32>() / tail.len().max(1) as f32);
+    let (th, _) = Thermal::fit_line(std::slice::from_ref(&line), roles, None)?;
+    let (c, g) = th.temps(run.p_cpu, run.p_gpu, &run.speeds);
+    let near = |v: f32, i: usize| v.clamp(last[i] - CHECK_REACH_C, last[i] + CHECK_REACH_C);
+    Ok([near(c, 0), near(g, 1)])
+}
+
+/// What the check heard, all in dB above the quiet room: with the load on, with it off at the same fan speeds, and what
+/// the model expects of the fans. It tells noise of the graphics card or power supply from a wrong fan forecast.
+fn noise_notes(on: f32, off: f32, model: f32) -> Vec<String> {
+    let mut notes = vec![format!(
+        "Balanced at full load: {on:+.1} dB over the quiet room, {off:+.1} dB with the load off at the same fan speeds, {model:+.1} dB expected."
+    )];
+    if on - off >= LOAD_NOISE_DB {
+        notes.push(
+            "Something other than the fans got louder under load, probably the graphics card or the power supply. No fan curve can remove that."
+                .into(),
+        );
+    }
+    notes
+}
+
 /// Runs Balanced at the speeds where it settles under full load. Returns them in percent and the measured noise in dB
-/// above the room, and adds the run.
+/// above the room, with the load on and off, and adds the run.
 fn run_balanced(
     c: &mut Cal,
     m: &Model,
@@ -1217,7 +1263,7 @@ fn run_balanced(
     heat: optimize::Heat,
     runs: &mut Vec<Run>,
     room: Option<f32>,
-) -> R<(Vec<f32>, Option<f32>)> {
+) -> R<(Vec<f32>, Option<[f32; 2]>)> {
     let p = cfg.profiles.iter().find(|p| p.name == "Balanced");
     let p = p.or_else(|| cfg.profiles.iter().find(|p| p.name == cfg.active)).unwrap_or(&cfg.profiles[0]);
     let (_, _, pcts) = optimize::settle(m, &p.fans, heat.cpu[1], heat.gpu[1])
@@ -1227,15 +1273,21 @@ fn run_balanced(
         c.hold(u, pct, pct > 0.0)?;
     }
     c.start_load()?;
-    let run =
-        c.watch(units, &pcts, 48.0 + RAMP_S)?.ok_or(Stop::Failed("the new curves let the PC get too hot".into()))?;
-    let noise = match room {
-        Some(room) => c.record(LISTEN_S)?.map(|s| dsp::Spectrum::of(&s).level() - room),
-        None => None,
-    };
+    let mut run =
+        c.watch(units, &pcts, CHECK_S)?.ok_or(Stop::Failed("the new curves let the PC get too hot".into()))?;
+    let on = if room.is_some() { c.record(CHECK_LISTEN_S)? } else { None };
     c.set_load(0.0, false)?;
+    let off = if on.is_some() {
+        c.say(5, "Listening to the same fans without load");
+        c.wait(LOAD_OFF_S)?;
+        c.record(CHECK_LISTEN_S)?
+    } else {
+        None
+    };
+    let noise = room.zip(on).zip(off).map(|((room, on), off)| [on, off].map(|s| dsp::Spectrum::of(&s).level() - room));
+    let roles: Vec<Role> = units.iter().map(|u| u.role).collect();
+    [run.cpu, run.gpu] = heading(&c.line, &run, &roles).map_err(|e| Stop::Failed(format!("check run: {e}")))?;
     runs.push(run);
-    c.settled(runs)?;
     Ok((pcts, noise))
 }
 
@@ -1269,12 +1321,16 @@ fn solve_and_check(
                 c.note("The PC did not warm up as expected even after a correction. Watch the temperatures at first.");
             }
             // The check is a measurement too, right where the PC will run, so the final curves use it as well.
+            // Eight other runs outvote it, so what is still missing there is added.
             model.thermal = fit(&runs)?.0;
+            let r = &runs[runs.len() - 1];
+            let (pc, pg) = model.thermal.temps(r.p_cpu, r.p_gpu, &r.speeds);
+            model.thermal.correct([r.p_cpu, r.p_gpu], [r.cpu - pc, r.gpu - pg]);
             let out = with_solutions(&model, cfg, heat, units)?;
             break (out, check, pcts, heat, noise);
         }
         tries += 1;
-        c.total += 60.0;
+        c.total += CHECK_S;
         model.thermal = fit(&runs)?.0;
     };
     // The first cooling run had every fan at 100%.
@@ -1287,8 +1343,10 @@ fn solve_and_check(
         let db = room.map_or(String::new(), |r| format!(", {:+.0} dB", model.level(&pcts) - r));
         c.note(format!("{}: CPU {cpu:.0}°, GPU {gpu:.0}°{db}.", p.name));
     }
-    if let Some(db) = noise {
-        c.note(format!("Balanced was measured at {db:+.0} dB over the quiet room."));
+    if let Some(([on, off], room)) = noise.zip(room) {
+        for n in noise_notes(on, off, model.level(&pcts) - room) {
+            c.note(n);
+        }
     }
     let speed = |f: &FanModel, pct: f32| f.rpm(pct) / f.max_rpm();
     let at: Vec<f32> = model.fans.iter().zip(&pcts).map(|(f, &p)| speed(f, p)).collect();
@@ -1451,6 +1509,7 @@ mod tests {
         watts: Option<(f32, f32)>,
         load_on: bool,
         fade: bool,
+        whine: f32,
         no_mic: bool,
         /// So many calls of `release` fail first.
         bad_releases: u32,
@@ -1471,6 +1530,7 @@ mod tests {
                 watts: None,
                 load_on: false,
                 fade: false,
+                whine: 0.0,
                 no_mic: false,
                 bad_releases: 0,
             }
@@ -1509,7 +1569,7 @@ mod tests {
             self.rig.listen(seconds)
         }
         fn heard(&mut self) -> Option<Res<Vec<f32>>> {
-            let fade = self.fade;
+            let (fade, whine, load_on) = (self.fade, self.whine, self.load_on);
             self.rig.heard().map(|r| {
                 r.map(|mut v| {
                     // Noise suppression: the steady sound fades by 6 dB over the recording.
@@ -1517,6 +1577,12 @@ mod tests {
                         let n = v.len() as f32;
                         for (i, x) in v.iter_mut().enumerate() {
                             *x *= 1.0 - 0.5 * i as f32 / n;
+                        }
+                    }
+                    // Coil whine: 3 kHz, only under load.
+                    if load_on {
+                        for (i, x) in v.iter_mut().enumerate() {
+                            *x += whine * (i as f32 * 3000.0 / dsp::RATE * std::f32::consts::TAU).sin();
                         }
                     }
                     v
@@ -1629,7 +1695,7 @@ mod tests {
             let rep = res.unwrap_or_else(|e| panic!("seed {seed}: {e:?}"));
             assert!(mono, "progress went back");
             assert_eq!(bad_extend, 0);
-            assert!(total < 18.5 * 60.0, "seed {seed}: {total} s of simulated time");
+            assert!(total < 20.5 * 60.0, "seed {seed}: {total} s of simulated time");
             for p in &rep.config.profiles {
                 for f in &rep.model.fans {
                     assert!(p.fans.contains_key(&f.id), "{}: no drive for {}", p.name, f.id);
@@ -1666,12 +1732,13 @@ mod tests {
             let worst = errs.iter().copied().fold(0.0, f32::max);
             assert!(mae < 2.0, "seed {seed}: mean error {mae} C");
 
-            // Balanced at full load: the true temperatures stay below the ceilings plus 2 C.
+            // Balanced at full load: the forecast is right where the PC will run, and the ceilings hold plus 2 C.
             let bal = rep.config.profiles.iter().find(|p| p.name == "Balanced").unwrap();
             let (pc, pg, pcts) = optimize::settle(&rep.model, &bal.fans, 75.0, 105.0).unwrap();
             let frac: Vec<f32> = rep.model.fans.iter().zip(&pcts).map(|(f, &p)| f.rpm(p) / f.max_rpm()).collect();
             let (tc, tg) = sim.truth(75.0, 105.0, &sim_rpm(&rep.model, &frac, &ids));
             assert!(tc <= 82.0 && tg <= 74.0, "seed {seed}: balanced reaches {tc} / {tg} C");
+            assert!((pc - tc).abs() < 1.5 && (pg - tg).abs() < 1.5, "seed {seed}: {pc} / {pg}, really {tc} / {tg}");
             // Balanced is as good as silent when the PC idles.
             let (_, _, pcts) = optimize::settle(&rep.model, &bal.fans, 30.0, 10.0).unwrap();
             let rpm: Vec<f32> = rep.model.fans.iter().zip(&pcts).map(|(f, &p)| f.rpm(p)).collect();
@@ -1682,6 +1749,19 @@ mod tests {
                  Balanced full load predicted {pc:.1}/{pg:.1} C, true {tc:.1}/{tg:.1} C, notes {:?}",
                 total, rep.notes
             );
+        }
+    }
+
+    #[test]
+    fn noise_that_comes_with_the_load_is_not_blamed_on_the_fans() {
+        for whine in [0.0, 0.1] {
+            let mut sim = Sim::new(1);
+            let mut spy = Spy::new(&mut sim);
+            spy.whine = whine;
+            let rep = run(&mut spy, &Config::default(), &mut |_: &Progress, _: &Snapshot| true).unwrap();
+            println!("{:?}", rep.notes);
+            assert!(rep.notes.iter().any(|n| n.contains("with the load off")), "{:?}", rep.notes);
+            assert_eq!(rep.notes.iter().any(|n| n.contains("other than the fans")), whine > 0.0, "{:?}", rep.notes);
         }
     }
 

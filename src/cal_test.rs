@@ -50,7 +50,7 @@ pub fn run(dir: &str) -> i32 {
 }
 
 /// Ends a running rpm, fans first, and takes its place.
-fn take_over() -> Result<HANDLE, String> {
+pub fn take_over() -> Result<HANDLE, String> {
     if !shell::elevated() {
         return Err("needs administrator rights".into());
     }
@@ -150,7 +150,7 @@ fn write(dir: &Path, r: &Report) -> Result<(), String> {
     fs::write(dir.join("report.txt"), text).map_err(|e| e.to_string())
 }
 
-fn line(s: &Snapshot) -> String {
+pub fn line(s: &Snapshot) -> String {
     let n = |v: Option<f32>| v.map_or("-".into(), |v| format!("{v:.0}"));
     let temps = s.temps.iter().map(|t| format!("{}={}", t.id, n(t.celsius)));
     let fans = s.fans.iter().map(|f| format!("{}={}rpm/{}%/{:?}", f.id, n(f.rpm), n(f.duty), f.mode));

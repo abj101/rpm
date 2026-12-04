@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod ab_test;
 mod app;
 mod audio;
 mod cal_test;
@@ -45,6 +46,10 @@ fn main() {
         ["--gpu-hold"] => std::process::exit(gpu_test::hold()),
         ["--gpu-restore", dir] => std::process::exit(gpu_test::restore_only(dir)),
         ["--calibrate", dir] => std::process::exit(cal_test::run(dir)),
+        ["--ab-make", base, dir] => std::process::exit(ab_test::make(base, dir)),
+        ["--ab", dir] => std::process::exit(ab_test::run(dir, "Balanced", false)),
+        ["--ab", dir, "sim"] => std::process::exit(ab_test::run(dir, "Balanced", true)),
+        ["--ab", dir, profile] => std::process::exit(ab_test::run(dir, profile, false)),
         ["--watchdog", pid] => std::process::exit(watchdog::run(pid)),
         ["--watchdog-test", dir] => std::process::exit(watchdog_test::run(dir)),
         ["--watchdog-victim", how] => std::process::exit(watchdog_test::victim(how)),
