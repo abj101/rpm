@@ -1,7 +1,7 @@
 //! The control thread: owns the hardware, runs `Control` every second, follows the running programs.
 
 use crate::{
-    calibrate::{self, LiveRig, Progress, Report, Rig, SimRig, Stop},
+    calibrate::{self, Found, LiveRig, Next, Progress, Report, Rig, SimRig, Stop},
     config::Config,
     control::{Control, Status},
     hw::{Hw, Real, sim::Sim},
@@ -32,6 +32,9 @@ enum Cmd {
     Calibrate(Option<String>),
     StopCalibration,
     DismissCalibration,
+    Check,
+    /// One fan at full speed, for this many seconds after the last change.
+    Spin(String, f32),
 }
 
 /// What the window and the tray show.
@@ -44,12 +47,27 @@ pub struct Shared {
     pub idle: bool,
     /// `None` when no calibration was started, or its result was dealt with.
     pub calibration: Option<Calibration>,
+    /// The fan check and the spin. `None` when none was started, or its result was dismissed.
+    pub setup: Option<Setup>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Calibration {
     Running(Progress),
     Done(Arc<Report>),
+    /// Why it stopped, for the user.
+    Failed(String),
+}
+
+#[allow(dead_code)] // until the window uses it
+#[derive(Clone, Debug)]
+pub enum Setup {
+    Checking(Progress),
+    Found(Arc<Vec<Found>>),
+    Spinning {
+        fan: String,
+        left: f32,
+    },
     /// Why it stopped, for the user.
     Failed(String),
 }
@@ -93,12 +111,25 @@ impl App {
         self.send(Cmd::Calibrate(mic));
     }
 
+    /// Also ends a fan check or a spin.
     pub fn stop_calibration(&self) {
         self.send(Cmd::StopCalibration);
     }
 
     pub fn dismiss_calibration(&self) {
         self.send(Cmd::DismissCalibration);
+    }
+
+    /// Finds the fans. The result comes as `Setup::Found`.
+    #[allow(dead_code)] // until the window uses it
+    pub fn check_fans(&self) {
+        self.send(Cmd::Check);
+    }
+
+    /// Runs `fan` at full speed and the others quietly. See `calibrate::spin`.
+    #[allow(dead_code)] // until the window uses it
+    pub fn spin(&self, fan: &str, seconds: f32) {
+        self.send(Cmd::Spin(fan.into(), seconds));
     }
 
     pub fn shared(&self) -> Shared {
@@ -144,7 +175,7 @@ fn run(mut cfg: Config, mut model: Option<Model>, note: Option<PathBuf>, rx: &Re
     let mut active = cfg.active.clone();
     let mut control = Control::new(&cfg, model.as_ref());
     let (mut paused, mut rival) = (false, None);
-    let mut calibration = None;
+    let (mut calibration, mut setup) = (None, None);
     let (mut last, mut next) = (Instant::now(), Instant::now());
     for n in 0u32.. {
         // Commands first, then one tick when it is due.
@@ -169,22 +200,79 @@ fn run(mut cfg: Config, mut model: Option<Model>, note: Option<PathBuf>, rx: &Re
                     }
                 }
                 Ok(Cmd::Resume | Cmd::StopCalibration) => {}
-                Ok(Cmd::DismissCalibration) => calibration = None,
+                Ok(Cmd::DismissCalibration) => {
+                    calibration = None;
+                    setup = None;
+                }
                 Ok(Cmd::Calibrate(mic)) => {
                     give_back(&mut control, &mut pc);
-                    let c = calibrate(&cfg, &mut pc, mic, rx, out);
-                    calibration = c.result;
-                    match c.interrupted {
-                        Some(Cmd::Pause(done)) => {
-                            paused = true;
-                            let _ = done.send(());
-                        }
-                        Some(Cmd::Configure(c, m)) => {
-                            (cfg, model) = (*c, m.map(|m| *m));
-                            control.configure(&with_active(&cfg, &active), model.as_ref());
-                        }
-                        _ => {}
-                    }
+                    let j = job(&mut pc, mic, false, rx, out, |rig, w| {
+                        calibrate::run(rig, &cfg, &mut |p, snap| {
+                            let (p, snap) = (p.clone(), snap.clone());
+                            matches!(
+                                w.tick(false, |s| {
+                                    s.status.snapshot = snap;
+                                    s.calibration = Some(Calibration::Running(p));
+                                }),
+                                Next::Go
+                            )
+                        })
+                    });
+                    let (outcome, interrupted) = j.outcome();
+                    calibration = match outcome {
+                        Ok(r) => r.map(|r| Calibration::Done(Arc::new(r))),
+                        Err(e) => Some(Calibration::Failed(e)),
+                    };
+                    apply_interrupted(interrupted, &mut paused, &mut cfg, &mut model, &mut control, &active);
+                    (last, next) = (Instant::now(), Instant::now());
+                }
+                Ok(Cmd::Check) => {
+                    give_back(&mut control, &mut pc);
+                    let j = job(&mut pc, None, false, rx, out, |rig, w| {
+                        calibrate::check(rig, &cfg, &mut |p, snap| {
+                            let (p, snap) = (p.clone(), snap.clone());
+                            matches!(
+                                w.tick(false, |s| {
+                                    s.status.snapshot = snap;
+                                    s.setup = Some(Setup::Checking(p));
+                                }),
+                                Next::Go
+                            )
+                        })
+                    });
+                    let (outcome, interrupted) = j.outcome();
+                    setup = match outcome {
+                        Ok(found) => found.map(|f| Setup::Found(Arc::new(f))),
+                        Err(e) => Some(Setup::Failed(e)),
+                    };
+                    apply_interrupted(interrupted, &mut paused, &mut cfg, &mut model, &mut control, &active);
+                    (last, next) = (Instant::now(), Instant::now());
+                }
+                Ok(Cmd::Spin(fan, seconds)) => {
+                    give_back(&mut control, &mut pc);
+                    // However the spin ends, the window goes back to the check's result it had before.
+                    let before = setup.clone();
+                    let mut shown = fan.clone();
+                    let j = job(&mut pc, None, true, rx, out, |rig, w| {
+                        calibrate::spin(rig, &cfg, &fan, seconds, &mut |left, snap| {
+                            let answer = w.tick(true, |s| {
+                                s.status.snapshot = snap.clone();
+                                s.setup = Some(Setup::Spinning { fan: shown.clone(), left });
+                            });
+                            if let Next::To(id) = &answer
+                                && snap.fans.iter().any(|f| f.id == *id)
+                            {
+                                shown = id.clone();
+                            }
+                            answer
+                        })
+                    });
+                    let (outcome, interrupted) = j.outcome();
+                    setup = match outcome {
+                        Ok(_) => before,
+                        Err(e) => Some(Setup::Failed(e)),
+                    };
+                    apply_interrupted(interrupted, &mut paused, &mut cfg, &mut model, &mut control, &active);
                     (last, next) = (Instant::now(), Instant::now());
                 }
                 Err(RecvTimeoutError::Timeout) => break,
@@ -224,65 +312,118 @@ fn run(mut cfg: Config, mut model: Option<Model>, note: Option<PathBuf>, rx: &Re
         if let Some(r) = &rival {
             status.alerts.push(format!("{r} is running, so rpm only watches."));
         }
-        *lock(out) = Shared { status, profile: active.clone(), idle, calibration: calibration.clone() };
+        *lock(out) =
+            Shared { status, profile: active.clone(), idle, calibration: calibration.clone(), setup: setup.clone() };
     }
 }
 
-struct Calibrated {
-    /// `None` if the user stopped it.
-    result: Option<Calibration>,
-    /// What else came in and stopped it. Still to be done.
+/// What a job left behind: its result, and what else came in and ended it.
+struct Job<T> {
+    result: Result<T, Stop>,
+    /// A rival fan program started.
+    rival: Option<String>,
     interrupted: Option<Cmd>,
 }
 
-/// The whole calibration. It has the fans for itself, so the control loop waits until it is over.
-fn calibrate(cfg: &Config, pc: &mut Pc, mic: Option<String>, rx: &Receiver<Cmd>, out: &Mutex<Shared>) -> Calibrated {
+impl<T> Job<T> {
+    /// `Ok(None)`: the user stopped it. Otherwise the result, or why it did not finish. Also the command that ended it.
+    fn outcome(self) -> (Result<Option<T>, String>, Option<Cmd>) {
+        let r = match (self.result, self.rival) {
+            (Ok(t), _) => Ok(Some(t)),
+            (Err(Stop::Failed(e)), _) => Err(e),
+            (_, Some(app)) => Err(format!("{app} is running. Close it and try again.")),
+            (Err(Stop::User), None) if matches!(self.interrupted, Some(Cmd::Pause(_))) => {
+                Err("The PC went to sleep or rpm was paused.".into())
+            }
+            (Err(Stop::User), None) => Ok(None),
+        };
+        (r, self.interrupted)
+    }
+}
+
+/// What a job watches twice a second: rival programs and the commands that come in while it runs.
+struct Watch<'a> {
+    rx: &'a Receiver<Cmd>,
+    out: &'a Mutex<Shared>,
+    /// Real hardware, where rival programs matter.
+    real: bool,
+    n: u32,
+    rival: Option<String>,
+    /// A pause or a new configuration. Done after the job ends.
+    interrupted: Option<Cmd>,
+}
+
+impl Watch<'_> {
+    /// Called with what the job shows now. `Go` carries on. `To` only for a spin, when a `Spin` command came in.
+    fn tick(&mut self, spin: bool, show: impl FnOnce(&mut Shared)) -> Next {
+        show(&mut lock(self.out));
+        self.n += 1;
+        if self.real && self.n % (2 * PROCESSES) == 1 {
+            self.rival = shell::processes().ok().and_then(|p| shell::rival(&p));
+        }
+        let next = match self.rx.try_recv() {
+            Ok(Cmd::Spin(fan, _)) if spin => Next::To(fan),
+            Ok(Cmd::Resume | Cmd::DismissCalibration | Cmd::Calibrate(_) | Cmd::Check | Cmd::Spin(..))
+            | Err(TryRecvError::Empty) => Next::Go,
+            Ok(Cmd::StopCalibration) | Err(TryRecvError::Disconnected) => Next::Stop,
+            Ok(c) => {
+                self.interrupted = Some(c);
+                Next::Stop
+            }
+        };
+        if self.rival.is_some() { Next::Stop } else { next }
+    }
+}
+
+/// Runs `work` with the fans for itself. Calibration, the check and the spin all go through here, so they give the
+/// fans back and keep the PC awake in the same way. `real_time` is for the simulated PC only.
+fn job<T>(
+    pc: &mut Pc,
+    mic: Option<String>,
+    real_time: bool,
+    rx: &Receiver<Cmd>,
+    out: &Mutex<Shared>,
+    work: impl FnOnce(&mut dyn Rig, &mut Watch<'_>) -> Result<T, Stop>,
+) -> Job<T> {
+    let mut w = Watch { rx, out, real: matches!(pc, Pc::Real(_)), n: 0, rival: None, interrupted: None };
     let (mut live, mut sim);
-    let real = matches!(pc, Pc::Real(_));
     let rig: &mut dyn Rig = match pc {
         Pc::Real(r) => {
             live = LiveRig::new(&mut **r, mic);
             &mut live
         }
         Pc::Sim(s) => {
-            sim = SimRig::new(s, false);
+            sim = SimRig::new(s, real_time);
             &mut sim
         }
     };
-    let (mut interrupted, mut rival) = (None, None);
-    let mut n = 0;
     // Nobody touches the mouse for half an hour, and the PC must not fall asleep.
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
-    let result = calibrate::run(rig, cfg, &mut |p, snapshot| {
-        {
-            let mut s = lock(out);
-            s.status.snapshot = snapshot.clone();
-            s.calibration = Some(Calibration::Running(p.clone()));
-        }
-        n += 1;
-        if real && n % (2 * PROCESSES) == 1 {
-            rival = shell::processes().ok().and_then(|p| shell::rival(&p));
-        }
-        match rx.try_recv() {
-            Ok(Cmd::Resume | Cmd::DismissCalibration | Cmd::Calibrate(_)) | Err(TryRecvError::Empty) => rival.is_none(),
-            Ok(Cmd::StopCalibration) | Err(TryRecvError::Disconnected) => false,
-            Ok(c) => {
-                interrupted = Some(c);
-                false
-            }
-        }
-    });
+    let result = work(rig, &mut w);
     unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
-    let result = match (result, rival) {
-        (Ok(r), _) => Some(Calibration::Done(Arc::new(r))),
-        (Err(Stop::Failed(e)), _) => Some(Calibration::Failed(e)),
-        (_, Some(app)) => Some(Calibration::Failed(format!("{app} is running. Close it and try again."))),
-        (Err(Stop::User), None) if matches!(interrupted, Some(Cmd::Pause(_))) => {
-            Some(Calibration::Failed("The PC went to sleep or rpm was paused.".into()))
+    Job { result, rival: w.rival, interrupted: w.interrupted }
+}
+
+/// A pause or a new configuration that ended a job is done now, as if it had come in while idle.
+fn apply_interrupted(
+    interrupted: Option<Cmd>,
+    paused: &mut bool,
+    cfg: &mut Config,
+    model: &mut Option<Model>,
+    control: &mut Control,
+    active: &str,
+) {
+    match interrupted {
+        Some(Cmd::Pause(done)) => {
+            *paused = true;
+            let _ = done.send(());
         }
-        (Err(Stop::User), None) => None,
-    };
-    Calibrated { result, interrupted }
+        Some(Cmd::Configure(c, m)) => {
+            (*cfg, *model) = (*c, m.map(|m| *m));
+            control.configure(&with_active(cfg, active), model.as_ref());
+        }
+        _ => {}
+    }
 }
 
 fn hw(pc: &mut Pc) -> &mut dyn Hw {
@@ -346,6 +487,60 @@ mod tests {
         app.configure(&r.config, Some(&r.model));
         app.dismiss_calibration();
         wait("control", &|s| s.calibration.is_none() && s.status.snapshot.fans.iter().any(|f| f.duty.is_some()));
+    }
+
+    /// Waits, for at most a minute, until the window shows what `ok` wants.
+    fn until(app: &App, what: &str, ok: impl Fn(&Shared) -> bool) {
+        let t = Instant::now();
+        while !ok(&app.shared()) {
+            assert!(t.elapsed() < Duration::from_secs(60), "no {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn finds_and_spins_fans_and_a_pause_gives_them_back() {
+        use crate::hw::Mode;
+        let app = App::start(Config::default(), None, None);
+        app.check_fans();
+        until(&app, "the fans", |s| matches!(s.setup, Some(Setup::Found(_))));
+        let Some(Setup::Found(found)) = app.shared().setup else { unreachable!() };
+        let ids: Vec<&str> = found.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["nvml0/0", "ite/0", "ite/1", "ite/2", "ite/3", "ite/4"]);
+
+        app.spin("ite/3", 60.0);
+        until(&app, "the spin", |s| matches!(&s.setup, Some(Setup::Spinning { fan, .. }) if fan == "ite/3"));
+        // A second spin moves on to the other fan, without a new check.
+        app.spin("ite/1", 60.0);
+        until(&app, "the move", |s| matches!(&s.setup, Some(Setup::Spinning { fan, .. }) if fan == "ite/1"));
+        app.stop_calibration();
+        until(&app, "the result again", |s| matches!(s.setup, Some(Setup::Found(_))));
+        app.dismiss_calibration();
+        until(&app, "nothing", |s| s.setup.is_none());
+
+        // A pause during a spin gives the fans back within 3 s, and the pause stays in force.
+        app.check_fans();
+        until(&app, "the fans again", |s| matches!(s.setup, Some(Setup::Found(_))));
+        app.spin("ite/3", 60.0);
+        until(&app, "the spin", |s| matches!(s.setup, Some(Setup::Spinning { .. })));
+        let t = Instant::now();
+        app.pause();
+        assert!(t.elapsed() < Duration::from_secs(3), "pause took {:?}", t.elapsed());
+        until(&app, "idle", |s| s.idle);
+        let s = app.shared();
+        assert!(s.status.snapshot.fans.iter().all(|f| f.mode == Mode::Firmware), "{:?}", s.status.snapshot.fans);
+        assert!(!matches!(s.setup, Some(Setup::Spinning { .. })));
+
+        // A check still works while paused.
+        app.check_fans();
+        until(&app, "a check while paused", |s| matches!(s.setup, Some(Setup::Found(_))));
+        assert!(app.shared().idle);
+        app.resume();
+        app.dismiss_calibration();
+
+        // And a calibration afterwards still works.
+        app.calibrate(None);
+        until(&app, "the report", |s| matches!(s.calibration, Some(Calibration::Done(_))));
     }
 
     #[test]
