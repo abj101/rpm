@@ -281,7 +281,7 @@ impl Scene {
         // Floor shadow, the back of the tray, and the bottom of the case, which shows from above.
         if self.pitch > 0.0 {
             self.quad(
-                [-l - 25.0, -h - 18.0, -w - 25.0],
+                [-l - 25.0, -h - 15.0, -w - 25.0],
                 [2.0 * l + 50.0, 0.0, 0.0],
                 [0.0, 0.0, 2.0 * w + 50.0],
                 0,
@@ -292,7 +292,7 @@ impl Scene {
         // The feet go first and stay below the bottom, which then covers them from above.
         for x in [-l + 22.0, l - 54.0] {
             for z in [-w + 20.0, w - 20.0] {
-                self.pill([x, -h - 9.0, z], 32.0, 8.0);
+                self.foot([x, -h - 1.0, z]);
             }
         }
         if self.pitch > 0.0 {
@@ -548,19 +548,27 @@ impl Scene {
         }
     }
 
-    /// A black rod along x with round ends: discs, one beside the other.
-    fn pill(&mut self, at: V3, len: f32, r: f32) {
-        let (r, n) = (r * self.scale, (len * self.scale).ceil().max(1.0) as i32);
-        for i in 0..=n {
-            let [cx, cy, z] = self.pr(add(at, [len, 0.0, 0.0], i as f32 / n as f32));
-            for y in (cy - r).floor() as i32..=(cy + r).ceil() as i32 {
-                for x in (cx - r).floor() as i32..=(cx + r).ceil() as i32 {
-                    let inside = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) <= r;
-                    if inside && self.stage.contains(x, y) {
-                        let at = self.at(x, y);
-                        if z >= self.depth[at] {
-                            self.depth[at] = z;
-                            self.ink[at] = true;
+    /// A black foot, 14 mm high: a pill seen from below, with straight walls. Drawn as points closer than pixels, which
+    /// is enough for something this small that is kept between draws.
+    fn foot(&mut self, at: V3) {
+        const LEN: i32 = 32;
+        const R: i32 = 10;
+        for x in -R..=LEN + R {
+            for z in -R..=R {
+                let end = (x - x.clamp(0, LEN)) as f32;
+                if end.hypot(z as f32) > R as f32 {
+                    continue;
+                }
+                for y in 0..=13 {
+                    let q = self.pr(add(at, [x as f32, -y as f32, z as f32], 1.0));
+                    let (px, py) = (q[0].floor() as i32, q[1].floor() as i32);
+                    if self.stage.contains(px, py) {
+                        let i = self.at(px, py);
+                        self.ink[i] = true;
+                        // From above, the bottom is drawn over it whatever the depths: those of points are too rough.
+                        // From below, nothing is nearer.
+                        if self.pitch <= 0.0 {
+                            self.depth[i] = self.depth[i].max(q[2]);
                         }
                     }
                 }
@@ -1041,6 +1049,25 @@ mod tests {
             })
             .min();
         println!("draw with 12 fans: {best:?}");
+    }
+
+    #[test]
+    fn the_feet_do_not_show_through_the_bottom() {
+        let mut s = Scene::new();
+        let pic = Pic::new(rig(Case::Atx, 0, 1, 0));
+        let [l, h, w] = Case::Atx.dims().map(|v| v / 2.0);
+        for k in 0..60 {
+            view(&mut s, -1.2 + 2.4 * (k % 10) as f32 / 9.0, 0.08 + 0.15 * (k / 10) as f32);
+            draw(&mut s, &mut Canvas::new(512, 472), Rect::new(1, 144, 510, 300), &pic);
+            // Only the bottom, without the case's edges.
+            s.still(&pic.rig);
+            for (x, z) in [(l - 38.0, w - 20.0), (l - 38.0, 20.0 - w), (38.0 - l, w - 20.0), (l - 22.0, w - 20.0)] {
+                let (px, py) = s.on_screen([x, -h, z]);
+                let at = s.at(px, py);
+                let floor = (s.depth[at] - s.pr([x, -h, z])[2]).abs() < 40.0;
+                assert!(!floor || !s.ink[at], "{:?}: {x} {z}", s.angles());
+            }
+        }
     }
 
     /// Pictures to look at, as draw.rs does: `target/rig-*.bmp`, then convert them to PNG and look.
