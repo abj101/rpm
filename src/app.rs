@@ -408,7 +408,7 @@ fn job<T>(
 
 /// What may be a pump is never slowed down like a case fan.
 fn mark_pumps(cfg: &mut Config, found: &[Found]) {
-    for f in cfg.fans.iter_mut().filter(|f| f.role == Role::Case) {
+    for f in cfg.fans.iter_mut().filter(|f| matches!(f.role, Role::Case | Role::Cpu)) {
         if found.iter().any(|x| x.pump && x.id == f.id) {
             f.role = Role::Unknown;
         }
@@ -501,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pump_found_by_the_check_is_not_a_case_fan() {
+    fn a_pump_found_by_the_check_is_never_stopped() {
         use crate::config::FanCfg;
         let fan = |id: &str, role| FanCfg {
             id: id.into(),
@@ -517,7 +517,7 @@ mod tests {
         let found =
             ["a", "c"].map(|id| Found { id: id.into(), name: id.into(), max_rpm: 4800.0, reacts: true, pump: true });
         mark_pumps(&mut cfg, &found);
-        assert_eq!(cfg.fans.iter().map(|f| f.role).collect::<Vec<_>>(), [Role::Unknown, Role::Case, Role::Cpu]);
+        assert_eq!(cfg.fans.iter().map(|f| f.role).collect::<Vec<_>>(), [Role::Unknown, Role::Case, Role::Unknown]);
     }
 
     /// Waits, for at most a minute, until the window shows what `ok` wants.

@@ -11,10 +11,10 @@ const YAW_MAX: f32 = 1.2;
 const PITCH_MAX: f32 = 0.95;
 /// Arrow keys turn by this much.
 const KEY_TURN: f32 = 0.1;
-/// Find it asks for this many seconds (the most that `App::spin` gives), and again when fewer than `FIND_AGAIN_S` are
-/// left. So the fans are given back soon if this window hangs.
-const FIND_S: f32 = 60.0;
-const FIND_AGAIN_S: f32 = 40.0;
+/// Find it and Calibrate ask for this many seconds (the most that `App::spin` gives), and again when fewer than
+/// `SPIN_AGAIN_S` are left. So it goes on for as long as the user wants, but not if this window hangs.
+pub(super) const SPIN_S: f32 = 60.0;
+pub(super) const SPIN_AGAIN_S: f32 = 40.0;
 /// A press that moves further than this many pixels turns the PC. Otherwise it is a click.
 const CLICK_PX: i32 = 3;
 /// A fan at this many rpm pushes air at full strength (`Air::step`).
@@ -437,7 +437,7 @@ impl View {
         }
     }
 
-    /// On until it is clicked again: this fan at full speed, the others turned down.
+    /// On until it is clicked again: this fan at full speed, the others off.
     fn find(&mut self) -> Vec<Action> {
         if self.finding.is_some() {
             return self.stop_find();
@@ -445,7 +445,7 @@ impl View {
         let Some(row) = self.slot_row().filter(|_| self.find_on()) else { return vec![] };
         self.finding = Some(row.key().into());
         self.spin_seen = false;
-        vec![Action::Spin(row.key().into(), FIND_S)]
+        vec![Action::Spin(row.key().into(), SPIN_S)]
     }
 
     /// Ends Find it, if it is on.
@@ -467,7 +467,7 @@ impl View {
         match shown {
             Some(Setup::Spinning { fan, left }) if *fan == key => {
                 self.spin_seen = true;
-                if *left < FIND_AGAIN_S { vec![Action::Spin(key, FIND_S)] } else { vec![] }
+                if *left < SPIN_AGAIN_S { vec![Action::Spin(key, SPIN_S)] } else { vec![] }
             }
             Some(Setup::Failed(e)) => {
                 self.finding = None;
@@ -763,6 +763,6 @@ impl View {
 
     /// The footer line while Find it is on.
     pub(super) fn spin_status(&self) -> Option<String> {
-        self.finding.as_ref().map(|k| format!("{} runs at 100%. The others are turned down.", self.name_of(k)))
+        self.finding.as_ref().map(|k| format!("{} runs at 100%. The others are off.", self.name_of(k)))
     }
 }

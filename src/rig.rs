@@ -10,6 +10,8 @@ pub const SIZES: [u16; 4] = [80, 92, 120, 140];
 pub const COOLER_SIZES: [u16; 3] = [92, 120, 140];
 /// Half the thickness of a fan.
 pub const HALF: f32 = 12.5;
+/// The card goes this far down from `Rig::card_y`: two slots and a bit.
+const CARD_DOWN: f32 = 30.0;
 
 /// Millimetres from the middle of the case: +x is the front, +y the top, +z the open side.
 pub type V3 = [f32; 3];
@@ -184,6 +186,8 @@ pub struct Parts {
     pub board: [V3; 2],
     /// Fins of the CPU cooler.
     pub cooler: [V3; 2],
+    /// M.2, right below the CPU.
+    pub ssd: [V3; 2],
     pub card: Option<[V3; 2]>,
 }
 
@@ -315,21 +319,25 @@ impl Rig {
     }
 
     pub fn parts(&self) -> Parts {
-        let [l, h, w] = self.case.dims().map(|v| v / 2.0);
+        let [l, _, w] = self.case.dims().map(|v| v / 2.0);
+        // Real sizes, as everything here.
         let board = match self.case {
             Case::Itx => [170.0, 170.0],
             Case::Matx => [244.0, 244.0],
             Case::Atx => [244.0, 305.0],
         };
-        let top = h - 14.0;
+        let top = self.board_top();
         let [x, y, z] = self.cpu();
         let half = f32::from(self.cooler.size) / 2.0;
         let gy = self.card_y();
         Parts {
             board: [[-l + 6.0, top - board[1], -w + 4.0], [-l + 6.0 + board[0], top, -w + 10.0]],
             cooler: [[x - 24.0, y - half, z - 58.0], [x + 24.0, y + half, z + 60.0]],
-            card: (self.card_fans > 0)
-                .then(|| [[-l + 14.0, gy - 18.0, -w + 12.0], [-l + 14.0 + self.card_length(), gy + 22.0, -w + 140.0]]),
+            ssd: [[x - 40.0, gy + 26.0, -w + 10.0], [x + 40.0, gy + 48.0, -w + 14.0]],
+            // From the back of the case, where its ports are.
+            card: (self.card_fans > 0).then(|| {
+                [[-l + 1.0, gy - CARD_DOWN, -w + 12.0], [-l + 14.0 + self.card_length(), gy + 20.0, -w + 140.0]]
+            }),
         }
     }
 
@@ -350,7 +358,7 @@ impl Rig {
                     Side::Top => ([along, h - wall, 0.0], [0.0, -1.0, 0.0]),
                     Side::Bottom => ([along, -h + wall, 0.0], [0.0, 1.0, 0.0]),
                     // Next to the ports of the board.
-                    _ => ([-l + wall, h - 112.0, w - 78.0], [1.0, 0.0, 0.0]),
+                    _ => ([-l + wall, self.cpu()[1], w - 78.0], [1.0, 0.0, 0.0]),
                 };
                 let f = slot(i);
                 let blows_out = f.map_or(matches!(side, Side::Top | Side::Rear), |f| f.out);
@@ -382,9 +390,10 @@ impl Rig {
             let each = self.card_length() / f32::from(self.card_fans);
             out.push(Place {
                 slot: Slot::new(Side::Card, i),
-                pos: [-l + 14.0 + each * (f32::from(i) + 0.5), self.card_y() - 20.0, -w + 85.0],
+                // Sunk into the card: the side that takes in air is level with its bottom.
+                pos: [-l + 10.0 + each * (f32::from(i) + 0.5), self.card_y() - CARD_DOWN + HALF - 0.5, -w + 76.0],
                 dir: [0.0, 1.0, 0.0],
-                size: (each - 8.0).min(96.0),
+                size: (each - 4.0).min(104.0),
                 on: true,
                 fan: card.into(),
             });
@@ -392,14 +401,20 @@ impl Rig {
         out
     }
 
-    /// Middle of the cooler.
-    fn cpu(&self) -> V3 {
-        let [l, h, w] = self.case.dims().map(|v| v / 2.0);
-        [-l + 124.0, h - 112.0, -w + 102.0]
+    /// Space above the board, as for a radiator.
+    fn board_top(&self) -> f32 {
+        self.case.dims()[1] / 2.0 - if self.case == Case::Itx { 40.0 } else { 52.0 }
     }
 
-    fn card_y(&self) -> f32 {
-        self.case.dims()[1] / 2.0 - if self.case == Case::Itx { 218.0 } else { 250.0 }
+    /// Middle of the cooler. On every board the CPU is about as far from the top and the rear.
+    fn cpu(&self) -> V3 {
+        let [l, _, w] = self.case.dims().map(|v| v / 2.0);
+        [-l + if self.case == Case::Itx { 98.0 } else { 124.0 }, self.board_top() - 80.0, -w + 102.0]
+    }
+
+    /// Middle of the card's first slot. The first slot of an ATX board is above it.
+    pub fn card_y(&self) -> f32 {
+        self.board_top() - if self.case == Case::Atx { 202.0 } else { 182.0 }
     }
 
     fn card_length(&self) -> f32 {

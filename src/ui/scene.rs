@@ -180,15 +180,10 @@ impl Scene {
         self.stage = Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0));
         self.marks.clear();
 
-        // Scale from the height, as the mockup does, with its factor for the Mini-ITX case.
+        // The same for every case, so that a 120 mm fan is as big in each.
         let rig = look.rig;
         let dims = rig.case.dims();
-        let k = match rig.case {
-            Case::Itx => 1.22,
-            Case::Matx => 1.08,
-            Case::Atx => 1.0,
-        };
-        self.scale = (area.h as f32 - 34.0) / 650.0 * k;
+        self.scale = (area.h as f32 - 34.0) / 650.0;
         self.centre = (area.x as f32 + area.w as f32 / 2.0 + 8.5, area.y as f32 + area.h as f32 / 2.0 + 2.0);
         let (ca, sa) = (self.yaw.cos(), self.yaw.sin());
         let (cb, sb) = (self.pitch.cos(), self.pitch.sin());
@@ -215,7 +210,16 @@ impl Scene {
             let id = self.hit(p.slot);
             let turn = look.turns.get(i).copied().unwrap_or(0.0);
             let sel = look.lit.get(i).copied().unwrap_or(false);
-            self.fan(p.pos, p.dir, p.size, turn, id, sel);
+            if p.slot.side == Side::Card {
+                self.card_fan(p, turn, id, sel);
+            } else {
+                self.fan(p.pos, p.dir, p.size, turn, id, sel);
+            }
+        }
+
+        // Its fans are below, so a selected card is black itself.
+        if look.places.iter().zip(look.lit).any(|(p, &lit)| lit && p.slot.side == Side::Card) {
+            self.ink.iter_mut().zip(&self.id).filter(|(_, id)| **id == 2).for_each(|(ink, _)| *ink = !*ink);
         }
 
         if look.plus {
@@ -267,12 +271,11 @@ impl Scene {
         let dims = rig.case.dims();
         let [l, h, w] = dims.map(|v| v / 2.0);
         let parts = rig.parts();
-        let top = h - 14.0;
         let [board_lo, board_hi] = parts.board;
+        let top = board_hi[1];
         let bw = board_hi[0] - board_lo[0];
-        // The ports are at the height of the card's slots, also with no card.
-        let gy = Rig { card_fans: 1, ..rig.clone() }.parts().card.map_or(0.0, |c| c[0][1] + 18.0);
-        let iy = (top - 150.0).max(gy + 34.0);
+        let gy = rig.card_y();
+        let iy = top - 150.0;
         let white = |_: u8, _: f32, _: f32, _: i32, _: i32| false;
 
         // Floor shadow, the back of the tray, and the bottom of the case, which shows from above.
@@ -286,28 +289,40 @@ impl Scene {
             );
         }
         self.quad([-l, -h, -w], [2.0 * l, 0.0, 0.0], [0.0, 2.0 * h, 0.0], 0, |_, _, x, y, _| lit(Ink::Light, x, y));
-        if self.pitch > 0.0 {
-            self.quad([-l, -h, -w], [2.0 * l, 0.0, 0.0], [0.0, 0.0, 2.0 * w], 0, |_, _, _, _, _| false);
-        }
+        // The feet go first and stay below the bottom, which then covers them from above.
         for x in [-l + 20.0, l - 50.0] {
             for z in [-w + 8.0, w - 28.0] {
-                self.cube([x, -h - 14.0, z], [x + 30.0, -h, z + 20.0], 0, false, |_, _, _, _, _| true);
+                self.cube([x, -h - 14.0, z], [x + 30.0, -h - 1.0, z + 20.0], 0, false, |_, _, _, _, _| true);
             }
+        }
+        if self.pitch > 0.0 {
+            self.quad([-l, -h, -w], [2.0 * l, 0.0, 0.0], [0.0, 0.0, 2.0 * w], 0, |_, _, _, _, _| false);
         }
 
         // Motherboard, with the memory sticks. They start beside the cooler, not under it.
         self.cube(board_lo, board_hi, 0, false, white);
-        let (sticks, x0) = if bw > 200.0 { (4, 188.0) } else { (2, 150.0) };
+        let (sticks, x0) = if bw > 200.0 { (4, 176.0) } else { (2, 150.0) };
         for i in 0..sticks {
-            let x = board_lo[0] + x0 + i as f32 * 11.0;
+            let x = board_lo[0] + x0 + i as f32 * 10.0;
             self.cube(
-                [x, top - 146.0, board_hi[2]],
-                [x + 5.0, top - 16.0, board_hi[2] + 32.0],
+                [x, top - 143.0, board_hi[2]],
+                [x + 5.0, top - 10.0, board_hi[2] + 32.0],
                 0,
                 false,
                 |_, _, v, _, _| v > 0.8,
             );
         }
+
+        // The card's slot, and on a full board one more. Then the SSD: a label, and a gold edge.
+        for y in [gy, gy - 41.0].into_iter().take(if rig.case == Case::Itx { 1 } else { 2 }) {
+            let x = board_lo[0] + 60.0;
+            self.cube([x, y - 4.0, board_hi[2]], [x + 89.0, y + 4.0, board_hi[2] + 11.0], 0, false, |_, _, _, _, _| {
+                true
+            });
+        }
+        self.cube(parts.ssd[0], parts.ssd[1], 0, false, |f, u, v, _, _| {
+            f == 0 && (u < 0.06 || ((0.2..0.45).contains(&u) || (0.55..0.8).contains(&u)) && (0.2..0.8).contains(&v))
+        });
 
         // The back. The cover is always there. Ports and card slots only when the back faces the viewer.
         self.cube([-l + 6.0, iy, -w + 10.0], [-l + 48.0, top - 6.0, -w + 36.0], 0, false, white);
@@ -318,13 +333,27 @@ impl Scene {
             for i in 0..5 {
                 self.port([x, iy + 4.0 + i as f32 * step, -w + 13.0], step - 6.0, 24.0, i % 2 == 0);
             }
-            let slots = match rig.case {
-                Case::Atx => 6,
-                Case::Itx => 2,
-                Case::Matx => 4,
+            // The slots' covers. The first slot of an ATX board is above the card, and the card's bracket takes two.
+            let (first, last) = match rig.case {
+                Case::Atx => (-1, 5),
+                Case::Matx => (0, 3),
+                Case::Itx => (0, 1),
             };
-            for i in 0..slots {
-                self.port([x, gy + 8.0 - i as f32 * 21.0, -w + 12.0], 12.0, 104.0, false);
+            for i in first..=last {
+                if parts.card.is_none() || !(0..2).contains(&i) {
+                    self.port([x, gy - 6.0 - i as f32 * 20.3, -w + 12.0], 13.0, 104.0, false);
+                }
+            }
+            if let Some([lo, _]) = parts.card {
+                // One bracket with four ports above and a grille below, joined to the card right behind it.
+                let (y, z) = (gy - 27.0, lo[2]);
+                self.port([x, y, z], 36.0, 112.0, false);
+                for i in 0..4 {
+                    self.port([x - 1.0, y + 20.0, z + 7.0 + 26.0 * i as f32], 10.0, 19.0, true);
+                }
+                self.quad([x - 1.0, y + 5.0, z + 8.0], [0.0, 9.0, 0.0], [0.0, 0.0, 96.0], 0, |_, v, _, _, _| {
+                    (v * 12.0) % 1.0 < 0.5
+                });
             }
         }
 
@@ -348,9 +377,23 @@ impl Scene {
         });
 
         if let Some([lo, hi]) = parts.card {
-            self.cube(lo, hi, 2, false, |_, u, v, x, y| {
-                u > 0.05 && u < 0.95 && v > 0.3 && v < 0.7 && lit(Ink::Grey, x, y)
+            // Below the backplate is the shroud. Its long side has two dark openings. The far end of the
+            // backplate is open above the last fan.
+            let len = hi[0] - lo[0];
+            self.cube(lo, hi, 2, false, |f, u, v, x, y| match f {
+                0 if v > 0.86 => true,
+                0 => {
+                    // Slanted ends, mirrored about the middle.
+                    let at = (u - 0.5).abs() * len + (v - 0.5) * 24.0;
+                    (0.22..0.62).contains(&v) && at > 22.0 && at < len / 2.0 - 14.0 && lit(Ink::Grey, x, y)
+                }
+                1 => (v * 16.0) % 1.0 < 0.4,
+                _ if u > 0.74 && u < 0.95 && v > 0.14 && v < 0.86 => (u * len / 7.0) % 1.0 < 0.5,
+                _ => (0.05..0.7).contains(&u) && (0.12..0.88).contains(&v) && lit(Ink::Grey, x, y),
             });
+            // Power socket.
+            let x = lo[0] + 0.62 * len;
+            self.cube([x, hi[1] - 12.0, hi[2]], [x + 18.0, hi[1] - 2.0, hi[2] + 5.0], 2, false, |_, _, _, _, _| true);
         }
     }
 
@@ -562,6 +605,22 @@ impl Scene {
             self.line(q[i], q[j]);
             self.line(p[i], q[i]);
         }
+    }
+
+    /// A fan of the card: only blades in a round opening of its shroud, level with the bottom.
+    fn card_fan(&mut self, p: &Place, turn: f32, id: u16, sel: bool) {
+        if dot(self.m[2], p.dir) >= 0.0 {
+            return;
+        }
+        let (u, v) = basis(p.dir);
+        let half = p.size / 2.0;
+        let o = add(add(add(p.pos, p.dir, -HALF), u, -half), v, -half);
+        let hand = dot(cross(u, v), p.dir).signum();
+        self.quad(o, u.map(|k| k * p.size), v.map(|k| k * p.size), id, |a, b, x, y, _| {
+            let (a, b) = (a * 2.0 - 1.0, (b * 2.0 - 1.0) * hand);
+            let black = if a.hypot(b) > 0.94 { lit(Ink::Grey, x, y) } else { blade(a, b, -turn, false) };
+            black != sel
+        });
     }
 
     /// A free slot: a dotted outline, solid when hovered. Its + is drawn over everything, later.
@@ -987,6 +1046,15 @@ mod tests {
         shots.push(("behind", Pic::new(Rig::default()), 1.0, 0.3));
         let itx = Pic::new(rig(Case::Itx, 2, 2, 3));
         shots.push(("itx_many", itx, -0.62, 0.3));
+        for (i, case) in Case::ALL.into_iter().enumerate() {
+            for (j, (yaw, pitch)) in
+                [(-0.62, 0.3), (1.1, 0.25), (-0.4, -0.6), (0.0, 0.0), (-0.3, 0.9), (1.2, -0.3)].into_iter().enumerate()
+            {
+                let name = ["itx", "matx", "atx"][i];
+                let name: &'static str = format!("{name}{j}").leak();
+                shots.push((name, Pic::new(rig(case, if j == 3 { 0 } else { 1 }, 1, 2 + (j as u8 % 2))), yaw, pitch));
+            }
+        }
         shots.push(("cooler1", Pic::new(rig(Case::Atx, 0, 1, 2)), 1.2, 0.1));
         shots.push(("cooler2", Pic::new(rig(Case::Atx, 1, 2, 2)), 1.2, 0.5));
         shots.push(("cooler3", Pic::new(rig(Case::Atx, 0, 2, 2)), 0.5, 0.2));
