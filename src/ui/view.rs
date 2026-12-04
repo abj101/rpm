@@ -1,8 +1,12 @@
 //! The main window without Windows: layout, state, editing and drawing. `ui.rs` feeds it input and shows the canvas.
 
-use super::draw::{Align, Button, Canvas, Ink, Rect, text_width};
+use super::{
+    air::Air,
+    draw::{Align, Button, Canvas, Ink, Rect, text_width},
+    scene::{Look, Scene},
+};
 use crate::{
-    app::{Calibration, Shared},
+    app::{Calibration, Setup, Shared},
     audio::Mic,
     calibrate::{Progress, Report},
     config::{Config, Drive, FanCfg, Profile, Role},
@@ -10,12 +14,19 @@ use crate::{
     model::{FanModel, Model},
     monitor::{self, Heard},
     optimize::{self, Forecast, interp},
+    rig::{Rig, Slot},
     shell::Startup,
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
+
+/// My Rig: the PC, its popup and dropdowns. See rig_panel.rs.
+#[path = "rig_panel.rs"]
+mod rig_panel;
+use rig_panel::{Ctl, RigPick};
 
 /// Window content in unscaled pixels.
 pub const WIDTH: i32 = 512;
@@ -80,6 +91,10 @@ pub enum Action {
     Close,
     /// Drag the window by its title bar from here on.
     MoveWindow,
+    /// Spin this fan for three seconds (Find it). The result comes as `Setup`.
+    Find(String),
+    /// Store the rig, at once. Not part of Save and Revert.
+    SaveRig(Box<Rig>),
 }
 
 // Layout, unscaled. Every control has one rect, used for both drawing and hit tests: a constant here, or a
@@ -246,6 +261,8 @@ enum Focus {
     Settings,
     Fans,
     Panel(Panel),
+    /// A control of My Rig.
+    Rig(Ctl),
     TurnOn,
     /// Index into `SCENES`.
     Scene(usize),
@@ -315,6 +332,12 @@ enum Drag {
     Point(usize),
     Slider(Vec<String>),
     Gamma,
+    /// A press on the PC: its position, the view's angles then, and whether it has moved.
+    Turn {
+        at: (i32, i32),
+        angles: (f32, f32),
+        moved: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -339,6 +362,7 @@ enum Pick {
     Delay(u32),
     /// Index into the usable microphones, `None` for "No microphone".
     Mic(Option<usize>),
+    Rig(RigPick),
 }
 
 #[derive(Clone, Debug)]
@@ -507,6 +531,24 @@ pub struct View {
     lines: Vec<Line>,
     /// What `lines` was calculated from.
     lines_of: Option<(Config, Config, usize)>,
+    /// My Rig: what the PC has. Stored at once, outside `cfg`.
+    rig: Rig,
+    /// The PC of My Rig, drawn in `draw(&self)`, so it needs the RefCell.
+    pc: RefCell<Scene>,
+    air: Air,
+    /// The selected slot, normalised: a cooler or the card is one slot. `sel` is its list row.
+    slot: Option<Slot>,
+    /// The free slot under the pointer.
+    hover: Option<Slot>,
+    /// The name being typed, while the name field of a fan is open.
+    name_edit: Option<String>,
+    /// Fan that Find is spinning now, from `Setup::Spinning`.
+    spinning: Option<String>,
+    /// A Find was started and its result is not dealt with yet. `spin_seen`: its spin has begun.
+    finding: bool,
+    spin_seen: bool,
+    /// The list has selected a row once. Until then, the first row is selected.
+    listed: bool,
 }
 
 impl View {
@@ -544,16 +586,33 @@ impl View {
             scene: 2,
             lines: Vec::new(),
             lines_of: None,
+            rig: Rig::default(),
+            pc: RefCell::new(Scene::new()),
+            air: Air::default(),
+            slot: None,
+            hover: None,
+            name_edit: None,
+            spinning: None,
+            finding: false,
+            spin_seen: false,
+            listed: false,
         }
     }
 
-    /// Turns the fan pictures on by `dt` seconds.
+    /// Turns the fan pictures on by `dt` seconds. The fans glide to their speeds even when they do not turn, as the
+    /// airflow sketch needs their speeds. The sketch moves on only where it is shown.
     pub fn spin(&mut self, dt: f32) {
+        let turning = self.turning();
         for row in &self.rows {
             let (rpm, turn) = self.spins.entry(row.key().into()).or_default();
             // Glides to a new speed, as readings come once a second.
             *rpm += (finite(row.rpm).unwrap_or(0.0) - *rpm) * (2.0 * dt).min(1.0);
-            *turn = (*turn + *rpm / 60.0 / SLOWER * dt).rem_euclid(1.0);
+            if turning {
+                *turn = (*turn + *rpm / 60.0 / SLOWER * dt).rem_euclid(1.0);
+            }
+        }
+        if self.air_moves() {
+            self.air_step(dt);
         }
     }
 
@@ -607,13 +666,30 @@ impl View {
         self.alerts = s.status.alerts.clone();
         self.rows = build_rows(&snap.fans);
         let keep = self.sel.as_ref().is_some_and(|k| self.rows.iter().any(|r| r.key() == k));
-        if !keep {
+        // No selection is kept when the user made it: My Rig clears it for a slot without a fan.
+        if !keep && (self.sel.is_some() || !self.listed) {
             self.sel = None;
             if let Some(k) = self.rows.first().map(|r| r.key().to_string()) {
                 self.select(k);
+                self.listed = true;
             }
         }
         self.scroll();
+        // The spin of Find: its status while it runs, and its failure shown once.
+        let failed = match &s.setup {
+            Some(Setup::Failed(e)) if self.finding => Some(e.clone()),
+            _ => None,
+        };
+        self.spinning = match &s.setup {
+            Some(Setup::Spinning { fan, .. }) => Some(fan.clone()),
+            _ => None,
+        };
+        if self.spinning.is_some() {
+            self.spin_seen = true;
+        } else if self.spin_seen {
+            self.finding = false;
+            self.spin_seen = false;
+        }
         let seen = match &s.calibration {
             None => {
                 self.dismissed = false;
@@ -626,7 +702,14 @@ impl View {
             Some(_) if self.dismissed => None,
             Some(c) => Some(c.clone()),
         };
-        let acts = self.cal_update(seen);
+        let mut acts = self.cal_update(seen);
+        if let Some(e) = failed {
+            // The spin failed: its reason once, then the window forgets it.
+            self.finding = false;
+            self.spin_seen = false;
+            self.message(&e);
+            acts.push(Action::DismissCalibration);
+        }
         self.compare_profiles();
         acts
     }
@@ -836,7 +919,7 @@ impl View {
                     v.push((Focus::Curve, PLOT));
                 }
             }
-            Panel::Rig => {}
+            Panel::Rig => v.extend(self.rig_controls().into_iter().map(|(c, r)| (Focus::Rig(c), r))),
             Panel::Sound if self.sound.state == Listening::Off => v.push((Focus::TurnOn, TURN_ON)),
             Panel::Sound => {}
             Panel::Compare if !self.lines.is_empty() => {
@@ -886,8 +969,10 @@ impl View {
         Action::Apply(Box::new(self.cfg.clone()))
     }
 
+    /// Selects a list row. On My Rig, also the first slot linked to it.
     fn select(&mut self, key: String) {
         self.tab = self.leader(&key);
+        self.slot = self.slot_of_row(&key);
         self.sel = Some(key);
         self.point = 0;
         self.scroll();
@@ -975,6 +1060,9 @@ impl View {
             let more = self.alerts.len() - 1;
             return if more > 0 { format!("+{more} more. {first}") } else { first.clone() };
         }
+        if let Some(line) = self.spin_status() {
+            return line;
+        }
         if self.idle {
             return "rpm is not controlling the fans.".into();
         }
@@ -983,7 +1071,7 @@ impl View {
         }
         match (self.panel, &self.sound.state) {
             (Panel::Curve, _) => "Drag points. Double-click adds. Delete removes.".into(),
-            (Panel::Rig, _) => String::new(),
+            (Panel::Rig, _) => self.rig_status(),
             (Panel::Sound, Listening::On(name)) => format!("{}. Nothing is recorded.", short(name)),
             (Panel::Sound, _) => String::new(),
             (Panel::Compare, _) if self.lines.is_empty() => String::new(),
@@ -1046,6 +1134,41 @@ impl View {
     // ----- main window input ---------------------------------------------------------------
 
     fn main_input(&mut self, i: Input) -> Vec<Action> {
+        if self.name_edit.is_some() {
+            // While a name is typed, keys go to it. Any other press leaves the field, and that stores the name.
+            match i {
+                Input::Char(c) if !c.is_control() => {
+                    self.type_name(c);
+                    return vec![];
+                }
+                Input::Key(Key::Space) => {
+                    self.type_name(' ');
+                    return vec![];
+                }
+                Input::Key(Key::Backspace) => {
+                    if let Some(s) = &mut self.name_edit {
+                        s.pop();
+                    }
+                    return vec![];
+                }
+                Input::Key(Key::Escape) => {
+                    self.name_edit = None;
+                    return vec![];
+                }
+                Input::Key(Key::Enter) => return self.commit_name(),
+                // The release of the click that opened the field is not a leave.
+                Input::Move(..) | Input::Up(..) => {}
+                _ => {
+                    let mut acts = self.commit_name();
+                    acts.extend(self.main_dispatch(i));
+                    return acts;
+                }
+            }
+        }
+        self.main_dispatch(i)
+    }
+
+    fn main_dispatch(&mut self, i: Input) -> Vec<Action> {
         match i {
             Input::Down(x, y) => self.main_down(x, y),
             Input::Double(x, y) => {
@@ -1057,6 +1180,7 @@ impl View {
             }
             Input::Move(x, y) => {
                 self.drag_move(x, y);
+                self.rig_hover(x, y);
                 vec![]
             }
             Input::Up(..) => self.drag_end(),
@@ -1100,7 +1224,7 @@ impl View {
         }
         match self.panel {
             Panel::Curve => {}
-            Panel::Rig => return self.buttons_at(x, y),
+            Panel::Rig => return self.rig_down(x, y),
             Panel::Sound => return self.sound_down(x, y),
             Panel::Compare => return self.compare_down(x, y),
         }
@@ -1136,6 +1260,15 @@ impl View {
     fn show_panel(&mut self, p: Panel) {
         self.panel = p;
         self.focus = Focus::Panel(p);
+        if p == Panel::Rig {
+            // The current row, as a list click on it would select.
+            self.slot = self.sel.as_deref().and_then(|k| self.slot_of_row(k));
+        } else if self.sel.is_none()
+            && let Some(k) = self.rows.first().map(|r| r.key().to_string())
+        {
+            // The other tabs always have a row.
+            self.select(k);
+        }
     }
 
     /// Switching it on shows what it hears.
@@ -1277,6 +1410,7 @@ impl View {
             }
             Some(Drag::Slider(_)) => self.slider_to(x),
             Some(Drag::Gamma) => self.gamma_to(x),
+            Some(Drag::Turn { at, angles, moved }) => self.rig_drag(x, y, at, angles, moved),
             None => {}
         }
     }
@@ -1284,6 +1418,14 @@ impl View {
     fn drag_end(&mut self) -> Vec<Action> {
         match self.drag.take() {
             Some(Drag::Point(_) | Drag::Slider(_)) => vec![self.apply()],
+            // A press that did not move is a click on the PC.
+            Some(Drag::Turn { at, moved, .. }) => {
+                if moved {
+                    vec![]
+                } else {
+                    self.rig_click(at)
+                }
+            }
             Some(Drag::Gamma) | None => vec![],
         }
     }
@@ -1310,6 +1452,14 @@ impl View {
 
     fn main_key(&mut self, k: Key) -> Vec<Action> {
         self.swallow_double = false;
+        if self.focus == Focus::Rig(Ctl::Stage) && self.rig_stage_key(k) {
+            return vec![];
+        }
+        // On My Rig, Escape takes the selected slot away: the popup closes, the dropdowns come back.
+        if k == Key::Escape && self.panel == Panel::Rig {
+            self.slot = None;
+            return vec![];
+        }
         match k {
             Key::Tab => self.cycle(1),
             Key::BackTab => self.cycle(-1),
@@ -1406,6 +1556,7 @@ impl View {
             Focus::Info => self.open_fan_dialog(),
             Focus::Revert => self.revert(),
             Focus::Save => self.save(),
+            Focus::Rig(c) => self.rig_press(c),
             _ if enter => self.save(),
             _ => vec![],
         }
@@ -1607,6 +1758,7 @@ impl View {
                 vec![]
             }
             Pick::Mode(c) => self.set_mode(c),
+            Pick::Rig(p) => self.rig_pick(p),
             Pick::Delay(s) => {
                 if let Some(Dialog::Settings { start, .. }) = &mut self.dialog {
                     start.delay = s;
@@ -2319,8 +2471,7 @@ impl View {
                 }
                 c.button(INFO, "Edit fan...", Button { focus: f == Focus::Info, ..Button::default() });
             }
-            // A placeholder: the My Rig content comes in a later change.
-            Panel::Rig => c.text_in(self.stage(), "My Rig", Align::Centre),
+            Panel::Rig => self.draw_rig(c),
             Panel::Sound => self.draw_sound(c),
             Panel::Compare => self.draw_compare(c),
         }
@@ -2785,6 +2936,8 @@ impl Menu {
         let w = (widest + 40).max(120);
         let h = 18 * items.len() as i32 + 4;
         let hot = items.iter().position(|i| i.2).or_else(|| items.iter().position(|i| i.1 != Pick::Sep)).unwrap_or(0);
+        // Kept inside the window: a menu under a control near the edge slides up or left instead.
+        let (x, y) = (x.min(WIDTH - w - 2), y.min(HEIGHT - h - 2));
         Self { rect: Rect::new(x, y, w, h), items, hot }
     }
 
@@ -3822,6 +3975,10 @@ mod tests {
             } else if step % 700 == 0 {
                 v.mics(random_mics(&mut next));
                 vec![]
+            } else if step % 900 == 0 {
+                v.set_rig(random_rig(&mut next));
+                v.show_panel(Panel::Rig);
+                vec![]
             } else {
                 v.input(ev)
             };
@@ -4043,11 +4200,41 @@ mod tests {
         v.show_panel(Panel::Compare);
         write_bmp("target/rpm-compare-empty.bmp", &v.draw(), 2);
 
-        // My Rig: the short fan list, with one fan selected. Its panel is still a placeholder.
-        let mut v = view();
-        v.show_panel(Panel::Rig);
+        // My Rig: the dropdowns, then the popups, a menu, an unplaced fan, and the airflow.
+        let mut v = rig_view(linked());
+        v.choose_in_rig(None, None);
+        write_bmp("target/rpm-rig-dropdowns.bmp", &v.draw(), 2);
         select_row(&mut v, "ite/1");
-        write_bmp("target/rpm-rig.bmp", &v.draw(), 2);
+        write_bmp("target/rpm-rig-front-fan.bmp", &v.draw(), 2);
+        let (x, y) = at_ctl(&v, Ctl::Plug(0));
+        click(&mut v, x, y);
+        write_bmp("target/rpm-rig-menu.bmp", &v.draw(), 2);
+        v.menu = None;
+        let mut r = linked();
+        r.set_count(Side::Cooler, 2);
+        let mut v = rig_view(r);
+        select_row(&mut v, "ite/0");
+        write_bmp("target/rpm-rig-cooler.bmp", &v.draw(), 2);
+        let mut r = linked();
+        r.link(Slot::new(Side::Card, 0), "nvml0/0");
+        let mut v = rig_view(r);
+        select_row(&mut v, "nvml0/0");
+        write_bmp("target/rpm-rig-card.bmp", &v.draw(), 2);
+        // The rear fan is in the list but in no slot.
+        let mut r = Rig::default();
+        r.link(Slot::new(Side::Front, 0), "ite/1");
+        r.link(Slot::new(Side::Cooler, 0), "ite/0");
+        let mut v = rig_view(r);
+        select_row(&mut v, "ite/2");
+        write_bmp("target/rpm-rig-unplaced.bmp", &v.draw(), 2);
+        let mut r = linked();
+        r.airflow = true;
+        let mut v = rig_view(r);
+        // Four seconds: the speeds glide up, and the air moves.
+        for _ in 0..120 {
+            v.spin(0.033);
+        }
+        write_bmp("target/rpm-rig-airflow.bmp", &v.draw(), 2);
 
         let mut v = view();
         select_row(&mut v, "ite/0");
@@ -4183,6 +4370,24 @@ mod tests {
     }
 
     /// A random calibration state: none, progress with odd numbers, a report or a failure.
+    /// A rig with random cases, counts, and links, some to fans that do not exist.
+    fn random_rig(next: &mut impl FnMut(u64) -> u64) -> Rig {
+        const IDS: [&str; 6] = ["ite/0", "ite/1", "ite/2", "nvml0/0", "ghost", ""];
+        let mut r = Rig::default();
+        r.set_case(Case::ALL[next(3) as usize]);
+        for side in Side::WALLS {
+            r.set_count(side, next(4) as u8);
+        }
+        r.set_count(Side::Cooler, 1 + next(2) as u8);
+        r.set_count(Side::Card, next(4) as u8);
+        for _ in 0..next(12) {
+            let side = [Side::Front, Side::Top, Side::Rear, Side::Bottom, Side::Cooler, Side::Card][next(6) as usize];
+            let k = Slot::new(side, next(3) as u8);
+            r.link(k, IDS[next(IDS.len() as u64) as usize]);
+        }
+        r
+    }
+
     fn random_shared(next: &mut impl FnMut(u64) -> u64) -> Shared {
         let odd = [f32::NAN, f32::INFINITY, -1.0, 1e30, 0.5, 14.0];
         let c = match next(4) {
@@ -4638,5 +4843,432 @@ mod tests {
                 let _ = v.draw();
             }
         }
+    }
+
+    // ----- My Rig ------------------------------------------------------------------------------
+
+    use crate::rig::{COOLER_SIZES, Case, SIZES, Side};
+
+    /// Front 1 and 2 are on the case fans of `pc`, the rear on Rear, the cooler on the CPU fan. The card is `nvml0/0`.
+    fn linked() -> Rig {
+        let mut r = Rig::default();
+        r.link(Slot::new(Side::Front, 0), "ite/1");
+        r.link(Slot::new(Side::Front, 1), "ite/1");
+        r.link(Slot::new(Side::Rear, 0), "ite/2");
+        r.link(Slot::new(Side::Cooler, 0), "ite/0");
+        r
+    }
+
+    /// The window on My Rig, with the fans of `pc` and the rig `r`.
+    fn rig_view(r: Rig) -> View {
+        let mut v = view();
+        v.set_rig(r);
+        v.show_panel(Panel::Rig);
+        v
+    }
+
+    /// Where a slot's fan is on screen, after a draw.
+    fn at_slot(v: &View, k: Slot) -> (i32, i32) {
+        let _ = v.draw();
+        let p = v.places().into_iter().find(|p| p.slot == k).unwrap();
+        v.pc.borrow().on_screen(p.pos)
+    }
+
+    /// The middle of a control of My Rig.
+    fn at_ctl(v: &View, ctl: Ctl) -> (i32, i32) {
+        let r = v.rig_controls().into_iter().find(|c| c.0 == ctl).unwrap_or_else(|| panic!("no {ctl:?}")).1;
+        (r.x + r.w / 2, r.y + r.h / 2)
+    }
+
+    /// Opens the menu of a control with a click, picks item `i` with Enter.
+    fn menu_pick(v: &mut View, ctl: Ctl, i: usize) -> Vec<Action> {
+        let (x, y) = at_ctl(v, ctl);
+        click(v, x, y);
+        v.menu.as_mut().expect("a menu").hot = i;
+        key(v, Key::Enter)
+    }
+
+    fn saved_rig(actions: &[Action]) -> Option<Rig> {
+        actions.iter().rev().find_map(|a| match a {
+            Action::SaveRig(r) => Some((**r).clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn click_on_a_fan_selects_its_slot_and_row() {
+        let mut v = rig_view(linked());
+        let (x, y) = at_slot(&v, Slot::new(Side::Front, 0));
+        click(&mut v, x, y);
+        assert_eq!(v.slot, Some(Slot::new(Side::Front, 0)));
+        assert_eq!(v.sel.as_deref(), Some("ite/1"));
+        assert!(v.rig_controls().iter().any(|c| c.0 == Ctl::Remove));
+    }
+
+    #[test]
+    fn click_on_a_row_selects_its_slot() {
+        let mut v = rig_view(linked());
+        let j = row_of(&v, "ite/2") - v.top;
+        let r = v.list_row(j);
+        click(&mut v, r.x + 20, r.y + 5);
+        assert_eq!(v.slot, Some(Slot::new(Side::Rear, 0)));
+        // Unplaced: no slot, and the status says so.
+        select_row(&mut v, "nvml0/0");
+        assert_eq!(v.slot, Some(Slot::new(Side::Card, 0)));
+        let mut w = rig_view(Rig::default());
+        select_row(&mut w, "ite/1");
+        assert_eq!(w.slot, None);
+        assert!(w.status_line().starts_with("Not placed yet."));
+    }
+
+    #[test]
+    fn a_splitter_lights_all_its_slots() {
+        let mut v = rig_view(linked());
+        select_row(&mut v, "ite/1");
+        let places = v.places();
+        let lit = v.lit(&places);
+        let at = |k: Slot| lit[places.iter().position(|p| p.slot == k).unwrap()];
+        assert!(at(Slot::new(Side::Front, 0)) && at(Slot::new(Side::Front, 1)));
+        assert!(!at(Slot::new(Side::Rear, 0)) && !at(Slot::new(Side::Cooler, 0)));
+    }
+
+    #[test]
+    fn plus_adds_to_exactly_that_slot_and_links_the_unplaced_row() {
+        let mut v = rig_view(Rig::default());
+        select_row(&mut v, "ite/1");
+        let before = v.rig.clone();
+        let (x, y) = at_slot(&v, Slot::new(Side::Bottom, 0));
+        let acts = click(&mut v, x, y);
+        assert_eq!(v.rig.slots.get(&Slot::new(Side::Bottom, 0)).map(|f| f.fan.as_str()), Some("ite/1"));
+        assert_eq!(v.slot, Some(Slot::new(Side::Bottom, 0)));
+        assert_eq!(v.rig.count(Side::Front), before.count(Side::Front));
+        assert!(saved_rig(&acts).is_some());
+        // A row that is placed already does not go in again: the + takes no fan.
+        let mut w = rig_view(linked());
+        select_row(&mut w, "ite/1");
+        let (x, y) = at_slot(&w, Slot::new(Side::Bottom, 0));
+        click(&mut w, x, y);
+        assert_eq!(w.rig.slots.get(&Slot::new(Side::Bottom, 0)).map(|f| f.fan.as_str()), Some(""));
+    }
+
+    #[test]
+    fn remove_leaves_the_others_where_they_are() {
+        let mut v = rig_view(linked());
+        let (x, y) = at_slot(&v, Slot::new(Side::Front, 0));
+        click(&mut v, x, y);
+        let (x, y) = at_ctl(&v, Ctl::Remove);
+        let acts = click(&mut v, x, y);
+        assert!(!v.rig.slots.contains_key(&Slot::new(Side::Front, 0)));
+        assert_eq!(v.rig.slots.get(&Slot::new(Side::Front, 1)).map(|f| f.fan.as_str()), Some("ite/1"));
+        assert!(v.rig.slots.contains_key(&Slot::new(Side::Rear, 0)));
+        assert!(saved_rig(&acts).is_some());
+    }
+
+    #[test]
+    fn cooler_and_card_select_their_group_and_have_no_remove() {
+        let mut v = rig_view(linked());
+        let (x, y) = at_slot(&v, Slot::new(Side::Cooler, 0));
+        click(&mut v, x, y);
+        assert_eq!(v.slot, Some(Slot::new(Side::Cooler, 0)));
+        assert_eq!(v.sel.as_deref(), Some("ite/0"));
+        assert!(!v.rig_controls().iter().any(|c| c.0 == Ctl::Remove));
+        let (x, y) = at_slot(&v, Slot::new(Side::Card, 0));
+        click(&mut v, x, y);
+        assert_eq!(v.slot, Some(Slot::new(Side::Card, 0)));
+        assert_eq!(v.sel.as_deref(), Some("nvml0/0"));
+        assert!(!v.rig_controls().iter().any(|c| c.0 == Ctl::Remove));
+        // Every fan of the card is lit.
+        let places = v.places();
+        let lit = v.lit(&places);
+        for (p, on) in places.iter().zip(&lit) {
+            if p.slot.side == Side::Card {
+                assert!(on, "{:?}", p.slot);
+            }
+        }
+    }
+
+    #[test]
+    fn every_popup_menu_changes_the_rig_and_stores_it_at_once() {
+        let mut v = rig_view(linked());
+        let (x, y) = at_slot(&v, Slot::new(Side::Front, 0));
+        click(&mut v, x, y);
+        // Size: 140 mm.
+        let acts = menu_pick(&mut v, Ctl::Size, 3);
+        assert_eq!(v.rig.slots[&Slot::new(Side::Front, 0)].size, 140);
+        assert_eq!(saved_rig(&acts).map(|r| r.slots[&Slot::new(Side::Front, 0)].size), Some(140));
+        // Blows: out.
+        let acts = menu_pick(&mut v, Ctl::Blows, 1);
+        assert!(v.rig.slots[&Slot::new(Side::Front, 0)].out && saved_rig(&acts).is_some());
+        // Plug: None, the last item.
+        let acts = menu_pick(&mut v, Ctl::Plug(0), 3);
+        assert_eq!(v.rig.slots[&Slot::new(Side::Front, 0)].fan, "");
+        assert!(saved_rig(&acts).is_some());
+        // Cooler: two fans, and the second plug.
+        let (x, y) = at_slot(&v, Slot::new(Side::Cooler, 0));
+        click(&mut v, x, y);
+        let acts = menu_pick(&mut v, Ctl::Count, 1);
+        assert_eq!(v.rig.cooler.fans, 2);
+        assert!(saved_rig(&acts).is_some());
+        let acts = menu_pick(&mut v, Ctl::Plug(1), 2);
+        assert_eq!(v.rig.cooler.plugs[1], "ite/2");
+        assert!(saved_rig(&acts).is_some());
+        let acts = menu_pick(&mut v, Ctl::Size, 2);
+        assert_eq!(v.rig.cooler.size, COOLER_SIZES[2]);
+        assert!(saved_rig(&acts).is_some());
+        // Card: one fan.
+        let (x, y) = at_slot(&v, Slot::new(Side::Card, 0));
+        click(&mut v, x, y);
+        let acts = menu_pick(&mut v, Ctl::Count, 0);
+        assert_eq!(v.rig.card_fans, 1);
+        assert!(saved_rig(&acts).is_some());
+        // Dropdowns, with no slot selected: the case, and a wall.
+        v.slot = None;
+        let acts = menu_pick(&mut v, Ctl::Case, 0);
+        assert_eq!(v.rig.case, Case::Itx);
+        assert!(saved_rig(&acts).is_some());
+        let acts = menu_pick(&mut v, Ctl::Wall(Side::Front), 1);
+        assert_eq!(v.rig.count(Side::Front), 1);
+        assert!(saved_rig(&acts).is_some());
+        // Nothing of this is a change to the settings.
+        assert!(!v.dirty());
+    }
+
+    #[test]
+    fn a_menu_picks_with_the_mouse_too() {
+        let mut v = rig_view(linked());
+        let (x, y) = at_slot(&v, Slot::new(Side::Front, 0));
+        click(&mut v, x, y);
+        let (x, y) = at_ctl(&v, Ctl::Size);
+        click(&mut v, x, y);
+        let m = v.menu.as_ref().unwrap().rect;
+        // The fourth row: 140 mm.
+        let acts = click(&mut v, m.x + 20, m.y + 1 + 18 * 3 + 5);
+        assert_eq!(v.rig.slots[&Slot::new(Side::Front, 0)].size, SIZES[3]);
+        assert!(saved_rig(&acts).is_some());
+    }
+
+    #[test]
+    fn a_rename_keeps_an_unsaved_curve_edit_unsaved_and_stores_the_name() {
+        let mut v = rig_view(linked());
+        v.set_drive(&["ite/0".to_string()], Drive::Manual(60.0));
+        assert!(v.dirty());
+        let (x, y) = at_slot(&v, Slot::new(Side::Front, 0));
+        click(&mut v, x, y);
+        let (x, y) = at_ctl(&v, Ctl::Name);
+        click(&mut v, x, y);
+        for _ in 0..12 {
+            key(&mut v, Key::Backspace);
+        }
+        for c in "Hall".chars() {
+            v.input(Input::Char(c));
+        }
+        let acts = key(&mut v, Key::Enter);
+        let c = config_of(&acts).expect("a save");
+        let name = |c: &Config| c.fans.iter().find(|f| f.id == "ite/1").unwrap().name.clone();
+        assert_eq!(name(&v.cfg), "Hall");
+        assert_eq!(name(&c), "Hall");
+        assert_eq!(c.profiles, v.stored.profiles, "the curve edit is not saved");
+        assert!(v.dirty(), "the curve edit is still unsaved");
+        // Escape gives the name back, and an empty name is not stored.
+        let (x, y) = at_ctl(&v, Ctl::Name);
+        click(&mut v, x, y);
+        key(&mut v, Key::Backspace);
+        key(&mut v, Key::Escape);
+        assert_eq!(name(&v.cfg), "Hall");
+        assert!(v.name_edit.is_none());
+    }
+
+    #[test]
+    fn a_rig_change_is_never_dirty() {
+        let mut v = rig_view(linked());
+        assert!(!v.dirty());
+        let (x, y) = at_slot(&v, Slot::new(Side::Rear, 0));
+        click(&mut v, x, y);
+        let acts = menu_pick(&mut v, Ctl::Blows, 1);
+        assert!(saved_rig(&acts).is_some());
+        assert!(acts.iter().all(|a| matches!(a, Action::SaveRig(_))), "{acts:?}");
+        assert!(!v.dirty());
+    }
+
+    #[test]
+    fn a_drag_turns_and_never_clicks() {
+        let mut v = rig_view(linked());
+        let (x, y) = at_slot(&v, Slot::new(Side::Front, 0));
+        click(&mut v, x, y);
+        assert_eq!(v.slot, Some(Slot::new(Side::Front, 0)));
+        let before = v.pc.borrow().angles();
+        // Press on the fan, move 20 px, release: the PC turns and the selection stays.
+        v.input(Input::Down(x, y));
+        v.input(Input::Move(x + 20, y + 5));
+        let acts = v.input(Input::Up(x + 20, y + 5));
+        let after = v.pc.borrow().angles();
+        assert!((after.0 - before.0 - 0.18).abs() < 0.01, "{before:?} {after:?}");
+        assert!(after.1 > before.1);
+        assert_eq!(v.slot, Some(Slot::new(Side::Front, 0)));
+        assert!(acts.is_empty());
+        // A press that stays still is a click on empty stage: the slot goes.
+        let _ = v.draw();
+        click(&mut v, 150, 440);
+        assert_eq!(v.slot, None);
+    }
+
+    #[test]
+    fn a_press_in_the_popup_stays_in_the_popup() {
+        let mut v = rig_view(linked());
+        let (x, y) = at_slot(&v, Slot::new(Side::Front, 0));
+        click(&mut v, x, y);
+        let w = v.popup_rect(&v.slot_place().unwrap());
+        let angles = v.pc.borrow().angles();
+        let acts = click(&mut v, w.x + w.w - 3, w.y + w.h - 3);
+        assert_eq!(v.slot, Some(Slot::new(Side::Front, 0)));
+        assert_eq!(v.pc.borrow().angles(), angles);
+        assert!(acts.is_empty() && v.drag.is_none());
+    }
+
+    #[test]
+    fn every_control_of_my_rig_can_be_reached_by_the_keyboard() {
+        for slot in
+            [None, Some(Slot::new(Side::Front, 0)), Some(Slot::new(Side::Cooler, 0)), Some(Slot::new(Side::Card, 0))]
+        {
+            let mut v = rig_view(linked());
+            v.slot = slot;
+            let want: Vec<Focus> = v.rig_controls().into_iter().map(|c| Focus::Rig(c.0)).collect();
+            let mut seen = Vec::new();
+            v.focus = Focus::Panel(Panel::Rig);
+            for _ in 0..80 {
+                key(&mut v, Key::Tab);
+                seen.push(v.focus);
+            }
+            for f in &want {
+                assert!(seen.contains(f), "{f:?} not reached from {slot:?}");
+            }
+            // Enter on each control opens its menu, or does what it says, and Escape closes it.
+            for f in want {
+                v.focus = f;
+                key(&mut v, Key::Enter);
+                key(&mut v, Key::Escape);
+            }
+        }
+        // The stage turns with the arrow keys.
+        let mut v = rig_view(linked());
+        v.focus = Focus::Rig(Ctl::Stage);
+        let before = v.pc.borrow().angles();
+        key(&mut v, Key::Left);
+        key(&mut v, Key::Down);
+        let after = v.pc.borrow().angles();
+        assert!(after.0 < before.0 && after.1 > before.1);
+        // Find it and Limits by keyboard, and Name typed and stored.
+        let mut v = rig_view(linked());
+        v.slot = Some(Slot::new(Side::Front, 0));
+        v.focus = Focus::Rig(Ctl::Find);
+        assert_eq!(key(&mut v, Key::Enter), vec![Action::Find("ite/1".into())]);
+        v.focus = Focus::Rig(Ctl::Flow);
+        let acts = key(&mut v, Key::Space);
+        assert!(!v.rig.airflow && saved_rig(&acts).is_some());
+    }
+
+    #[test]
+    fn controls_do_not_overlap_with_or_without_a_popup() {
+        let mut two = linked();
+        two.set_count(Side::Cooler, 2);
+        for rig in [linked(), Rig::default(), two] {
+            for slot in [
+                None,
+                Some(Slot::new(Side::Front, 0)),
+                Some(Slot::new(Side::Rear, 0)),
+                Some(Slot::new(Side::Cooler, 0)),
+                Some(Slot::new(Side::Card, 0)),
+            ] {
+                let mut v = rig_view(rig.clone());
+                v.slot = slot;
+                let controls = v.controls();
+                for (i, (a, ra)) in controls.iter().enumerate() {
+                    assert!(
+                        ra.x >= 0 && ra.x + ra.w <= WIDTH && ra.y >= 0 && ra.y + ra.h <= CONTENT_END,
+                        "{a:?} {ra:?} {slot:?}"
+                    );
+                    for (b, rb) in &controls[i + 1..] {
+                        let overlap =
+                            ra.x < rb.x + rb.w && rb.x < ra.x + ra.w && ra.y < rb.y + rb.h && rb.y < ra.y + ra.h;
+                        assert!(!overlap, "{slot:?}: {a:?} {ra:?} overlaps {b:?} {rb:?}");
+                    }
+                }
+                let _ = v.draw();
+            }
+        }
+    }
+
+    #[test]
+    fn find_is_off_when_paused_or_spinning_or_unlinked() {
+        let mut v = rig_view(linked());
+        v.slot = Some(Slot::new(Side::Front, 0));
+        let find = |v: &mut View| {
+            let (x, y) = at_ctl(v, Ctl::Find);
+            click(v, x, y)
+        };
+        assert_eq!(find(&mut v), vec![Action::Find("ite/1".into())]);
+        v.idle = true;
+        assert!(find(&mut v).is_empty());
+        v.idle = false;
+        v.spinning = Some("ite/1".into());
+        assert!(find(&mut v).is_empty());
+        v.spinning = None;
+        assert_eq!(find(&mut v), vec![Action::Find("ite/1".into())]);
+    }
+
+    #[test]
+    fn find_shows_its_spin_and_its_failure_once() {
+        let mut v = rig_view(linked());
+        v.slot = Some(Slot::new(Side::Front, 0));
+        let (x, y) = at_ctl(&v, Ctl::Find);
+        click(&mut v, x, y);
+        let mut s = pc();
+        s.setup = Some(Setup::Spinning { fan: "ite/1".into(), left: 2.0 });
+        v.update(&s);
+        assert_eq!(v.status_line(), format!("{} speeds up for three seconds.", v.name_of("ite/1")));
+        let mut s = pc();
+        s.setup = Some(Setup::Failed("No fan answered.".into()));
+        let acts = v.update(&s);
+        assert_eq!(acts, vec![Action::DismissCalibration]);
+        assert_eq!(v.status_line(), "No fan answered.");
+        assert!(v.update(&pc()).is_empty());
+    }
+
+    #[test]
+    fn the_stage_draws_at_every_angle_with_odd_rigs() {
+        let mut r = linked();
+        r.link(Slot::new(Side::Front, 0), "ghost");
+        r.set_count(Side::Top, 3);
+        r.set_count(Side::Card, 3);
+        r.set_case(Case::Matx);
+        for case in Case::ALL {
+            r.set_case(case);
+            let mut v = rig_view(r.clone());
+            for yaw in [-1.5, -1.2, -0.5, 0.0, 0.7, 1.2, 1.5] {
+                for pitch in [-1.0, -0.95, 0.0, 0.95, 1.0] {
+                    let (y0, p0) = v.pc.borrow().angles();
+                    v.pc.borrow_mut().turn(yaw - y0, pitch - p0);
+                    let _ = v.draw();
+                }
+            }
+            let (x, y) = at_slot(&v, Slot::new(Side::Front, 0));
+            click(&mut v, x, y);
+            let _ = v.draw();
+            assert!(v.slot_row().is_none(), "a link to nothing has no row");
+        }
+    }
+
+    #[test]
+    fn air_moves_only_on_my_rig_with_airflow_on() {
+        let mut v = rig_view(linked());
+        for _ in 0..120 {
+            v.spin(0.033);
+        }
+        assert!(!v.air.lines().is_empty(), "the sketch moves on My Rig");
+        v.show_panel(Panel::Curve);
+        assert!(!v.air_moves());
+        v.show_panel(Panel::Rig);
+        v.rig.airflow = false;
+        assert!(!v.air_moves());
     }
 }
