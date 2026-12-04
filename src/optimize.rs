@@ -228,18 +228,12 @@ pub struct Forecast {
 /// Watts of a typical PC, idle and full, for models that do not have them.
 const HEAT: [[f32; 2]; 2] = [[45.0, 100.0], [15.0, 115.0]];
 
-/// Load of the CPU and of the GPU, 0 idle and 1 as in the calibration.
-pub fn load_of(m: &Model, watts: [f32; 2]) -> [f32; 2] {
-    let h = m.heat.unwrap_or(HEAT);
-    [0, 1].map(|i| ((watts[i] - h[i][0]) / (h[i][1] - h[i][0]).max(1.0)).clamp(0.0, 1.0))
-}
-
-/// `family`: 0 loads the CPU, 1 the GPU, 2 both. `None` if a fan is left to the firmware, or if the fans would hunt.
+/// `load` of the CPU and of the GPU: 0 is idle and 1 as in the calibration. `None` if a fan is left to the firmware, or if the fans would hunt.
 // ponytail: ignores the Min and Max of the fan's Info box. Pass the config's fans if people really use them.
-pub fn forecast(m: &Model, drives: &BTreeMap<String, Drive>, family: usize, load: f32) -> Option<Forecast> {
+pub fn forecast(m: &Model, drives: &BTreeMap<String, Drive>, load: [f32; 2]) -> Option<Forecast> {
     check_model(m).ok()?;
-    let [cpu, gpu] = m.heat.unwrap_or(HEAT);
-    let (pc, pg) = loads(Heat { cpu, gpu, limit: [0.0; 2] }, family, load);
+    let heat = m.heat.unwrap_or(HEAT);
+    let [pc, pg] = [0, 1].map(|i| heat[i][0] + (heat[i][1] - heat[i][0]) * load[i]);
     let (cpu, gpu, pcts) = settle(m, drives, pc, pg)?;
     Some(Forecast { db: m.level(&pcts) - m.room_db, cpu, gpu })
 }
@@ -886,7 +880,7 @@ mod tests {
         let m = random_model(&mut Rng(3), 6);
         let fixed =
             |v: f32| -> BTreeMap<String, Drive> { m.fans.iter().map(|f| (f.id.clone(), Drive::Manual(v))).collect() };
-        let at = |d: &BTreeMap<String, Drive>, load| forecast(&m, d, 2, load).unwrap();
+        let at = |d: &BTreeMap<String, Drive>, load| forecast(&m, d, [load; 2]).unwrap();
         let (slow, fast) = (at(&fixed(40.0), 1.0), at(&fixed(80.0), 1.0));
         assert!(fast.db > slow.db + 5.0 && fast.cpu < slow.cpu && fast.gpu < slow.gpu, "{slow:?} {fast:?}");
         assert!(at(&fixed(40.0), 0.0).cpu < slow.cpu);
@@ -895,8 +889,7 @@ mod tests {
         same.insert("test/2".into(), Drive::Same { fan: "test/1".into(), offset: 0.0 });
         assert_eq!(at(&same, 1.0), slow);
         same.insert("test/1".into(), Drive::Firmware);
-        assert_eq!(forecast(&m, &same, 2, 1.0), None);
-        assert_eq!(load_of(&m, [0.0, 65.0]), [0.0, 0.5]);
+        assert_eq!(forecast(&m, &same, [1.0; 2]), None);
     }
 
     #[test]

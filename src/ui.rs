@@ -41,8 +41,7 @@ const SHOW: u32 = WM_APP + 1;
 // Tray menu commands. Profiles count up from PROFILES.
 const OPEN: usize = 1;
 const PAUSE: usize = 2;
-const AUTOSTART: usize = 3;
-const QUIT: usize = 4;
+const QUIT: usize = 3;
 const PROFILES: usize = 100;
 
 /// Everything the window owns. Lives in a `RefCell` behind GWLP_USERDATA. Never hold a borrow across
@@ -184,13 +183,18 @@ fn motion() -> bool {
     on.as_bool()
 }
 
+/// The fans on screen turn.
+fn moves(u: &Ui) -> bool {
+    u.motion && u.view.turning()
+}
+
 /// Starts or stops the animation to fit what is on screen.
 fn animate(hwnd: HWND) {
     let Some(st) = (unsafe { state(hwnd) }) else { return };
     let wanted = {
         let Ok(mut u) = st.try_borrow_mut() else { return };
         u.last_frame = Instant::now();
-        u.motion || u.mic.is_some()
+        moves(&u) || u.mic.is_some()
     };
     unsafe {
         if wanted && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
@@ -206,7 +210,7 @@ fn on_frame(hwnd: HWND) {
     let u = &mut *st.borrow_mut();
     let dt = u.last_frame.elapsed().as_secs_f32().min(0.2);
     u.last_frame = Instant::now();
-    if u.motion {
+    if moves(u) {
         u.view.spin(dt);
     }
     if listen(u) {
@@ -301,10 +305,26 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
             }
             // Only the file: what is in force came with an earlier `Apply` and may have newer edits.
             Action::Save(c) => {
+                {
+                    let u = &mut *st.borrow_mut();
+                    match u.dir.as_ref().map_or(Ok(()), |d| c.save(&d.join("config.toml"))) {
+                        Ok(()) => u.view.saved(*c),
+                        Err(e) => u.view.message(&format!("Save failed: {e}")),
+                    }
+                }
+                animate(hwnd);
+            }
+            Action::Settings => {
                 let u = &mut *st.borrow_mut();
-                match u.dir.as_ref().map_or(Ok(()), |d| c.save(&d.join("config.toml"))) {
-                    Ok(()) => u.view.saved(*c),
-                    Err(e) => u.view.message(&format!("Save failed: {e}")),
+                let s = if u.dir.is_some() { shell::startup() } else { shell::Startup::default() };
+                u.view.open_settings(s);
+            }
+            Action::Startup(s) => {
+                let u = &mut *st.borrow_mut();
+                if let Some(d) = &u.dir
+                    && let Err(e) = shell::set_startup(s, d)
+                {
+                    u.view.message(&format!("Start with Windows: {e}"));
                 }
             }
             Action::Pause => {
@@ -344,6 +364,7 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
                 st.borrow_mut().mic = on.then(monitor::start);
                 animate(hwnd);
             }
+            Action::Close if st.borrow().view.quits() => return quit(hwnd),
             Action::Close => {
                 {
                     // Nobody expects a closed window to listen.
@@ -383,11 +404,10 @@ fn quit(hwnd: HWND) {
 
 fn tray_menu(hwnd: HWND) {
     let Some(st) = (unsafe { state(hwnd) }) else { return };
-    let (profiles, idle, busy, real) = {
+    let (profiles, idle, busy) = {
         let u = st.borrow();
-        (u.view.profiles(), u.view.idle(), u.view.busy(), u.dir.is_some())
+        (u.view.profiles(), u.view.idle(), u.view.busy())
     };
-    let auto = real && shell::autostart();
     let picked = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let add = |id: usize, text: &str, on: bool| {
@@ -405,9 +425,6 @@ fn tray_menu(hwnd: HWND) {
             line();
             add(PAUSE, if idle { "Resume" } else { "Pause" }, false);
         }
-        if real {
-            add(AUTOSTART, "Start with Windows", auto);
-        }
         line();
         add(QUIT, "Quit", false);
         let mut p = POINT::default();
@@ -423,14 +440,6 @@ fn tray_menu(hwnd: HWND) {
         0 => {}
         OPEN => show(hwnd),
         PAUSE => run_actions(hwnd, vec![if idle { Action::Resume } else { Action::Pause }]),
-        AUTOSTART => {
-            let u = &mut *st.borrow_mut();
-            if let Some(d) = &u.dir
-                && let Err(e) = shell::set_autostart(!auto, d)
-            {
-                u.view.message(&format!("Start with Windows: {e}"));
-            }
-        }
         QUIT => quit(hwnd),
         n => {
             let acts = st.borrow_mut().view.choose_profile(n - PROFILES);

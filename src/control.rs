@@ -909,6 +909,7 @@ mod tests {
                 apps: vec![],
                 fans: drives,
             }],
+            ..Config::default()
         }
     }
 

@@ -10,6 +10,7 @@ use crate::{
     model::{FanModel, Model},
     monitor::{self, Heard},
     optimize::{self, Forecast, interp},
+    shell::Startup,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -69,7 +70,11 @@ pub enum Action {
     Use(Arc<Report>),
     /// The result was dealt with: clear `Shared::calibration`.
     DismissCalibration,
-    /// Close the window; rpm goes on in the tray.
+    /// The user wants the settings: answer with `View::open_settings`.
+    Settings,
+    /// Start with Windows like this from now on.
+    Startup(Startup),
+    /// Close the window. rpm goes on in the tray, unless `View::quits`.
     Close,
     /// Drag the window by its title bar from here on.
     MoveWindow,
@@ -79,9 +84,10 @@ pub enum Action {
 const TITLE_H: i32 = 20;
 const PROFILE: Rect = Rect::new(10, 26, 170, 22);
 /// Switches the microphone. Its level is next to it.
-const MIC: Rect = Rect::new(188, 26, 28, 22);
+const MIC: Rect = Rect::new(188, 26, 27, 22);
 const LEVEL: Rect = Rect::new(222, 26, 70, 22);
-const TEMPS: Rect = Rect::new(292, 26, 210, 22);
+const TEMPS: Rect = Rect::new(292, 26, 174, 22);
+const COG: Rect = Rect::new(474, 26, 28, 22);
 const LIST: Rect = Rect::new(8, 52, 496, 172);
 const LIST_Y: i32 = 54;
 const ROW_H: i32 = 28;
@@ -97,34 +103,34 @@ const SLOWER: f32 = 40.0;
 /// Folder tabs of the lower half.
 const PANELS: [(Panel, &str, Rect); 3] = [
     (Panel::Curve, "Fan curve", Rect::new(12, 230, 92, 21)),
-    (Panel::Sound, "Sound", Rect::new(108, 230, 72, 21)),
+    (Panel::Sound, "Noise", Rect::new(108, 230, 72, 21)),
     (Panel::Compare, "Compare", Rect::new(184, 230, 84, 21)),
 ];
 
 // Sound panel: the number on the left, the waveform above the level of the last 80 seconds on the right.
-const BIG_Y: i32 = 262;
-const SIDE: Rect = Rect::new(16, 314, 124, 16);
-const ZERO: Rect = Rect::new(16, 356, 120, 24);
+const BIG_Y: i32 = 284;
+/// What the number is compared with, below it. Both are in the middle of this width.
+const SIDE: Rect = Rect::new(8, 330, 144, 16);
 const TURN_ON: Rect = Rect::new(166, 328, 180, 24);
 const WAVE: Rect = Rect::new(178, 258, 326, 48);
 const HISTORY: Rect = Rect::new(178, 312, 326, 68);
 /// Columns of the level graph per second.
 const PER_SEC: usize = 4;
 
-// Compare panel: the table on the left, sound above temperature on the right.
-const LOADS: [(&str, Rect); 3] = [
-    ("CPU load", Rect::new(12, 256, 84, 22)),
-    ("GPU load", Rect::new(100, 256, 84, 22)),
-    ("Both", Rect::new(188, 256, 54, 22)),
+// Compare panel: a row of bars per profile, for one thing that the PC does.
+/// Name, load of the CPU and of the GPU (1 is as in the calibration), button.
+const SCENES: [(&str, [f32; 2], Rect); 4] = [
+    ("Idle", [0.0, 0.0], Rect::new(122, 256, 60, 22)),
+    ("Light use", [0.3, 0.1], Rect::new(188, 256, 86, 22)),
+    ("Gaming", [0.4, 1.0], Rect::new(280, 256, 76, 22)),
+    ("Full load", [1.0, 1.0], Rect::new(362, 256, 86, 22)),
 ];
 const CMP_HEAD: i32 = 282;
-const CMP_ROW: i32 = 299;
+const CMP_ROW: i32 = 300;
 const CMP_ROWS: usize = 6;
-const CMP_DB: Rect = Rect::new(284, 258, 220, 59);
-const CMP_TEMP: Rect = Rect::new(284, 322, 220, 59);
-/// Loads that a line is calculated for.
-const STEPS: usize = 21;
-const CMP_EMPTY: &str = "Calibrate first: it measures how loud each fan is and how well it cools. Then this shows the sound and the temperature of every profile at any load.";
+/// Longest bar.
+const CMP_BAR: i32 = 72;
+const CMP_EMPTY: &str = "Calibrate first: it measures how loud each fan is and how well it cools. Then this shows the noise and the temperatures of every profile.";
 const MODE: Rect = Rect::new(12, 256, 170, 22);
 const TAB_CPU: Rect = Rect::new(192, 256, 92, 22);
 const TAB_GPU: Rect = Rect::new(290, 256, 92, 22);
@@ -141,6 +147,17 @@ const REVERT: Rect = Rect::new(328, 430, 80, 24);
 const SAVE: Rect = Rect::new(420, 430, 80, 24);
 const FAN_DLG: Rect = Rect::new(40, 40, 432, 300);
 const PROFILE_DLG: Rect = Rect::new(40, 24, 432, 352);
+const SETTINGS_DLG: Rect = Rect::new(76, 56, 360, 264);
+const SET_BOOT: Rect = Rect::new(96, 90, 320, 18);
+const SET_DELAY: Rect = Rect::new(170, 114, 190, 22);
+const SET_HIDDEN: Rect = Rect::new(115, 142, 300, 18);
+const SET_TRAY: Rect = Rect::new(96, 180, 320, 18);
+const SET_DOUBLE: Rect = Rect::new(96, 204, 320, 18);
+const SET_TURN: Rect = Rect::new(96, 228, 320, 18);
+const SET_OK: Rect = Rect::new(336, 276, 80, 24);
+const SET_CANCEL: Rect = Rect::new(244, 276, 80, 24);
+/// Seconds between signing in and the start of rpm.
+const DELAYS: [(u32, &str); 3] = [(0, "Right after sign-in"), (30, "30 seconds later"), (120, "2 minutes later")];
 
 // Calibration panel, from y 232 down. Its buttons sit on one row, y 440.
 const CAL_WIDTH: i32 = 480;
@@ -202,14 +219,12 @@ enum Panel {
 enum Focus {
     Profile,
     Mic,
+    Settings,
     Fans,
     Panel(Panel),
-    Zero,
     TurnOn,
-    /// Index into `LOADS`.
-    Load(usize),
-    /// The load that the table of the comparison is for.
-    Cursor,
+    /// Index into `SCENES`.
+    Scene(usize),
     Mode,
     CpuTab,
     GpuTab,
@@ -232,6 +247,12 @@ enum Focus {
     StopCase,
     StopGpu,
     Apps,
+    Boot,
+    Delay,
+    Hidden,
+    Tray,
+    Double,
+    Turn,
     Ok,
     Cancel,
     // Calibration panel.
@@ -287,10 +308,10 @@ enum Pick {
     Edit,
     New,
     Delete,
-    Double,
     Pause,
     Mode(Choice),
     Role(Role),
+    Delay(u32),
     /// Index into the usable microphones, `None` for "No microphone".
     Mic(Option<usize>),
 }
@@ -329,6 +350,14 @@ enum Dialog {
         stop_gpu: bool,
         apps: String,
         msg: String,
+    },
+    Settings {
+        start: Startup,
+        /// rpm starts with Windows at the moment.
+        was_on: bool,
+        tray: bool,
+        double: bool,
+        turn: bool,
     },
 }
 
@@ -388,14 +417,12 @@ struct Sound {
     /// Power, averaged over about a second.
     slow: Option<f32>,
     quietest: f32,
-    /// Level that the user wants to see as 0.
-    zero: Option<f32>,
 }
 
 impl Sound {
     fn new(state: Listening) -> Self {
         let (wave, history) = (VecDeque::new(), VecDeque::new());
-        Self { state, wave, history, sum: (0.0, 0), slow: None, quietest: f32::INFINITY, zero: None }
+        Self { state, wave, history, sum: (0.0, 0), slow: None, quietest: f32::INFINITY }
     }
 }
 
@@ -406,8 +433,7 @@ struct Line {
     /// `None` for the stored version of a profile with unsaved changes.
     profile: Option<usize>,
     active: bool,
-    /// At `STEPS` loads from idle to full.
-    at: Vec<Option<Forecast>>,
+    at: Option<Forecast>,
 }
 
 pub struct View {
@@ -423,6 +449,8 @@ pub struct View {
     tab: Tab,
     point: usize,
     focus: Focus,
+    /// The user moves the focus with Tab, so it is shown. A click ends that.
+    tabbed: bool,
     drag: Option<Drag>,
     menu: Option<Menu>,
     dialog: Option<Dialog>,
@@ -448,14 +476,11 @@ pub struct View {
     frames: Vec<Canvas>,
     /// Speed shown and angle in turns, by row key.
     spins: BTreeMap<String, (f32, f32)>,
-    /// Which load is compared: index into `LOADS`.
-    family: usize,
-    /// Load that the table is for, 0-1.
-    cursor: f32,
+    /// What the profiles are compared at: index into `SCENES`.
+    scene: usize,
     lines: Vec<Line>,
     /// What `lines` was calculated from.
     lines_of: Option<(Config, Config, usize)>,
-    watts: [Option<f32>; 2],
 }
 
 impl View {
@@ -472,6 +497,7 @@ impl View {
             tab: Tab::Cpu,
             point: 0,
             focus: Focus::Fans,
+            tabbed: false,
             drag: None,
             menu: None,
             dialog: None,
@@ -494,11 +520,9 @@ impl View {
                 })
                 .collect(),
             spins: BTreeMap::new(),
-            family: 2,
-            cursor: 1.0,
+            scene: 2,
             lines: Vec::new(),
             lines_of: None,
-            watts: [None, None],
         }
     }
 
@@ -556,7 +580,6 @@ impl View {
             }
         }
         let temp = |pred: fn(&str) -> bool| snap.temps.iter().find(|t| pred(&t.id)).and_then(|t| finite(t.celsius));
-        self.watts = [finite(snap.cpu_watts), finite(snap.gpu_watts)];
         self.temps = [temp(|id| id == "cpu"), temp(|id| is_card(id) && !id.contains('/'))];
         self.idle = s.idle;
         self.running = s.profile.clone();
@@ -594,6 +617,11 @@ impl View {
     }
 
     fn input_to(&mut self, i: Input) -> Vec<Action> {
+        match i {
+            Input::Key(Key::Tab | Key::BackTab) => self.tabbed = true,
+            Input::Down(..) | Input::Double(..) => self.tabbed = false,
+            _ => {}
+        }
         // Any press or key dismisses a message, so it stays until the user has seen it.
         if matches!(i, Input::Down(..) | Input::Key(_)) {
             self.message = None;
@@ -623,6 +651,7 @@ impl View {
     /// The whole window, always `WIDTH` x `HEIGHT`.
     pub fn draw(&self) -> Canvas {
         let mut c = Canvas::new(WIDTH, HEIGHT);
+        c.rings = self.tabbed;
         self.draw_main(&mut c);
         if let Some(d) = &self.dialog {
             self.draw_dialog(&mut c, d);
@@ -684,6 +713,28 @@ impl View {
     /// Window scale chosen by the user, 1 or 2.
     pub fn scale(&self) -> i32 {
         i32::from(self.cfg.scale)
+    }
+
+    /// Closing the window ends rpm. Not during a calibration, which goes on without the window.
+    pub fn quits(&self) -> bool {
+        self.cfg.quit_on_close && !self.cal_active()
+    }
+
+    /// The fans in the window turn.
+    pub fn turning(&self) -> bool {
+        !self.cfg.still_fans
+    }
+
+    /// Answer to `Action::Settings`.
+    pub fn open_settings(&mut self, start: Startup) {
+        self.dialog = Some(Dialog::Settings {
+            start,
+            was_on: start.on,
+            tray: !self.cfg.quit_on_close,
+            double: self.cfg.scale == 2,
+            turn: self.turning(),
+        });
+        self.focus = Focus::Boot;
     }
 
     // ----- state helpers -------------------------------------------------------------------
@@ -825,7 +876,7 @@ impl View {
             (Panel::Sound, Listening::On(name)) => format!("{}. Nothing is recorded.", short(name)),
             (Panel::Sound, _) => String::new(),
             (Panel::Compare, _) if self.lines.is_empty() => String::new(),
-            (Panel::Compare, _) => "Point at the graphs to read them. Click a profile to use it.".into(),
+            (Panel::Compare, _) => "Shorter bars are quieter and cooler. Click a profile to use it.".into(),
         }
     }
 
@@ -871,7 +922,7 @@ impl View {
     fn set_message_in_dialog(&mut self, text: String) {
         match &mut self.dialog {
             Some(Dialog::Fan { msg, .. } | Dialog::Profile { msg, .. }) => *msg = text,
-            None => {}
+            Some(Dialog::Settings { .. }) | None => {}
         }
     }
 
@@ -895,7 +946,6 @@ impl View {
             }
             Input::Move(x, y) => {
                 self.drag_move(x, y);
-                self.point_at_load(x, y);
                 vec![]
             }
             Input::Up(..) => self.drag_end(),
@@ -925,6 +975,10 @@ impl View {
         if MIC.contains(x, y) {
             self.focus = Focus::Mic;
             return self.switch_mic();
+        }
+        if COG.contains(x, y) {
+            self.focus = Focus::Settings;
+            return vec![Action::Settings];
         }
         if let Some((p, ..)) = PANELS.iter().find(|p| p.2.contains(x, y)) {
             self.show_panel(*p);
@@ -980,19 +1034,10 @@ impl View {
         vec![Action::Listen(on)]
     }
 
-    fn set_zero(&mut self) {
-        self.sound.zero = self.sound.slow.map(|p| 10.0 * p.log10());
-    }
-
     fn sound_down(&mut self, x: i32, y: i32) -> Vec<Action> {
         let off = self.sound.state == Listening::Off;
         if off && TURN_ON.contains(x, y) {
             return self.switch_mic();
-        }
-        if !off && ZERO.contains(x, y) {
-            self.focus = Focus::Zero;
-            self.set_zero();
-            return vec![];
         }
         self.buttons_at(x, y)
     }
@@ -1001,14 +1046,9 @@ impl View {
         if self.lines.is_empty() {
             return self.buttons_at(x, y);
         }
-        if let Some(i) = LOADS.iter().position(|l| l.1.contains(x, y)) {
-            self.family = i;
-            self.focus = Focus::Load(i);
-            return vec![];
-        }
-        if CMP_DB.contains(x, y) || CMP_TEMP.contains(x, y) {
-            self.focus = Focus::Cursor;
-            self.point_at_load(x, y);
+        if let Some(i) = SCENES.iter().position(|s| s.2.contains(x, y)) {
+            self.scene = i;
+            self.focus = Focus::Scene(i);
             return vec![];
         }
         let line = self.lines.iter().enumerate().find(|(n, _)| compare_row(*n).contains(x, y));
@@ -1018,15 +1058,6 @@ impl View {
         self.buttons_at(x, y)
     }
 
-    /// The table follows the pointer over the graphs.
-    fn point_at_load(&mut self, x: i32, y: i32) {
-        let over = CMP_DB.contains(x, y) || CMP_TEMP.contains(x, y);
-        if self.panel == Panel::Compare && over {
-            let r = CMP_DB.inset(1);
-            self.cursor = ((x - r.x) as f32 / (r.w - 1) as f32).clamp(0.0, 1.0);
-        }
-    }
-
     /// Recalculates the comparison if it is on screen and something that it depends on has changed.
     fn compare_profiles(&mut self) {
         if self.panel != Panel::Compare || self.cal_active() {
@@ -1034,11 +1065,11 @@ impl View {
             self.lines_of = None;
             return;
         }
-        let same = |o: &(Config, Config, usize)| o.0 == self.cfg && o.1 == self.stored && o.2 == self.family;
+        let same = |o: &(Config, Config, usize)| o.0 == self.cfg && o.1 == self.stored && o.2 == self.scene;
         if self.lines_of.as_ref().is_some_and(same) {
             return;
         }
-        self.lines_of = Some((self.cfg.clone(), self.stored.clone(), self.family));
+        self.lines_of = Some((self.cfg.clone(), self.stored.clone(), self.scene));
         self.lines.clear();
         let Some(m) = &self.model else { return };
         let active = self.active();
@@ -1046,9 +1077,7 @@ impl View {
             name: name.into(),
             profile,
             active: profile == Some(active),
-            at: (0..STEPS)
-                .map(|i| optimize::forecast(m, &p.fans, self.family, i as f32 / (STEPS - 1) as f32))
-                .collect(),
+            at: optimize::forecast(m, &p.fans, SCENES[self.scene].1),
         };
         let mut lines = Vec::new();
         for (i, p) in self.cfg.profiles.iter().enumerate() {
@@ -1066,10 +1095,9 @@ impl View {
 
     /// Level that counts as 0 dB, and what it is.
     fn reference(&self) -> (f32, &'static str) {
-        match (self.sound.zero, self.model.as_ref().and_then(Model::room)) {
-            (Some(z), _) => (z, "over your zero"),
-            (None, Some(room)) => (room, "over quiet room"),
-            (None, None) => (self.sound.quietest, "over quietest"),
+        match self.model.as_ref().and_then(Model::room) {
+            Some(room) => (room, "above quiet room"),
+            None => (self.sound.quietest, "above quietest"),
         }
     }
 
@@ -1191,13 +1219,11 @@ impl View {
             },
             Key::Left => match self.focus {
                 Focus::Curve => self.nudge_point(-1, 0),
-                Focus::Cursor => self.nudge_cursor(-0.05),
                 Focus::Slider => self.nudge_slider(-1.0),
                 _ => vec![],
             },
             Key::Right => match self.focus {
                 Focus::Curve => self.nudge_point(1, 0),
-                Focus::Cursor => self.nudge_cursor(0.05),
                 Focus::Slider => self.nudge_slider(1.0),
                 _ => vec![],
             },
@@ -1234,16 +1260,13 @@ impl View {
                 vec![]
             }
             Focus::Mic | Focus::TurnOn => self.switch_mic(),
+            Focus::Settings => vec![Action::Settings],
             Focus::Panel(p) => {
                 self.show_panel(p);
                 vec![]
             }
-            Focus::Zero => {
-                self.set_zero();
-                vec![]
-            }
-            Focus::Load(i) => {
-                self.family = i;
+            Focus::Scene(i) => {
+                self.scene = i;
                 vec![]
             }
             Focus::CpuTab => {
@@ -1261,11 +1284,6 @@ impl View {
             _ if enter => self.save(),
             _ => vec![],
         }
-    }
-
-    fn nudge_cursor(&mut self, d: f32) -> Vec<Action> {
-        self.cursor = (self.cursor + d).clamp(0.0, 1.0);
-        vec![]
     }
 
     fn nudge_slider(&mut self, d: f32) -> Vec<Action> {
@@ -1302,7 +1320,7 @@ impl View {
 
     /// Focus stops of the main window, in Tab order, for the current state.
     fn stops(&self) -> Vec<Focus> {
-        let mut v = vec![Focus::Profile, Focus::Mic, Focus::Fans];
+        let mut v = vec![Focus::Profile, Focus::Mic, Focus::Settings, Focus::Fans];
         v.extend(PANELS.map(|p| Focus::Panel(p.0)));
         match self.panel {
             Panel::Curve => {
@@ -1314,9 +1332,9 @@ impl View {
                 }
             }
             Panel::Sound if self.sound.state == Listening::Off => v.push(Focus::TurnOn),
-            Panel::Sound => v.push(Focus::Zero),
+            Panel::Sound => {}
             Panel::Compare if self.lines.is_empty() => {}
-            Panel::Compare => v.extend([Focus::Load(0), Focus::Load(1), Focus::Load(2), Focus::Cursor]),
+            Panel::Compare => v.extend((0..SCENES.len()).map(Focus::Scene)),
         }
         v.extend([Focus::Calibrate, Focus::Info, Focus::Revert, Focus::Save]);
         v
@@ -1360,7 +1378,6 @@ impl View {
         items.push(("New Profile".into(), Pick::New, false));
         items.push(("Delete Profile".into(), Pick::Delete, false));
         items.push(sep());
-        items.push(("Double Size".into(), Pick::Double, self.cfg.scale == 2));
         items.push((if self.idle { "Resume" } else { "Pause rpm" }.into(), Pick::Pause, false));
         self.menu = Some(Menu::new(PROFILE.x, PROFILE.y + PROFILE.h, items));
     }
@@ -1391,6 +1408,14 @@ impl View {
         let cur = *role;
         let items = ROLES.iter().map(|&r| (role_name(r).to_string(), Pick::Role(r), r == cur)).collect();
         self.menu = Some(Menu::new(170, 128, items));
+        vec![]
+    }
+
+    fn open_delay_menu(&mut self) -> Vec<Action> {
+        if let Some(Dialog::Settings { start, .. }) = &self.dialog {
+            let items = DELAYS.iter().map(|&(s, t)| (t.to_string(), Pick::Delay(s), s == start.delay)).collect();
+            self.menu = Some(Menu::new(SET_DELAY.x, SET_DELAY.y + SET_DELAY.h, items));
+        }
         vec![]
     }
 
@@ -1462,10 +1487,6 @@ impl View {
                 }
                 vec![self.apply()]
             }
-            Pick::Double => {
-                self.cfg.scale = 3 - self.cfg.scale;
-                vec![self.apply(), Action::Save(Box::new(Config { scale: self.cfg.scale, ..self.stored.clone() }))]
-            }
             Pick::Pause => vec![if self.idle { Action::Resume } else { Action::Pause }],
             Pick::Mic(i) => {
                 if let Cal::Ask { pick, .. } = &mut self.cal {
@@ -1474,6 +1495,12 @@ impl View {
                 vec![]
             }
             Pick::Mode(c) => self.set_mode(c),
+            Pick::Delay(s) => {
+                if let Some(Dialog::Settings { start, .. }) = &mut self.dialog {
+                    start.delay = s;
+                }
+                vec![]
+            }
             Pick::Role(r) => {
                 if let Some(Dialog::Fan { role, .. }) = &mut self.dialog {
                     *role = r;
@@ -1593,22 +1620,23 @@ impl View {
             Input::Key(Key::BackTab) => self.dialog_cycle(-1),
             Input::Key(Key::Enter) => match self.focus {
                 Focus::Role => self.open_role_menu(),
+                Focus::Delay => self.open_delay_menu(),
                 Focus::Cancel => self.cancel(),
                 _ => self.dialog_ok(),
             },
             Input::Key(Key::Space) => match self.focus {
                 Focus::Role => self.open_role_menu(),
-                Focus::StopCase | Focus::StopGpu => {
-                    self.toggle(self.focus);
-                    vec![]
-                }
+                Focus::Delay => self.open_delay_menu(),
                 Focus::Ok => self.dialog_ok(),
                 Focus::Cancel => self.cancel(),
                 f if is_text(f) => {
                     self.push_char(' ');
                     vec![]
                 }
-                _ => vec![],
+                f => {
+                    self.toggle(f);
+                    vec![]
+                }
             },
             Input::Key(Key::Backspace) => {
                 if let Some(s) = self.text_mut(self.focus) {
@@ -1647,13 +1675,17 @@ impl View {
     }
 
     fn toggle(&mut self, f: Focus) {
-        if let Some(Dialog::Profile { stop_case, stop_gpu, .. }) = &mut self.dialog {
-            match f {
-                Focus::StopCase => *stop_case = !*stop_case,
-                Focus::StopGpu => *stop_gpu = !*stop_gpu,
-                _ => {}
-            }
-        }
+        let on = match (&mut self.dialog, f) {
+            (Some(Dialog::Profile { stop_case, .. }), Focus::StopCase) => stop_case,
+            (Some(Dialog::Profile { stop_gpu, .. }), Focus::StopGpu) => stop_gpu,
+            (Some(Dialog::Settings { start, .. }), Focus::Boot) => &mut start.on,
+            (Some(Dialog::Settings { start, .. }), Focus::Hidden) => &mut start.hidden,
+            (Some(Dialog::Settings { tray, .. }), Focus::Tray) => tray,
+            (Some(Dialog::Settings { double, .. }), Focus::Double) => double,
+            (Some(Dialog::Settings { turn, .. }), Focus::Turn) => turn,
+            _ => return,
+        };
+        *on = !*on;
     }
 
     fn nudge_gamma(&mut self, d: f32) -> Vec<Action> {
@@ -1693,6 +1725,7 @@ impl View {
                 Focus::Ok,
                 Focus::Cancel,
             ],
+            Some(d @ Dialog::Settings { .. }) => dialog_controls(d).into_iter().map(|c| c.0).collect(),
             None => return vec![],
         };
         let i = stops.iter().position(|&f| f == self.focus).map_or(0, |i| i as i32);
@@ -1706,15 +1739,16 @@ impl View {
         if Canvas::close_box(Rect::new(r.x + 1, r.y + 1, r.w - 4, TITLE_H)).inset(-2).contains(x, y) {
             return self.cancel();
         }
+        // The cog stays in reach beside its dialog, and closes it again.
+        if matches!(d, Dialog::Settings { .. }) && COG.contains(x, y) {
+            return self.cancel();
+        }
         let hit = dialog_controls(d).into_iter().find(|(_, rc)| rc.contains(x, y));
         let Some((f, _)) = hit else { return vec![] };
         self.focus = f;
         match f {
             Focus::Role => self.open_role_menu(),
-            Focus::StopCase | Focus::StopGpu => {
-                self.toggle(f);
-                vec![]
-            }
+            Focus::Delay => self.open_delay_menu(),
             Focus::Gamma => {
                 self.drag = Some(Drag::Gamma);
                 self.gamma_to(x);
@@ -1722,7 +1756,10 @@ impl View {
             }
             Focus::Ok => self.dialog_ok(),
             Focus::Cancel => self.cancel(),
-            _ => vec![],
+            _ => {
+                self.toggle(f);
+                vec![]
+            }
         }
     }
 
@@ -1743,12 +1780,35 @@ impl View {
                 Focus::Apps => Some(apps),
                 _ => None,
             },
+            Dialog::Settings { .. } => None,
         }
     }
 
     fn dialog_ok(&mut self) -> Vec<Action> {
         let Some(d) = self.dialog.clone() else { return vec![] };
         match d {
+            // Stored at once. Unsaved edits of the curves stay unsaved.
+            Dialog::Settings { start, was_on, tray, double, turn } => {
+                let set = |c: &Config| Config {
+                    scale: if double { 2 } else { 1 },
+                    quit_on_close: !tray,
+                    still_fans: !turn,
+                    ..c.clone()
+                };
+                let stored = set(&self.stored);
+                self.cfg = set(&self.cfg);
+                self.dialog = None;
+                self.focus = Focus::Settings;
+                let mut acts = vec![];
+                if stored != self.stored {
+                    acts.extend([self.apply(), Action::Save(Box::new(stored))]);
+                }
+                // Also when nothing changed: it brings the copy that Windows starts up to date.
+                if start.on || was_on {
+                    acts.push(Action::Startup(start));
+                }
+                acts
+            }
             Dialog::Fan { ids, name, role, min, max, start, stop, .. } => {
                 match fan_form(&name, &min, &max, &start, &stop) {
                     Err(e) => self.set_message_in_dialog(e),
@@ -2097,9 +2157,6 @@ impl View {
         let f = self.focus;
         c.frame(Rect::new(0, 0, WIDTH, HEIGHT));
         c.title_bar(Rect::new(0, 0, WIDTH, TITLE_H), "rpm", true);
-        let logo = (WIDTH - text_width("rpm")) / 2 - 24;
-        c.fill(Rect::new(logo - 4, 1, 24, TITLE_H - 2), Ink::White);
-        c.small_fan(logo, 2);
         let on = self.sound.state != Listening::Off;
         c.button(MIC, "", Button { pressed: on, focus: f == Focus::Mic, ..Button::default() });
         draw_mic(c, MIC.x + MIC.w / 2, MIC.y + 4, if on { Ink::White } else { Ink::Black });
@@ -2109,6 +2166,13 @@ impl View {
         c.popup(PROFILE, &self.profile_label(), f == Focus::Profile);
         let temps = format!("CPU {}°  GPU {}°", temp_text(self.temps[0]), temp_text(self.temps[1]));
         c.text_in(TEMPS, &temps, Align::Right);
+        let open = matches!(self.dialog, Some(Dialog::Settings { .. }));
+        c.button(COG, "", Button { pressed: open, ..Button::default() });
+        draw_cog(c, COG.x + 6, COG.y + 3, if open { Ink::White } else { Ink::Black });
+        if f == Focus::Settings {
+            // Around the cog, which fills the button.
+            c.dotted(COG.inset(2), Ink::Black);
+        }
         self.draw_list(c);
         if self.cal_active() {
             c.fill(Rect::new(1, 232, WIDTH - 2, 1), Ink::Black);
@@ -2151,7 +2215,7 @@ impl View {
             }
             c.text_in(Rect::new(r.x, r.y + 1, r.w, r.h - 2), name, Align::Centre);
             if self.focus == Focus::Panel(p) {
-                dotted(c, Rect::new(r.x + 3, r.y + 2, r.w - 6, r.h - 4));
+                c.dotted(Rect::new(r.x + 3, r.y + 2, r.w - 6, r.h - 4), Ink::Black);
             }
         }
     }
@@ -2167,11 +2231,12 @@ impl View {
         let Some(db) = self.heard() else {
             return c.text_in(Rect::new(16, 316, 480, 16), "Listening...", Align::Centre);
         };
-        let w = c.text_big(16, BIG_Y, &format!("{:+.0}", whole(db)), 3);
-        c.text(16 + w + 2, BIG_Y + 24, "dB");
+        let number = format!("{:+.0}", whole(db));
+        let x = SIDE.x + (SIDE.w - 3 * text_width(&number) - text_width("dB")) / 2;
+        let w = c.text_big(x, BIG_Y, &number, 3);
+        c.text(x + w, BIG_Y + 24, "dB");
         let (zero, of) = self.reference();
-        c.text_in(SIDE, of, Align::Left);
-        c.button(ZERO, "Set zero here", Button { focus: self.focus == Focus::Zero, ..Button::default() });
+        c.text_in(SIDE, of, Align::Centre);
 
         c.frame(WAVE);
         let r = WAVE.inset(1);
@@ -2234,110 +2299,39 @@ impl View {
             }
             return;
         }
-        for (i, (name, r)) in LOADS.iter().enumerate() {
-            let st = Button { pressed: self.family == i, focus: self.focus == Focus::Load(i), ..Button::default() };
+        c.text_in(Rect::new(14, 256, 104, 22), "When the PC is", Align::Left);
+        for (i, (name, _, r)) in SCENES.iter().enumerate() {
+            let st = Button { pressed: self.scene == i, focus: self.focus == Focus::Scene(i), ..Button::default() };
             c.button(*r, name, st);
         }
-        let load = match (self.cursor * 100.0).round() {
-            0.0 => "Idle".to_string(),
-            100.0 => "Full load".into(),
-            p => format!("{p:.0}% load"),
-        };
-        let [_, db, cpu, gpu] = compare_columns(CMP_HEAD);
-        c.text_in(Rect::new(12, CMP_HEAD, 120, 16), &load, Align::Left);
-        for (r, s) in [(db, "dB"), (cpu, "CPU"), (gpu, "GPU")] {
-            c.text_in(r, s, Align::Right);
+        for l in self.lines.iter().enumerate() {
+            let r = compare_row(l.0);
+            c.text_in(Rect::new(14, r.y, 104, 16), &l.1.name, Align::Left);
         }
-        for (n, l) in self.lines.iter().enumerate() {
-            let r = compare_row(n);
-            for x in 0..22 {
-                if ink(l, x) {
-                    c.fill(Rect::new(12 + x, r.y + 8, 1, if l.active { 2 } else { 1 }), Ink::Black);
-                }
-            }
-            let [name, db, cpu, gpu] = compare_columns(r.y);
-            c.text_in(name, &l.name, Align::Left);
-            let f = l.at[(self.cursor * (STEPS - 1) as f32).round() as usize];
-            c.text_in(db, &f.map_or("--".into(), |f| format!("{:+.0}", whole(f.db))), Align::Right);
-            c.text_in(cpu, &format!("{}°", temp_text(f.map(|f| f.cpu))), Align::Right);
-            c.text_in(gpu, &format!("{}°", temp_text(f.map(|f| f.gpu))), Align::Right);
-            if l.active {
-                c.fill(r, Ink::Invert);
-            }
-        }
-
-        let family = self.family;
-        let temp = |f: &Forecast| [f.cpu, f.gpu, f.cpu.max(f.gpu)][family];
-        let now_temp = match (family, self.temps) {
-            (0, [t, _]) | (1, [_, t]) => t,
-            (_, [a, b]) => a.zip(b).map(|(a, b)| a.max(b)),
-        };
-        // A zero of the user's own is not the zero of the graph, and without a calibrated room there is none.
-        let known = self.sound.zero.is_none() && self.model.as_ref().and_then(Model::room).is_some();
-        let now_db = self.heard().filter(|_| known);
-        let load = self.load_now();
-        self.draw_lines(c, CMP_DB, "Sound, dB", [0.0, 9.0], |f| f.db, load.zip(now_db));
-        let title = ["CPU, °C", "GPU, °C", "Hotter one, °C"][family];
-        self.draw_lines(c, CMP_TEMP, title, [45.0, 60.0], temp, load.zip(now_temp));
-        let axis = Rect::new(CMP_TEMP.x, CMP_TEMP.y + CMP_TEMP.h + 2, CMP_TEMP.w, 16);
-        for (s, to) in [("idle", Align::Left), ("load", Align::Centre), ("full", Align::Right)] {
-            c.text_in(axis, s, to);
-        }
-    }
-
-    /// The load that the comparison is about, as the PC has it now.
-    fn load_now(&self) -> Option<f32> {
-        let [cpu, gpu] = optimize::load_of(self.model.as_ref()?, [self.watts[0]?, self.watts[1]?]);
-        Some([cpu, gpu, (cpu + gpu) / 2.0][self.family])
-    }
-
-    /// One graph over the load. Its axis always covers `least`. `now` is the load and the value at the moment.
-    fn draw_lines(
-        &self,
-        c: &mut Canvas,
-        r: Rect,
-        title: &str,
-        least: [f32; 2],
-        value: impl Fn(&Forecast) -> f32,
-        now: Option<(f32, f32)>,
-    ) {
-        let inner = r.inset(1);
-        let all = self.lines.iter().flat_map(|l| l.at.iter().flatten()).map(&value).chain(now.map(|n| n.1));
-        // The title has a strip of its own, so no line runs through it.
-        let plot = Rect::new(inner.x, inner.y + 14, inner.w, inner.h - 14);
-        let axis = Axis::new(plot, all.fold(least, |[a, b], v| [a.min(v), b.max(v)]));
-        axis.draw(c, r);
-        let x_at = |load: f32| inner.x + (load * (inner.w - 1) as f32).round() as i32;
-        for y in (inner.y..inner.y + inner.h).step_by(2) {
-            c.fill(Rect::new(x_at(self.cursor), y, 1, 1), Ink::Black);
-        }
-        c.fill(Rect::new(inner.x, inner.y, text_width(title) + 6, 14), Ink::White);
-        c.text(inner.x + 3, inner.y, title);
-        // The chosen profile last, on top of the others.
-        let (front, back): (Vec<&Line>, Vec<&Line>) = self.lines.iter().partition(|l| l.active);
-        for l in back.into_iter().chain(front) {
-            let mut last = None;
-            for x in 0..inner.w {
-                let at = x as f32 / (inner.w - 1) as f32 * (STEPS - 1) as f32;
-                let i = (at as usize).min(STEPS - 2);
-                let y = l.at[i].as_ref().zip(l.at[i + 1].as_ref()).map(|(a, b)| {
-                    let (a, b) = (value(a), value(b));
-                    axis.y(a + (b - a) * (at - i as f32))
-                });
-                if let Some(y) = y.filter(|_| ink(l, x)) {
-                    // From the last height to this one without a gap, also where it is steep.
-                    let from: i32 = last.unwrap_or(y);
-                    let (top, h) = if from < y { (from + 1, y - from) } else { (y, (from - y).max(1)) };
-                    c.fill(Rect::new(inner.x + x, top, 1, h + i32::from(l.active)), Ink::Black);
-                }
-                last = y;
+        type Value = fn(&Forecast) -> f32;
+        let columns: [(&str, Value); 3] = [("Noise", |f| f.db), ("CPU temp", |f| f.cpu), ("GPU temp", |f| f.gpu)];
+        for (k, (title, value)) in columns.into_iter().enumerate() {
+            c.text(CMP_COLS[k], CMP_HEAD, title);
+            let all = || self.lines.iter().filter_map(|l| l.at.as_ref()).map(value);
+            let (min, max) = (all().fold(f32::INFINITY, f32::min), all().fold(f32::NEG_INFINITY, f32::max));
+            // Noise counts from the quiet room. Temperatures are far from 0, so their bars start a little below the
+            // coolest: what matters is the difference.
+            let (lo, hi) = if k == 0 { (0.0, max.max(10.0)) } else { (min - 5.0, max.max(min + 10.0)) };
+            for (n, l) in self.lines.iter().enumerate() {
+                let y = compare_row(n).y;
+                let v = l.at.as_ref().map(value);
+                let w = v.map_or(0, |v| ((v - lo) / (hi - lo) * CMP_BAR as f32).round().max(1.0) as i32);
+                c.fill(Rect::new(CMP_COLS[k], y + 4, w, 9), Ink::Black);
+                let text = match v {
+                    None => "--".into(),
+                    Some(v) if k == 0 => format!("{:+.0} dB", whole(v)),
+                    Some(v) => format!("{v:.0}°"),
+                };
+                c.text(CMP_COLS[k] + w + 5, y, &text);
             }
         }
-        if let Some((load, v)) = now {
-            let (x, y) = (x_at(load), axis.y(v));
-            c.fill(Rect::new(x - 4, y - 4, 9, 9), Ink::White);
-            c.frame(Rect::new(x - 3, y - 3, 7, 7));
-            c.fill(Rect::new(x - 1, y - 1, 3, 3), Ink::Black);
+        if let Some(n) = self.lines.iter().position(|l| l.active) {
+            c.fill(compare_row(n), Ink::Invert);
         }
     }
 
@@ -2427,7 +2421,6 @@ impl View {
             c.text_in(LIST.inset(2), "No fans found yet.", Align::Centre);
             return;
         }
-        let focused = self.focus == Focus::Fans;
         for (n, row) in self.rows.iter().skip(self.top).take(VISIBLE).enumerate() {
             let y = LIST_Y + n as i32 * ROW_H;
             let selected = self.sel.as_deref() == Some(row.key());
@@ -2436,10 +2429,6 @@ impl View {
             c.bar(bar, self.fraction(row));
             c.text_in(Rect::new(296, y, 100, ROW_H), &rpm_text(row.rpm), Align::Right);
             c.text_in(Rect::new(398, y, 98, ROW_H), &duty_text(row), Align::Right);
-            // Dotted ring first, then the row is inverted, so the ring shows white on black.
-            if selected && focused {
-                dotted(c, Rect::new(10, y + 1, 492, ROW_H - 2));
-            }
             let turn = self.spins.get(row.key()).map_or(0.0, |s| s.1);
             let frame = (turn * BLADES).fract() * FRAMES as f32;
             c.stamp(14, y + 1, &self.frames[(frame as usize).min(FRAMES - 1)]);
@@ -2531,7 +2520,7 @@ impl View {
         }
         c.text(4, axis_y, "°C");
         if self.focus == Focus::Curve {
-            dotted(c, PLOT);
+            c.dotted(PLOT, Ink::Black);
         }
     }
 
@@ -2540,6 +2529,7 @@ impl View {
         let title = match d {
             Dialog::Fan { .. } => "Fan Info",
             Dialog::Profile { .. } => "Profile",
+            Dialog::Settings { .. } => "Settings",
         };
         c.panel(r);
         c.title_bar(Rect::new(r.x + 1, r.y + 1, r.w - 4, TITLE_H), title, true);
@@ -2602,6 +2592,35 @@ impl View {
                     "OK",
                     Button { default: true, focus: f == Focus::Ok, ..Button::default() },
                 );
+            }
+            Dialog::Settings { start, tray, double, turn, .. } => {
+                c.check(SET_BOOT, "Start with Windows", start.on, f == Focus::Boot);
+                let delay = DELAYS.iter().find(|d| d.0 == start.delay);
+                let delay = delay.map_or(format!("{} seconds later", start.delay), |d| d.1.into());
+                let hidden = "In the tray, without this window";
+                if start.on {
+                    c.text(SET_HIDDEN.x, SET_DELAY.y + 3, "When");
+                    c.popup(SET_DELAY, &delay, f == Focus::Delay);
+                    c.check(SET_HIDDEN, hidden, start.hidden, f == Focus::Hidden);
+                } else {
+                    c.popup(SET_DELAY, "", false);
+                    c.check(SET_HIDDEN, "", start.hidden, false);
+                    // Every other pixel white, so that they look switched off.
+                    for y in SET_DELAY.y..SET_HIDDEN.y + SET_HIDDEN.h {
+                        for x in (SET_HIDDEN.x + y % 2..SET_DELAY.x + SET_DELAY.w).step_by(2) {
+                            c.fill(Rect::new(x, y, 1, 1), Ink::White);
+                        }
+                    }
+                    c.faded(SET_HIDDEN.x, SET_DELAY.y + 3, "When");
+                    c.faded(SET_DELAY.x + 5, SET_DELAY.y + 2, &delay);
+                    c.faded(SET_HIDDEN.x + 19, SET_HIDDEN.y + 1, hidden);
+                }
+                c.fill(Rect::new(SET_BOOT.x, 170, SET_BOOT.w, 1), Ink::Black);
+                c.check(SET_TRAY, "Keep running in the tray when closed", *tray, f == Focus::Tray);
+                c.check(SET_DOUBLE, "Double size", *double, f == Focus::Double);
+                c.check(SET_TURN, "Turn the fans in the list", *turn, f == Focus::Turn);
+                c.button(SET_CANCEL, "Cancel", Button { focus: f == Focus::Cancel, ..Button::default() });
+                c.button(SET_OK, "OK", Button { default: true, focus: f == Focus::Ok, ..Button::default() });
             }
         }
     }
@@ -2677,18 +2696,6 @@ fn tick(c: &mut Canvas, x: i32, y: i32, invert: bool) {
     }
 }
 
-/// Dotted outline on the edge of `r`, for keyboard focus.
-fn dotted(c: &mut Canvas, r: Rect) {
-    for y in r.y..r.y + r.h {
-        for x in r.x..r.x + r.w {
-            let edge = x == r.x || x == r.x + r.w - 1 || y == r.y || y == r.y + r.h - 1;
-            if edge && (x + y) % 2 == 0 {
-                c.fill(Rect::new(x, y, 1, 1), Ink::Black);
-            }
-        }
-    }
-}
-
 // ----- pure helpers --------------------------------------------------------------------------
 
 /// A value axis with round ends and at most one line between them.
@@ -2731,27 +2738,12 @@ impl Axis {
     }
 }
 
-/// Whether the line has ink at this column. Every profile keeps its own pattern; the chosen one is solid and thick.
-fn ink(l: &Line, x: i32) -> bool {
-    match l.profile {
-        Some(i) if !l.active => match i % 4 {
-            0 => x % 3 == 0,
-            1 => x % 8 < 5,
-            2 => x % 14 < 11,
-            _ => matches!(x % 10, 0..5 | 7),
-        },
-        _ => true,
-    }
-}
-
 fn compare_row(n: usize) -> Rect {
-    Rect::new(8, CMP_ROW + 17 * n as i32, 236, 17)
+    Rect::new(9, CMP_ROW + 17 * n as i32, 494, 17)
 }
 
-/// Name, dB, CPU and GPU of one line of the comparison.
-fn compare_columns(y: i32) -> [Rect; 4] {
-    [Rect::new(40, y, 96, 16), Rect::new(136, y, 32, 16), Rect::new(170, y, 34, 16), Rect::new(206, y, 34, 16)]
-}
+/// Where the bars of noise, CPU and GPU start, each with its number behind it.
+const CMP_COLS: [i32; 3] = [122, 264, 390];
 
 /// Rounded, without a minus zero.
 fn whole(v: f32) -> f32 {
@@ -2773,6 +2765,33 @@ fn draw_mic(c: &mut Canvas, x: i32, y: i32, ink: Ink) {
         (-3, 13, 7, 1),
     ] {
         c.fill(Rect::new(x + dx, y + dy, w, h), ink);
+    }
+}
+
+/// 16x16 px, so that it is in the middle of its button.
+fn draw_cog(c: &mut Canvas, x: i32, y: i32, ink: Ink) {
+    const COG: [&str; 16] = [
+        "......####......",
+        "...#..####..#...",
+        "..###.####.###..",
+        ".##############.",
+        "..############..",
+        "...####..####...",
+        "######....######",
+        "#####......#####",
+        "#####......#####",
+        "######....######",
+        "...####..####...",
+        "..############..",
+        ".##############.",
+        "..###.####.###..",
+        "...#..####..#...",
+        "......####......",
+    ];
+    for (dy, row) in COG.iter().enumerate() {
+        for (dx, _) in row.match_indices('#') {
+            c.fill(Rect::new(x + dx as i32, y + dy as i32, 1, 1), ink);
+        }
     }
 }
 
@@ -2965,6 +2984,7 @@ fn dialog_rect(d: &Dialog) -> Rect {
     match d {
         Dialog::Fan { .. } => FAN_DLG,
         Dialog::Profile { .. } => PROFILE_DLG,
+        Dialog::Settings { .. } => SETTINGS_DLG,
     }
 }
 
@@ -2992,6 +3012,15 @@ fn dialog_controls(d: &Dialog) -> Vec<(Focus, Rect)> {
             (Focus::Ok, Rect::new(342, 334, 80, 24)),
             (Focus::Cancel, Rect::new(250, 334, 80, 24)),
         ],
+        Dialog::Settings { start, .. } => {
+            let mut v = vec![(Focus::Boot, SET_BOOT)];
+            if start.on {
+                v.extend([(Focus::Delay, SET_DELAY), (Focus::Hidden, SET_HIDDEN)]);
+            }
+            v.extend([(Focus::Tray, SET_TRAY), (Focus::Double, SET_DOUBLE), (Focus::Turn, SET_TURN)]);
+            v.extend([(Focus::Ok, SET_OK), (Focus::Cancel, SET_CANCEL)]);
+            v
+        }
     }
 }
 
@@ -3705,16 +3734,13 @@ mod tests {
     }
 
     #[test]
-    fn microphone_button_listens_and_zero_moves_the_scale() {
+    fn microphone_button_listens() {
         let mut v = calibrated();
         assert_eq!(click(&mut v, MIC.x + 5, MIC.y + 5), [Action::Listen(true)]);
         assert!(v.panel == Panel::Sound && v.heard().is_none());
         v.hear(Heard::Open("USB".into()));
         sound(&mut v, 5.0, -62.0, &mut 1);
         assert!((v.heard().unwrap() - 10.0).abs() < 0.5, "over the calibrated room");
-        click(&mut v, ZERO.x + 5, ZERO.y + 5);
-        sound(&mut v, 8.0, -56.0, &mut 1);
-        assert!((v.heard().unwrap() - 6.0).abs() < 0.5, "over the user's zero");
         sound(&mut v, 200.0, -56.0, &mut 1);
         assert!(v.sound.wave.len() < WAVE.w as usize && v.sound.history.len() < HISTORY.w as usize);
         // It stays on while the user edits a curve, and goes off with the button.
@@ -3732,7 +3758,7 @@ mod tests {
         click(&mut v, PANELS[2].2.x + 5, PANELS[2].2.y + 8);
         let names = |v: &View| v.lines.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&v), ["Silent", "Balanced", "Gaming", "Max Cooling"]);
-        let full = |v: &View, n: usize| v.lines[n].at[STEPS - 1].unwrap();
+        let full = |v: &View, n: usize| v.lines[n].at.unwrap();
         assert!(full(&v, 0).db < full(&v, 3).db && full(&v, 0).cpu > full(&v, 3).cpu);
         // A louder fan in the chosen profile shows next to what is stored.
         select_row(&mut v, "ite/2");
@@ -3740,16 +3766,17 @@ mod tests {
         v.input(Input::Move(0, 0));
         assert_eq!(names(&v), ["Silent", "Balanced", "as saved", "Gaming", "Max Cooling"]);
         assert!(full(&v, 1).db > full(&v, 2).db + 3.0 && full(&v, 1).cpu < full(&v, 2).cpu);
-        // The table follows the pointer, and a click on a line uses that profile.
-        v.input(Input::Move(CMP_DB.x + 1, CMP_DB.y + 5));
-        assert_eq!(v.cursor, 0.0);
+        // Less load is cooler, and a click on a line uses that profile.
+        let gaming = full(&v, 0);
+        click(&mut v, SCENES[0].2.x + 5, SCENES[0].2.y + 5);
+        assert!(full(&v, 0).gpu < gaming.gpu - 5.0);
         let r = compare_row(0);
         assert!(matches!(click(&mut v, r.x + 50, r.y + 5).as_slice(), [Action::Apply(_), Action::Save(_)]));
         assert!(v.cfg.active == "Silent" && v.lines[0].active);
         // A fan that the BIOS drives cannot be predicted.
         v.set_drive(&["ite/0".to_string()], Drive::Firmware);
         v.input(Input::Move(0, 0));
-        assert!(v.lines[0].at.iter().all(Option::is_none));
+        assert!(v.lines[0].at.is_none());
         let _ = v.draw();
     }
 
@@ -3787,6 +3814,37 @@ mod tests {
     }
 
     #[test]
+    fn settings_are_stored_without_unsaved_edits() {
+        let mut v = view();
+        v.saved(v.cfg.clone());
+        v.set_drive(&["ite/2".to_string()], Drive::Manual(60.0));
+        let stored = v.stored.clone();
+        assert_eq!(click(&mut v, COG.x + 5, COG.y + 5), [Action::Settings]);
+        v.open_settings(Startup::default());
+        assert_eq!(click(&mut v, COG.x + 5, COG.y + 5), []);
+        assert!(v.dialog.is_none());
+        v.open_settings(Startup::default());
+        // Without the first option, its details do nothing.
+        click(&mut v, SET_HIDDEN.x + 5, SET_HIDDEN.y + 5);
+        click(&mut v, SET_TRAY.x + 5, SET_TRAY.y + 5);
+        let acts = click(&mut v, SET_OK.x + 5, SET_OK.y + 5);
+        assert_eq!(acts[1..], [Action::Save(Box::new(Config { quit_on_close: true, ..stored }))]);
+        assert!(v.quits() && v.cfg != v.stored);
+        v.saved(Config { quit_on_close: true, ..v.stored.clone() });
+
+        v.open_settings(Startup::default());
+        click(&mut v, SET_BOOT.x + 5, SET_BOOT.y + 5);
+        click(&mut v, SET_DELAY.x + 5, SET_DELAY.y + 5);
+        key(&mut v, Key::Down);
+        key(&mut v, Key::Enter);
+        let on = Startup { on: true, hidden: true, delay: 30 };
+        assert_eq!(click(&mut v, SET_OK.x + 5, SET_OK.y + 5), [Action::Startup(on)]);
+        // Never on and left off: Windows is not touched.
+        v.open_settings(Startup::default());
+        assert_eq!(click(&mut v, SET_OK.x + 5, SET_OK.y + 5), []);
+    }
+
+    #[test]
     fn pictures_for_review() {
         let mut v = calibrated();
         v.show_panel(Panel::Sound);
@@ -3811,7 +3869,7 @@ mod tests {
         write_bmp("target/rpm-compare.bmp", &v.draw(), 2);
         select_row(&mut v, "ite/2");
         v.set_drive(&["ite/2".to_string()], Drive::Manual(60.0));
-        v.input(Input::Move(CMP_DB.x + 130, CMP_DB.y + 5));
+        v.input(Input::Move(0, 0));
         write_bmp("target/rpm-compare-edit.bmp", &v.draw(), 2);
         let mut v = View::new(Config::default(), None);
         v.update(&pc());
@@ -3852,6 +3910,12 @@ mod tests {
         v.open_profile_dialog(Some(1), v.cfg.profiles[1].clone());
         v.set_message_in_dialog("CPU ceiling must be 50-90 °C".into());
         write_bmp("target/rpm-profile-dialog.bmp", &v.draw(), 2);
+        v.cancel();
+
+        v.open_settings(Startup::default());
+        write_bmp("target/rpm-settings-off.bmp", &v.draw(), 2);
+        key(&mut v, Key::Space);
+        write_bmp("target/rpm-settings.bmp", &v.draw(), 2);
         v.cancel();
 
         // Alert and idle states.

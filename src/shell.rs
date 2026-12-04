@@ -92,25 +92,51 @@ pub fn elevate(args: &str) -> bool {
     r.0 as usize > 32
 }
 
-fn schtasks(args: &[&str]) -> Result<(), String> {
+fn schtasks(args: &[&str]) -> Result<String, String> {
     let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?);
     let out = Command::new(exe.join(r"System32\schtasks.exe"))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW.0)
         .output()
         .map_err(|e| e.to_string())?;
-    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().into()) }
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    if out.status.success() { Ok(text(&out.stdout)) } else { Err(text(&out.stderr)) }
 }
 
-pub fn autostart() -> bool {
-    schtasks(&["/Query", "/TN", TASK]).is_ok()
+/// How rpm starts with Windows. Kept only in the task itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Startup {
+    pub on: bool,
+    /// In the tray, without a window.
+    pub hidden: bool,
+    /// Seconds after signing in.
+    pub delay: u32,
 }
 
-/// Starts rpm in the tray at logon, as administrator and without a question. That makes the program file a
+impl Default for Startup {
+    fn default() -> Self {
+        Self { on: false, hidden: true, delay: 0 }
+    }
+}
+
+pub fn startup() -> Startup {
+    schtasks(&["/Query", "/TN", TASK, "/XML"]).map_or(Startup::default(), |xml| read_task(&xml))
+}
+
+fn read_task(xml: &str) -> Startup {
+    let delay = xml.split_once("<Delay>PT").and_then(|(_, t)| t.split_once("S</Delay>"));
+    Startup {
+        on: true,
+        hidden: xml.contains("<Arguments>--tray<"),
+        delay: delay.and_then(|(n, _)| n.parse().ok()).unwrap_or(0),
+    }
+}
+
+/// Starts rpm at logon, as administrator and without a question. That makes the program file a
 /// target, so the task runs a copy in Program Files, which only administrators can change.
-pub fn set_autostart(on: bool, dir: &Path) -> Result<(), String> {
-    if !on {
-        return schtasks(&["/Delete", "/TN", TASK, "/F"]);
+pub fn set_startup(s: Startup, dir: &Path) -> Result<(), String> {
+    if !s.on {
+        return schtasks(&["/Delete", "/TN", TASK, "/F"]).map(drop);
     }
     let err = |e: std::io::Error| e.to_string();
     let home = PathBuf::from(std::env::var_os("ProgramFiles").ok_or("ProgramFiles is not set")?).join("rpm");
@@ -121,25 +147,27 @@ pub fn set_autostart(on: bool, dir: &Path) -> Result<(), String> {
         fs::copy(&me, &exe).map_err(err)?;
     }
     let xml = dir.join("task.xml");
-    let utf16: Vec<u8> = format!("\u{feff}{}", task(&exe)).encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let utf16: Vec<u8> = format!("\u{feff}{}", task(&exe, s)).encode_utf16().flat_map(u16::to_le_bytes).collect();
     fs::write(&xml, utf16).map_err(err)?;
     let r = schtasks(&["/Create", "/TN", TASK, "/XML", &xml.to_string_lossy(), "/F"]);
     let _ = fs::remove_file(&xml);
-    r
+    r.map(drop)
 }
 
 /// The XML form, because the command line cannot say "also on battery" and "no time limit".
-fn task(exe: &Path) -> String {
+fn task(exe: &Path, s: Startup) -> String {
     let exe = exe.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;");
     let user = std::env::var("USERDOMAIN").unwrap_or_default() + "\\" + &std::env::var("USERNAME").unwrap_or_default();
     let user = user.replace('&', "&amp;").replace('<', "&lt;");
+    let delay = s.delay;
+    let args = if s.hidden { "<Arguments>--tray</Arguments>" } else { "" };
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-<Triggers><LogonTrigger><UserId>{user}</UserId></LogonTrigger></Triggers>
+<Triggers><LogonTrigger><UserId>{user}</UserId><Delay>PT{delay}S</Delay></LogonTrigger></Triggers>
 <Principals><Principal id="a"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
 <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
-<Actions Context="a"><Exec><Command>{exe}</Command><Arguments>--tray</Arguments></Exec></Actions>
+<Actions Context="a"><Exec><Command>{exe}</Command>{args}</Exec></Actions>
 </Task>"#
     )
 }
@@ -250,6 +278,14 @@ mod tests {
     #[test]
     fn exe_has_an_icon() {
         assert!(!icon(SM_CXSMICON).is_invalid());
+    }
+
+    #[test]
+    fn startup_is_read_back_from_the_task() {
+        for s in [(true, 0), (true, 30), (false, 120)] {
+            let s = Startup { on: true, hidden: s.0, delay: s.1 };
+            assert_eq!(read_task(&task(Path::new("C:/a & b/rpm.exe"), s)), s);
+        }
     }
 
     #[test]

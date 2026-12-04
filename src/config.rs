@@ -10,6 +10,13 @@ pub struct Config {
     /// Window pixel scale, 1 or 2.
     pub scale: u8,
     pub active: String,
+    /// Closing the window ends rpm, instead of leaving it in the tray. Off is not written: older versions refuse
+    /// what they do not know.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quit_on_close: bool,
+    /// The fans in the window do not turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub still_fans: bool,
     #[serde(default)]
     pub fans: Vec<FanCfg>,
     pub profiles: Vec<Profile>,
@@ -92,6 +99,8 @@ impl Default for Config {
             version: 1,
             scale: 1,
             active: "Balanced".into(),
+            quit_on_close: false,
+            still_fans: false,
             fans: vec![],
             profiles: vec![
                 p("Silent", 85.0, 78.0, 0.6, true, true),

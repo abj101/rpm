@@ -40,6 +40,8 @@ pub struct Canvas {
     pub w: i32,
     pub h: i32,
     pub px: Vec<u8>,
+    /// Show which control has the keyboard.
+    pub rings: bool,
 }
 
 impl Rect {
@@ -81,7 +83,7 @@ fn corner_gap(r: Rect, x: i32, y: i32) -> bool {
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Self {
         let (w, h) = (w.max(0), h.max(0));
-        Self { w, h, px: vec![0; w as usize * h as usize] }
+        Self { w, h, px: vec![0; w as usize * h as usize], rings: true }
     }
 
     /// Canvas pixels inside `r`, as half-open bounds `x0, y0, x1, y1`. Empty if none.
@@ -178,10 +180,12 @@ impl Canvas {
             let g = font::glyph(c);
             for (row, &bits) in g.rows.iter().enumerate() {
                 for col in 0..16 {
-                    if bits & (1 << (15 - col)) != 0 {
+                    // Grey dots sit the same in a letter wherever it is. Else it would lose its thin strokes in some places.
+                    let dot = ink != Ink::Grey || (col + row as i32) % 2 == 0;
+                    if dot && bits & (1 << (15 - col)) != 0 {
                         let (px, py) = (pen + col, y + row as i32);
                         if clip.is_none_or(|r| r.contains(px, py)) {
-                            self.paint(px, py, ink);
+                            self.paint(px, py, if ink == Ink::Grey { Ink::Black } else { ink });
                         }
                     }
                 }
@@ -192,7 +196,10 @@ impl Canvas {
     }
 
     /// Dotted outline on the pixels of `r`'s edge, for keyboard focus.
-    fn dotted(&mut self, r: Rect, ink: Ink) {
+    pub fn dotted(&mut self, r: Rect, ink: Ink) {
+        if !self.rings {
+            return;
+        }
         let (x0, y0, x1, y1) = self.bounds(r);
         for y in y0..y1 {
             for x in x0..x1 {
@@ -234,6 +241,11 @@ impl Canvas {
         self.draw_str(x, y, s, Ink::Black, None)
     }
 
+    /// Text of something that is switched off.
+    pub fn faded(&mut self, x: i32, y: i32, s: &str) {
+        self.draw_str(x, y, s, Ink::Grey, None);
+    }
+
     /// A 120 mm case fan from the front, `n` px square, 20 or more (see `small_fan`): square frame, four screw holes
     /// (from 24 px), and swept blades around the hub, `turn` revolutions clockwise.
     pub fn fan(&mut self, x: i32, y: i32, n: i32, turn: f32) {
@@ -241,7 +253,8 @@ impl Canvas {
         /// Samples per pixel and axis, so that the blades move smoothly although a pixel is black or white.
         const SUB: i32 = 4;
         let r = n as f32 / 2.0;
-        let (rim, tip, hub) = (r - 0.8, r - 2.1, r * 0.3);
+        // A pixel of frame stays between the opening and the edge.
+        let (rim, tip, hub) = (r - 2.0, r - 3.2, r * 0.28);
         // Screw holes: an even number of pixels across (three would be a plus sign), whole pixels from the edge.
         let hole = 2.0 * (n as f32 * 0.0275).round().max(1.0);
         let from_centre = r - (n as f32 * 0.11 - hole / 2.0).round().max(2.0) - hole / 2.0;
@@ -374,10 +387,14 @@ impl Canvas {
         let cb = Self::close_box(r);
         self.fill(Rect::new(cb.x - 1, cb.y, cb.w + 2, cb.h), Ink::White);
         self.frame(cb);
+        for i in 2..9 {
+            self.fill(Rect::new(cb.x + i, cb.y + i, 1, 1), Ink::Black);
+            self.fill(Rect::new(cb.x + 10 - i, cb.y + i, 1, 1), Ink::Black);
+        }
     }
 
     pub fn close_box(title_bar: Rect) -> Rect {
-        Rect::new(title_bar.x + 9, title_bar.y + (title_bar.h - 11) / 2, 11, 11)
+        Rect::new(title_bar.x + title_bar.w - 20, title_bar.y + (title_bar.h - 11) / 2, 11, 11)
     }
 
     /// Round-rect button. `default` adds the 3 px ring outside `r`, `focus` a dotted inner outline.
