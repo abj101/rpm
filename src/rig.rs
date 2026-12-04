@@ -35,11 +35,12 @@ impl Case {
         }
     }
 
-    /// Length, height and width in mm.
+    /// Length, height and width in mm. ATX is after the NZXT H6 Flow (415 long, 435 high), shortened to the user's taste,
+    /// and Micro-ATX after its smaller sister, the H3 Flow (389 long, 400 high with its feet), by the same measure.
     pub fn dims(self) -> V3 {
         match self {
             Self::Itx => [335.0, 320.0, 200.0],
-            Self::Matx => [375.0, 430.0, 220.0],
+            Self::Matx => [355.0, 380.0, 220.0],
             Self::Atx => [385.0, 440.0, 225.0],
         }
     }
@@ -50,8 +51,8 @@ impl Case {
             Side::Rear => 1,
             Side::Cooler => 2,
             Side::Card => 3,
-            _ if self == Self::Itx => 2,
-            _ => 3,
+            _ if self == Self::Atx => 3,
+            _ => 2,
         }
     }
 }
@@ -249,7 +250,7 @@ impl Rig {
     /// Fans that do not fit into the new case are taken out.
     pub fn set_case(&mut self, case: Case) {
         self.case = case;
-        self.slots.retain(|k, _| k.i < case.fits(k.side));
+        self.settle();
     }
 
     /// How many fans fit on this side: two of 140 mm take the room of three of 120 mm.
@@ -279,7 +280,8 @@ impl Rig {
         Slot { i: k.i.saturating_sub(moved.into()), ..k }
     }
 
-    /// Makes the fans of each side fit: three are 120 mm at most, and two next to a large one have no gap.
+    /// Makes the fans of each side fit: three are 120 mm at most, two next to a large one have no gap, and a smaller case
+    /// has no third.
     fn settle(&mut self) {
         // No room for more next to the ports.
         if let Some(f) = self.slots.get_mut(&Slot::new(Side::Rear, 0)) {
@@ -290,7 +292,9 @@ impl Rig {
             if self.fits(side) == 3 || !self.slots.contains_key(&c) {
                 continue;
             }
-            if self.count(side) == 3 {
+            if self.count(side) == 3 && self.case.fits(side) < 3 {
+                self.slots.remove(&c);
+            } else if self.count(side) == 3 {
                 self.slots.iter_mut().filter(|(k, _)| k.side == side).for_each(|(_, f)| f.size = f.size.min(120));
             } else if let Some(f) = self.slots.remove(&c) {
                 if let Some(f) = self.slots.remove(&b) {
@@ -525,6 +529,13 @@ mod tests {
         assert!(r.slots.values().all(|f| f.fan != "ite/9"));
         r.set_case(Case::Itx);
         assert!(!r.slots.contains_key(&Slot::new(Side::Bottom, 2)));
+        r.check().unwrap();
+        // Two fans with a gap both stay in a smaller case.
+        let mut r = Rig::default();
+        r.add(Slot::new(Side::Top, 0), "ite/1");
+        r.add(Slot::new(Side::Top, 2), "ite/2");
+        r.set_case(Case::Matx);
+        assert_eq!(r.slots[&Slot::new(Side::Top, 1)].fan, "ite/2");
         r.check().unwrap();
     }
 
