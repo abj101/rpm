@@ -1,7 +1,11 @@
 //! The main window: a borderless popup that shows `view::View`. Win32 only moves input in and the canvas out.
 
+#[allow(dead_code)] // until the My Rig tab uses it
+mod air;
 mod draw;
 mod font;
+#[allow(dead_code)] // until the My Rig tab uses it
+mod scene;
 mod view;
 
 use crate::{

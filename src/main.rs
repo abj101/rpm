@@ -16,6 +16,8 @@ mod load;
 mod model;
 mod monitor;
 mod optimize;
+#[allow(dead_code)] // until the My Rig tab uses it
+mod rig;
 mod shell;
 mod ui;
 mod watchdog;
