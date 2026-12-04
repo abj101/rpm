@@ -7,7 +7,9 @@ use std::f32::consts::TAU;
 /// Pieces of air at most, and at most this many per intake fan.
 const MAX_AIR: usize = 70;
 const PER_INTAKE: usize = 15;
+/// Points of a trail at most, and the mm between them.
 const TRAIL: usize = 26;
+const STEP: f32 = 6.0;
 /// Air stays this far from the walls.
 const MARGIN: f32 = 8.0;
 /// Air may be this far outside the case, but only near a wall fan that turns.
@@ -16,10 +18,17 @@ const REACH: f32 = 120.0;
 const TURN: f32 = 0.05;
 /// Speed of air pushed by a fan, in mm/s.
 const PUSH: f32 = 110.0;
+/// And at least this fast elsewhere.
+const SLOW: f32 = 70.0;
+/// How close to the card and the walls the air starts to turn.
+const NEAR: f32 = 40.0;
+/// Seconds in which a trail runs out at its end.
+const FADE: f32 = 0.6;
 
 #[derive(Clone, Debug)]
 struct Puff {
     p: V3,
+    v: V3,
     trail: Vec<V3>,
     age: f32,
     /// Seconds until it ends. Set when it leaves through an exhaust, so that it ends soon after.
@@ -30,6 +39,8 @@ struct Puff {
     left: f32,
     leaving: bool,
     hot: bool,
+    /// The way through the card, the next point last.
+    path: Vec<V3>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -58,74 +69,101 @@ impl Air {
             let mut p = axpy(f.pos, f.dir, -75.0);
             p[(k + 1) % 3] += r * a.cos();
             p[(k + 2) % 3] += r * a.sin();
-            let life = 3.5 + 5.5 * self.rand();
+            let life = 6.0 + 5.0 * self.rand();
             let (go, left) = (f.dir, 90.0);
-            self.puffs.push(Puff { p, trail: Vec::new(), age: 0.0, life, go, left, leaving: false, hot: false });
+            let v = scale(go, PUSH);
+            let (trail, path) = (Vec::new(), Vec::new());
+            self.puffs.push(Puff { p, v, trail, age: 0.0, life, go, left, leaving: false, hot: false, path });
         }
 
         // The card's body, and the walls, as the air must stay out of or inside.
         let card = rig.parts().card;
         let h = rig.case.dims().map(|v| v / 2.0);
         let inner = h.map(|v| v - MARGIN);
-        for a in &mut self.puffs {
+        for i in 0..self.puffs.len() {
+            let luck = self.rand();
+            let a = &mut self.puffs[i];
             a.age += dt;
-            let v = if a.left > 0.0 {
+            let free = a.path.is_empty() && a.left <= 0.0 && !a.leaving;
+            // Where it wants to go, and how fast it turns there.
+            let (want, turn) = if let Some(&to) = a.path.last() {
+                let d = axpy(to, a.p, -1.0);
+                if len(d) < 18.0 {
+                    a.path.pop();
+                    if a.path.is_empty() {
+                        a.life = a.age + if a.leaving { 0.2 + FADE } else { 5.0 };
+                    }
+                }
+                (scale(d, PUSH / len(d).max(1.0)), 9.0)
+            } else if a.left > 0.0 {
                 a.left -= PUSH * dt;
-                scale(a.go, PUSH)
+                (scale(a.go, PUSH), 9.0)
             } else if a.leaving {
-                scale(a.go, 120.0)
+                (scale(a.go, PUSH), 9.0)
             } else {
-                let v = wind(a.p, &turning);
+                let mut v = wind(a.p, &turning);
                 for &(f, _) in &turning {
                     let (d, across) = along_and_across(axpy(a.p, f.pos, -1.0), f.dir);
-                    if d.abs() >= 16.0 || across >= f.size * 0.47 {
+                    if across >= f.size * 0.47 {
                         continue;
                     }
-                    match f.slot.side {
-                        Side::Cooler => {
+                    match (f.slot.side, card) {
+                        (Side::Cooler, _) if d.abs() < 16.0 => {
                             a.go = f.dir;
                             a.left = 70.0;
                             a.hot = true;
                         }
-                        Side::Card => {
-                            // The card's fans blow up over its body, so the air is moved above it.
-                            if let Some([_, top]) = card {
-                                a.p = [a.p[0], top[1] + 10.0, top[2] + 10.0];
-                            }
-                            a.trail.clear();
-                            a.go = [0.0, 0.9, 0.25];
-                            a.left = 45.0;
+                        (Side::Card, Some(c)) if (-40.0..0.0).contains(&d) => {
+                            (a.path, a.leaving) = through_card(a.p, c, luck);
+                            a.go = [-1.0, 0.0, 0.0];
                             a.hot = true;
+                            a.life = a.age + 20.0;
                         }
-                        _ if d < 14.0 && dot(f.pos, f.dir) > 0.0 => {
-                            // An exhaust takes the air out, and it ends a little later.
+                        // An exhaust takes the air out, and it ends a little later.
+                        (Side::Cooler | Side::Card, _) => {}
+                        _ if d > -16.0 && d < 14.0 && dot(f.pos, f.dir) > 0.0 => {
                             a.go = f.dir;
                             a.leaving = true;
-                            a.life = a.age + 0.75;
+                            a.life = a.age + 0.2 + FADE;
                         }
                         _ => {}
                     }
                 }
-                v
+                // It never creeps, or it would end before it got anywhere.
+                v = scale(v, (SLOW / len(v).max(1.0)).max(1.0));
+                if let Some(c) = card {
+                    v = around(a.p, v, c);
+                }
+                // Along the walls, not into them.
+                for k in 0..3 {
+                    if v[k] * a.p[k] > 0.0 {
+                        v[k] *= ((inner[k] - a.p[k].abs()) / NEAR).clamp(0.0, 1.0);
+                    }
+                }
+                (v, 5.0)
             };
-            a.trail.push(a.p);
-            if a.trail.len() > TRAIL {
-                a.trail.remove(0);
-            }
-            a.p = axpy(a.p, v, dt);
-            if !a.leaving && a.left <= 0.0 {
+            a.v = axpy(a.v, axpy(want, a.v, -1.0), (turn * dt).min(1.0));
+            a.p = axpy(a.p, a.v, dt);
+            if free {
                 a.p = std::array::from_fn(|i| a.p[i].clamp(-inner[i], inner[i]));
-                // Not through the card: pushed out above or below its body.
-                if let Some(c) = card.filter(|c| in_box(a.p, *c, 6.0)) {
-                    let mid = (c[0][1] + c[1][1]) / 2.0;
-                    a.p[1] = if a.p[1] > mid { c[1][1] + 10.0 } else { c[0][1] - 10.0 };
+                if let Some(c) = card {
+                    push_out(&mut a.p, c);
                 }
             }
+            // The last point is where the air is now. It stays once the next one is far enough away.
+            match a.trail[..] {
+                [.., q, r] if len(axpy(r, q, -1.0)) < STEP => *a.trail.last_mut().unwrap() = a.p,
+                _ => a.trail.push(a.p),
+            }
+            let keep = ((a.life - a.age) / FADE).clamp(0.0, 1.0) * TRAIL as f32;
+            let over = a.trail.len().saturating_sub(keep.ceil() as usize);
+            a.trail.drain(..over);
         }
 
-        // Air outside the case is only kept while a turning wall fan is near it. Otherwise it came from a fan that
-        // stopped, or from a case that shrank, and it goes.
-        let ok = |q: V3| inside(q, h) || turning.iter().any(|(f, _)| is_wall(f) && len(axpy(q, f.pos, -1.0)) <= REACH);
+        // Air outside the case is only kept while a turning wall fan, or the back of a card that turns, is near it.
+        // Otherwise it came from a fan that stopped, or from a case that shrank, and it goes.
+        let exits = exits(rig, &turning);
+        let ok = |q: V3| inside(q, h) || exits.iter().any(|&e| len(axpy(q, e, -1.0)) <= REACH);
         self.puffs.retain(|a| a.age < a.life && a.trail.iter().chain([&a.p]).all(|&q| ok(q)));
     }
 
@@ -159,6 +197,76 @@ fn is_wall(f: &Place) -> bool {
     !matches!(f.slot.side, Side::Cooler | Side::Card)
 }
 
+/// Where air may be outside the case: at each turning wall fan, and at the card's ports if its fans turn.
+fn exits(rig: &Rig, turning: &[(&Place, f32)]) -> Vec<V3> {
+    let mut v: Vec<V3> = turning.iter().filter(|(f, _)| is_wall(f)).map(|(f, _)| f.pos).collect();
+    if let Some([lo, hi]) = rig.parts().card.filter(|_| turning.iter().any(|(f, _)| f.slot.side == Side::Card)) {
+        v.push([lo[0], (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]);
+    }
+    v
+}
+
+/// The way of air that a fan of the card took in at `p`, the next point last, and whether it leaves the case. The card's
+/// far side is closed. So the air goes out at the back through the ports, mostly from the fans near them, or out of the
+/// long side or the front end, and up around the card.
+fn through_card(p: V3, [lo, hi]: [V3; 2], luck: f32) -> (Vec<V3>, bool) {
+    let along = ((p[0] - lo[0]) / (hi[0] - lo[0])).clamp(0.0, 1.0);
+    let y = lo[1] + 28.0;
+    let (over, up) = (hi[1] + 45.0, [p[0], y, p[2]]);
+    if luck < 0.8 - 0.65 * along {
+        let z = p[2].clamp(lo[2] + 20.0, hi[2] - 20.0);
+        (vec![[lo[0] - 30.0, y, z], [lo[0] + 10.0, y, z], up], true)
+    } else if along > 0.6 && luck > 0.75 {
+        (vec![[hi[0] + 5.0, over, p[2]], [hi[0] + 24.0, y + 10.0, p[2]], up], false)
+    } else {
+        (vec![[p[0] - 10.0, over, hi[2] + 5.0], [p[0], y + 10.0, hi[2] + 28.0], up], false)
+    }
+}
+
+/// `v`, turned aside where it would run into the card: over the nearest edge that is not at the board or the back.
+fn around(p: V3, mut v: V3, [lo, hi]: [V3; 2]) -> V3 {
+    for k in 0..3 {
+        let beside = (0..3).all(|i| i == k || (p[i] > lo[i] - 5.0 && p[i] < hi[i] + 5.0));
+        let gap = if p[k] >= hi[k] { p[k] - hi[k] } else { lo[k] - p[k] };
+        let towards = if p[k] >= hi[k] { v[k] < 0.0 } else { v[k] > 0.0 };
+        if !beside || !(0.0..NEAR).contains(&gap) {
+            continue;
+        }
+        if k != 1 && v[1] > 0.0 {
+            v[1] += SLOW; // up past an open side
+        }
+        if !towards {
+            continue;
+        }
+        let lost = v[k].abs() * (1.0 - gap / NEAR);
+        v[k] *= gap / NEAR;
+        let (to, sign) = match k {
+            1 if hi[2] - p[2] < hi[0] - p[0] => (2, 1.0),
+            1 => (0, 1.0),
+            _ if p[1] > (lo[1] + hi[1]) / 2.0 => (1, 1.0),
+            _ => (1, -1.0),
+        };
+        // Around the edge right here, not along the card to its back.
+        if k == 1 {
+            v[2 - to] *= gap / NEAR;
+        }
+        // Not back towards the middle of the card, or it would stand still there.
+        v[to] = (v[to] * sign).max(0.0) * sign + lost.max(SLOW * (1.0 - gap / NEAR)) * sign;
+    }
+    v
+}
+
+/// Air that got into the card goes to the nearest face that is open.
+fn push_out(p: &mut V3, [lo, hi]: [V3; 2]) {
+    if !in_box(*p, [lo, hi], 3.0) {
+        return;
+    }
+    let faces = [(1, lo[1] - 3.0), (1, hi[1] + 3.0), (2, hi[2] + 3.0), (0, hi[0] + 3.0)];
+    if let Some(&(k, to)) = faces.iter().min_by(|a, b| (p[a.0] - a.1).abs().total_cmp(&(p[b.0] - b.1).abs())) {
+        p[k] = to;
+    }
+}
+
 /// The push at `p` from every turning fan: a jet in front of a fan, suction behind it.
 fn wind(p: V3, fans: &[(&Place, f32)]) -> V3 {
     let mut v = [0.0; 3];
@@ -166,6 +274,9 @@ fn wind(p: V3, fans: &[(&Place, f32)]) -> V3 {
         let r = axpy(p, f.pos, -1.0);
         let (d, across) = along_and_across(r, f.dir);
         let radius = f.size / 2.0;
+        if f.slot.side == Side::Card && d > 0.0 {
+            continue; // the card is closed above its fans
+        }
         if d > 0.0 {
             let w = (radius * (0.8 + d / 260.0)).max(1.0);
             v = axpy(v, f.dir, q * 150.0 * (-(across / w).powi(2)).exp() / (1.0 + d / 150.0));
@@ -247,15 +358,15 @@ mod tests {
     /// The invariants, checked after every frame.
     fn assert_sane(rig: &Rig, fans: &[(Place, f32)], air: &Air) {
         let h = rig.case.dims().map(|v| v / 2.0);
+        let turning: Vec<_> = fans.iter().filter(|(f, q)| f.on && *q >= TURN).map(|(f, q)| (f, *q)).collect();
+        let exits = exits(rig, &turning);
         let lines = air.lines();
         assert!(lines.len() <= MAX_AIR);
         for (trail, _) in lines {
             assert!(trail.len() <= TRAIL);
             for &q in trail {
                 assert!(q.iter().all(|v| v.is_finite()), "{q:?}");
-                let near = fans
-                    .iter()
-                    .any(|(f, flow)| is_wall(f) && f.on && *flow >= TURN && len(axpy(q, f.pos, -1.0)) <= REACH);
+                let near = exits.iter().any(|&e| len(axpy(q, e, -1.0)) <= REACH);
                 assert!(inside(q, h) || near, "{:?}: {q:?} is outside", rig.case);
             }
         }
@@ -304,12 +415,10 @@ mod tests {
         let flow = |p: &Place| if p.slot == first { 1.0 } else { 0.0 };
         run(&rig, 20, flow, |air, fans| {
             let from = fans.iter().find(|(p, _)| p.slot == first).unwrap().0.pos;
-            for (trail, _) in air.lines() {
-                // Only just born: its first point is where it came from.
-                if let [p] = trail {
-                    born += 1;
-                    assert!(len(axpy(*p, from, -1.0)) < 100.0, "{p:?}");
-                }
+            // Only just born: it is still where it came from.
+            for a in air.puffs.iter().filter(|a| a.age < 0.05) {
+                born += 1;
+                assert!(len(axpy(a.p, from, -1.0)) < 100.0, "{:?}", a.p);
             }
         });
         assert!(born > 0);
@@ -329,6 +438,30 @@ mod tests {
             let flow = |p: &Place| if matches!(p.slot.side, Side::Front | Side::Rear) { 1.0 } else { 0.0 };
             run(&rig, 60, flow, |air, _| warm |= air.lines().iter().any(|l| l.1));
             assert!(!warm, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn air_goes_around_a_still_card_and_out_of_a_turning_one() {
+        for case in Case::ALL {
+            let rig = case_rig(case);
+            let [lo, hi] = rig.parts().card.unwrap();
+            let seen = |card: f32| {
+                // Into the card, out at the back, and up past its long side.
+                let mut seen = [false; 3];
+                let flow = |p: &Place| if p.slot.side == Side::Card { card } else { 1.0 };
+                run(&rig, 60, flow, |air, _| {
+                    for &q in air.lines().iter().flat_map(|l| l.0) {
+                        let level = q[1] > lo[1] && q[1] < hi[1];
+                        seen[0] |= in_box(q, [lo, hi], -1.0);
+                        seen[1] |= level && q[0] < lo[0] - 10.0 && q[2] < hi[2];
+                        seen[2] |= level && q[2] > hi[2] && q[0] < hi[0];
+                    }
+                });
+                seen
+            };
+            assert_eq!(seen(0.0), [false, false, true], "{case:?}");
+            assert_eq!(seen(1.0), [true; 3], "{case:?}");
         }
     }
 

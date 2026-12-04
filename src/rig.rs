@@ -44,8 +44,8 @@ impl Case {
         }
     }
 
-    /// How many fans fit on this side of the case.
-    pub fn fits(self, side: Side) -> u8 {
+    /// How many fans fit on this side of the case, up to 120 mm. See `Rig::fits`.
+    fn fits(self, side: Side) -> u8 {
         match side {
             Side::Rear => 1,
             Side::Cooler => 2,
@@ -217,7 +217,8 @@ impl Rig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
-        let r: Self = toml::from_str(&text).map_err(|e| e.to_string())?;
+        let mut r: Self = toml::from_str(&text).map_err(|e| e.to_string())?;
+        r.settle();
         r.check()?;
         Ok(Some(r))
     }
@@ -238,7 +239,7 @@ impl Rig {
             return Err("impossible cooler or graphics card".into());
         }
         for (k, f) in &self.slots {
-            if k.i >= self.case.fits(k.side) || !SIZES.contains(&f.size) {
+            if k.i >= self.fits(k.side) || !SIZES.contains(&f.size) {
                 return Err(format!("impossible fan at {}", k.name()));
             }
         }
@@ -249,6 +250,46 @@ impl Rig {
     pub fn set_case(&mut self, case: Case) {
         self.case = case;
         self.slots.retain(|k, _| k.i < case.fits(k.side));
+    }
+
+    /// How many fans fit on this side: two of 140 mm take the room of three of 120 mm.
+    pub fn fits(&self, side: Side) -> u8 {
+        let large = self.slots.iter().any(|(k, f)| k.side == side && f.size > 120);
+        self.case.fits(side).min(if large && !side.is_group() { 2 } else { 3 })
+    }
+
+    /// Sets the size of a fan. Returns its slot, as it may have moved up when a third slot went away.
+    pub fn set_size(&mut self, k: Slot, size: u16) -> Slot {
+        if k.side == Side::Cooler {
+            self.cooler.size = size;
+            return k;
+        }
+        let third = Slot::new(k.side, 2);
+        let had = self.slots.contains_key(&third);
+        if let Some(f) = self.slots.get_mut(&k) {
+            f.size = size;
+        }
+        self.settle();
+        let moved = had && !self.slots.contains_key(&third);
+        Slot { i: k.i.saturating_sub(moved.into()), ..k }
+    }
+
+    /// Makes the fans of each side fit: three are 120 mm at most, and two next to a large one have no gap.
+    fn settle(&mut self) {
+        for side in Side::WALLS {
+            let [a, b, c] = [0, 1, 2].map(|i| Slot::new(side, i));
+            if self.fits(side) == 3 || !self.slots.contains_key(&c) {
+                continue;
+            }
+            if self.count(side) == 3 {
+                self.slots.iter_mut().filter(|(k, _)| k.side == side).for_each(|(_, f)| f.size = f.size.min(120));
+            } else if let Some(f) = self.slots.remove(&c) {
+                if let Some(f) = self.slots.remove(&b) {
+                    self.slots.insert(a, f);
+                }
+                self.slots.insert(b, f);
+            }
+        }
     }
 
     pub fn count(&self, side: Side) -> u8 {
@@ -270,7 +311,7 @@ impl Rig {
             }
             Side::Card => self.card_fans = n.min(3),
             _ => {
-                let all: Vec<Slot> = (0..self.case.fits(side)).map(|i| Slot::new(side, i)).collect();
+                let all: Vec<Slot> = (0..self.fits(side)).map(|i| Slot::new(side, i)).collect();
                 for &k in &all {
                     if self.count(side) < n && !self.slots.contains_key(&k) {
                         self.add(k, "");
@@ -287,7 +328,7 @@ impl Rig {
 
     /// Puts a fan into exactly this slot, if it is free. Top and rear fans blow out, as warm air rises.
     pub fn add(&mut self, k: Slot, fan: &str) {
-        if !k.side.is_group() && k.i < self.case.fits(k.side) {
+        if !k.side.is_group() && k.i < self.fits(k.side) {
             let out = matches!(k.side, Side::Top | Side::Rear);
             self.slots.entry(k).or_insert(CaseFan { size: 120, out, fan: fan.into() });
         }
@@ -346,7 +387,7 @@ impl Rig {
         let [l, h, w] = self.case.dims().map(|v| v / 2.0);
         let mut out = Vec::new();
         for side in Side::WALLS {
-            let n = self.case.fits(side);
+            let n = self.fits(side);
             let slot = |i| self.slots.get(&Slot::new(side, i));
             let size = |i| slot(i).map_or(120.0, |f| f32::from(f.size));
             let pitch = (0..n).map(size).fold(0.0, f32::max) + 5.0;
@@ -409,7 +450,7 @@ impl Rig {
     /// Middle of the cooler. On every board the CPU is about as far from the top and the rear.
     fn cpu(&self) -> V3 {
         let [l, _, w] = self.case.dims().map(|v| v / 2.0);
-        [-l + if self.case == Case::Itx { 98.0 } else { 124.0 }, self.board_top() - 80.0, -w + 102.0]
+        [-l + if self.case == Case::Itx { 98.0 } else { 124.0 }, self.board_top() - 80.0, -w + 114.0]
     }
 
     /// Middle of the card's first slot. The first slot of an ATX board is above it.
@@ -438,6 +479,7 @@ mod tests {
                         assert_eq!(r.count(s), n.min(case.fits(s)));
                     }
                     r.slots.values_mut().for_each(|f| f.size = size);
+                    r.settle();
                     r.set_count(Side::Cooler, n);
                     r.set_count(Side::Card, n);
                     r.cooler.size = size.max(92);
@@ -473,6 +515,28 @@ mod tests {
         assert!(r.slots.values().all(|f| f.fan != "ite/9"));
         r.set_case(Case::Itx);
         assert!(!r.slots.contains_key(&Slot::new(Side::Bottom, 2)));
+        r.check().unwrap();
+    }
+
+    #[test]
+    fn two_large_fans_take_the_room_of_three() {
+        let mut r = Rig::default();
+        let [a, b, c] = [0, 1, 2].map(|i| Slot::new(Side::Front, i));
+        r.set_count(Side::Front, 3);
+        r.link(c, "ite/2");
+        // Three stay three.
+        assert_eq!(r.set_size(c, 140), c);
+        assert_eq!((r.slots[&c].size, r.fits(Side::Front)), (120, 3));
+        // The last of two moves up and keeps its plug.
+        r.slots.remove(&b);
+        assert_eq!(r.set_size(c, 140), b);
+        assert_eq!((r.slots[&b].size, r.slots[&b].fan.as_str(), r.fits(Side::Front)), (140, "ite/2", 2));
+        assert_eq!(r.places("").iter().filter(|p| p.slot.side == Side::Front).count(), 2);
+        r.add(c, "");
+        assert!(!r.slots.contains_key(&c));
+        r.slots.remove(&a);
+        assert_eq!(r.set_size(b, 120), b);
+        assert_eq!(r.fits(Side::Front), 3);
         r.check().unwrap();
     }
 

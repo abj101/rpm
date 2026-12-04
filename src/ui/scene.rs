@@ -3,7 +3,7 @@
 //! nothing here reaches the model or the curves (docs/MY-RIG.md).
 
 use super::draw::{Canvas, Ink, Rect, lit};
-use crate::rig::{Case, HALF, Place, Rig, Side, Slot, V3};
+use crate::rig::{HALF, Place, Rig, Side, Slot, V3};
 use std::f32::consts::TAU;
 
 /// What to draw besides the PC itself.
@@ -275,7 +275,7 @@ impl Scene {
         let top = board_hi[1];
         let bw = board_hi[0] - board_lo[0];
         let gy = rig.card_y();
-        let iy = top - 150.0;
+        let iy = top - 158.0;
         let white = |_: u8, _: f32, _: f32, _: i32, _: i32| false;
 
         // Floor shadow, the back of the tray, and the bottom of the case, which shows from above.
@@ -313,35 +313,27 @@ impl Scene {
             );
         }
 
-        // The card's slot, and on a full board one more. Then the SSD: a label, and a gold edge.
-        for y in [gy, gy - 41.0].into_iter().take(if rig.case == Case::Itx { 1 } else { 2 }) {
-            let x = board_lo[0] + 60.0;
-            self.cube([x, y - 4.0, board_hi[2]], [x + 89.0, y + 4.0, board_hi[2] + 11.0], 0, false, |_, _, _, _, _| {
-                true
-            });
-        }
+        // The card's slot, which the card hides. Then the SSD: a label, and a gold edge.
+        let x = board_lo[0] + 60.0;
+        self.cube([x, gy - 4.0, board_hi[2]], [x + 89.0, gy + 4.0, board_hi[2] + 11.0], 0, false, |_, _, _, _, _| true);
         self.cube(parts.ssd[0], parts.ssd[1], 0, false, |f, u, v, _, _| {
             f == 0 && (u < 0.06 || ((0.2..0.45).contains(&u) || (0.55..0.8).contains(&u)) && (0.2..0.8).contains(&v))
         });
 
-        // The back. The cover is always there. Ports and card slots only when the back faces the viewer.
-        self.cube([-l + 6.0, iy, -w + 10.0], [-l + 48.0, top - 6.0, -w + 36.0], 0, false, white);
+        // The back. The cover is always there. The ports in their shield only when the back faces the viewer.
+        self.cube([-l + 6.0, iy, -w + 10.0], [-l + 46.0, top - 3.0, -w + 54.0], 0, false, white);
         if self.m[2][0] < 0.0 {
             let x = -l - 1.0;
-            self.port([x, iy, -w + 8.0], top - 6.0 - iy, 34.0, false);
-            let step = (top - 12.0 - iy) / 5.0;
-            for i in 0..5 {
-                self.port([x, iy + 4.0 + i as f32 * step, -w + 13.0], step - 6.0, 24.0, i % 2 == 0);
-            }
-            // The slots' covers. The first slot of an ATX board is above the card, and the card's bracket takes two.
-            let (first, last) = match rig.case {
-                Case::Atx => (-1, 5),
-                Case::Matx => (0, 3),
-                Case::Itx => (0, 1),
-            };
-            for i in first..=last {
-                if parts.card.is_none() || !(0..2).contains(&i) {
-                    self.port([x, gy - 6.0 - i as f32 * 20.3, -w + 12.0], 13.0, 104.0, false);
+            self.port([x, iy, -w + 4.0], top - 3.0 - iy, 54.0, false);
+            // Two wide ones, three pairs of USB, and the sound.
+            let step = (top - 3.0 - iy - 8.0) / 6.0;
+            for i in 0..6 {
+                let y = iy + 8.0 + i as f32 * step;
+                let z = -w + 12.0;
+                match i {
+                    0 => (0..3).for_each(|k| self.port([x, y + 2.0, z + 13.5 * k as f32], 10.0, 10.0, true)),
+                    2 | 5 => self.port([x, y, z], step - 8.0, 37.0, false),
+                    _ => (0..2).for_each(|k| self.port([x, y, z + 20.0 * k as f32], step - 8.0, 17.0, true)),
                 }
             }
             if let Some([lo, _]) = parts.card {
@@ -387,7 +379,7 @@ impl Scene {
                     let at = (u - 0.5).abs() * len + (v - 0.5) * 24.0;
                     (0.22..0.62).contains(&v) && at > 22.0 && at < len / 2.0 - 14.0 && lit(Ink::Grey, x, y)
                 }
-                1 => (v * 16.0) % 1.0 < 0.4,
+                1 => false,
                 _ if u > 0.74 && u < 0.95 && v > 0.14 && v < 0.86 => (u * len / 7.0) % 1.0 < 0.5,
                 _ => (0.05..0.7).contains(&u) && (0.12..0.88).contains(&v) && lit(Ink::Grey, x, y),
             });
@@ -658,7 +650,9 @@ impl Scene {
     fn arrow(&mut self, p: &Place) {
         let (u, _) = basis(p.dir);
         let n = p.dir;
-        let (a, b) = (add(p.pos, n, 16.0), add(p.pos, n, 82.0));
+        // The card's fans blow into it, so their arrows end where the air goes in.
+        let from = if p.slot.side == Side::Card { -82.0 } else { 16.0 };
+        let (a, b) = (add(p.pos, n, from), add(p.pos, n, from + 66.0));
         let wing = add(b, n, -24.0);
         let heads = [(a, b), (b, add(wing, u, 16.0)), (b, add(wing, u, -16.0))];
         let pen = Pen { bias: 400.0, dots: 0, black: true };
@@ -677,37 +671,18 @@ impl Scene {
         }
     }
 
-    /// Air as a sketch: a line with a halo. Warm air is dashed, with a ring at its head.
+    /// Air as a sketch: a line with a halo that thins out towards its end. Warm air is dashed.
     fn trail(&mut self, t: &[V3], warm: bool) {
-        if t.len() < 3 {
-            return;
-        }
         for s in t.windows(2) {
             self.halo(s[0], s[1], 1.0);
         }
+        let n = t.len();
         for (i, s) in t.windows(2).enumerate() {
-            if !warm || (i + 1) % 5 > 1 {
+            // Counted from the head, so that the gaps move with the air.
+            let k = n - i;
+            let ink = if warm { k % 5 > 1 } else { k * 3 < n * 2 || k.is_multiple_of(2) };
+            if ink {
                 self.stroke(s[0], s[1], Pen { bias: 1.0, ..EDGE }, (0, 0));
-            }
-        }
-        let head = t[t.len() - 1];
-        let (x, y) = self.on_screen(head);
-        // Not drawn where the head is behind the PC.
-        if !self.stage.contains(x, y) || self.pr(head)[2] < self.depth[self.at(x, y)] {
-            return;
-        }
-        if warm {
-            for j in -2..=2 {
-                for i in -2..=2 {
-                    let d = i * i + j * j;
-                    if d < 6 {
-                        self.put(x + i, y + j, d > 1);
-                    }
-                }
-            }
-        } else {
-            for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                self.put(x + i, y + j, true);
             }
         }
     }
@@ -717,6 +692,7 @@ impl Scene {
 mod tests {
     use super::super::draw::write_bmp;
     use super::*;
+    use crate::rig::Case;
     use std::time::Instant;
 
     /// A PC with `walls` fans on each wall, `cooler` on the cooler and `card` on the graphics card.
@@ -1066,39 +1042,31 @@ mod tests {
         free.plus = true;
         free.hover = Some(Slot::new(Side::Top, 1));
         shots.push(("free", free, -0.62, 0.3));
-        let mut air = Pic::new(Rig::default());
-        air.plus = true;
-        // Made up: cold air out of the front, warm air from the top fans to the rear, cold air out of the back.
-        air.air = vec![
-            (
-                (0..30)
-                    .map(|i| {
-                        let t = i as f32 / 29.0;
-                        [235.0 + 110.0 * t, -60.0 * (6.0 * t).sin(), 40.0 * t]
-                    })
-                    .collect(),
-                false,
-            ),
-            (
-                (0..30)
-                    .map(|i| {
-                        let t = i as f32 / 29.0;
-                        [-120.0 + 240.0 * t, 150.0 - 30.0 * t, -20.0]
-                    })
-                    .collect(),
-                true,
-            ),
-            (
-                (0..30)
-                    .map(|i| {
-                        let t = i as f32 / 29.0;
-                        [-240.0 - 100.0 * t, 40.0 * t - 20.0, 30.0 * (4.0 * t).sin()]
-                    })
-                    .collect(),
-                false,
-            ),
-        ];
-        shots.push(("air", air, -0.62, 0.3));
+        // The airflow after ten seconds, with the card's fans on and off.
+        for (i, (yaw, pitch)) in [(-0.62, 0.3), (0.0, 0.0), (1.0, 0.3)].into_iter().enumerate() {
+            for on in [true, false] {
+                let mut r = Rig::default();
+                r.set_count(Side::Card, 3);
+                r.set_count(Side::Cooler, 2);
+                r.set_count(Side::Bottom, 2);
+                let mut pic = Pic::new(r);
+                let flow = |p: &Place| if p.slot.side == Side::Card && !on { 0.0 } else { 1.0 };
+                let fans: Vec<(Place, f32)> = pic.places.iter().map(|p| (p.clone(), flow(p))).collect();
+                let mut air = super::super::air::Air::default();
+                (0..300).for_each(|_| air.step(&pic.rig, &fans, 1.0 / 30.0));
+                pic.air = air.lines().into_iter().map(|(t, warm)| (t.to_vec(), warm)).collect();
+                shots.push((format!("air{i}{}", if on { "" } else { "off" }).leak(), pic, yaw, pitch));
+            }
+        }
+        let mut big = Rig::default();
+        big.set_count(Side::Bottom, 3);
+        big.set_count(Side::Top, 2);
+        for k in
+            [Slot::new(Side::Front, 0), Slot::new(Side::Front, 1), Slot::new(Side::Top, 0), Slot::new(Side::Top, 1)]
+        {
+            big.set_size(k, 140);
+        }
+        shots.push(("big", Pic::new(big), -0.62, 0.3));
         for (name, pic, yaw, pitch) in shots {
             let mut s = Scene::new();
             view(&mut s, yaw, pitch);

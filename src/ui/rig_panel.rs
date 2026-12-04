@@ -530,7 +530,7 @@ impl View {
             (Ctl::Case, _) => {
                 Case::ALL.iter().map(|&c| (c.name().into(), Pick::Rig(RigPick::Case(c)), c == self.rig.case)).collect()
             }
-            (Ctl::Wall(side), _) => self.count_items(side, 0, self.rig.case.fits(side)),
+            (Ctl::Wall(side), _) => self.count_items(side, 0, self.rig.fits(side)),
             (Ctl::Cooler, _) => self.count_items(Side::Cooler, 1, 2),
             (Ctl::Card, _) => self.count_items(Side::Card, 0, 3),
             (Ctl::Count, Some(p)) if p.slot.side == Side::Cooler => self.count_items(Side::Cooler, 1, 2),
@@ -552,7 +552,9 @@ impl View {
             }
             (Ctl::Size, Some(p)) => {
                 let cur = self.size_of(&p);
-                let sizes: Vec<u16> = if p.slot.side == Side::Cooler { COOLER_SIZES.to_vec() } else { SIZES.to_vec() };
+                let mut sizes = if p.slot.side == Side::Cooler { COOLER_SIZES.to_vec() } else { SIZES.to_vec() };
+                // Three large ones do not fit.
+                sizes.retain(|&s| s <= 120 || p.slot.side == Side::Cooler || self.rig.count(p.slot.side) < 3);
                 sizes.into_iter().map(|s| (format!("{s} mm"), Pick::Rig(RigPick::Size(p.slot, s)), s == cur)).collect()
             }
             (Ctl::Blows, Some(p)) => {
@@ -589,10 +591,9 @@ impl View {
                 self.choose_in_rig(row, Some(k));
             }
             RigPick::Size(k, v) => {
-                if k.side == Side::Cooler {
-                    self.rig.cooler.size = v;
-                } else if let Some(f) = self.rig.slots.get_mut(&k) {
-                    f.size = v;
+                let at = self.rig.set_size(k, v);
+                if self.slot == Some(k) {
+                    self.slot = Some(at);
                 }
             }
             RigPick::Blows(k, on) => {
