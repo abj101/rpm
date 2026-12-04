@@ -2,7 +2,7 @@
 
 use crate::{
     calibrate::{self, Found, LiveRig, Next, Progress, Report, Rig, SimRig, Stop},
-    config::Config,
+    config::{Config, Role},
     control::{Control, Status},
     hw::{Hw, Real, sim::Sim},
     model::Model,
@@ -253,8 +253,13 @@ fn run(mut cfg: Config, mut model: Option<Model>, note: Option<PathBuf>, rx: &Re
                     // However the spin ends, the window goes back to the check's result it had before.
                     let before = setup.clone();
                     let mut shown = fan.clone();
+                    // A pump may be slow by now. The check saw its top speed, so it counts as one here.
+                    let mut safe = cfg.clone();
+                    if let Some(Setup::Found(found)) = &setup {
+                        mark_pumps(&mut safe, found);
+                    }
                     let j = job(&mut pc, None, true, rx, out, |rig, w| {
-                        calibrate::spin(rig, &cfg, &fan, seconds, &mut |left, snap| {
+                        calibrate::spin(rig, &safe, &fan, seconds, &mut |left, snap| {
                             let answer = w.tick(true, |s| {
                                 s.status.snapshot = snap.clone();
                                 s.setup = Some(Setup::Spinning { fan: shown.clone(), left });
@@ -404,6 +409,15 @@ fn job<T>(
     Job { result, rival: w.rival, interrupted: w.interrupted }
 }
 
+/// What may be a pump is never slowed down like a case fan.
+fn mark_pumps(cfg: &mut Config, found: &[Found]) {
+    for f in cfg.fans.iter_mut().filter(|f| f.role == Role::Case) {
+        if found.iter().any(|x| x.pump && x.id == f.id) {
+            f.role = Role::Unknown;
+        }
+    }
+}
+
 /// A pause or a new configuration that ended a job is done now, as if it had come in while idle.
 fn apply_interrupted(
     interrupted: Option<Cmd>,
@@ -487,6 +501,26 @@ mod tests {
         app.configure(&r.config, Some(&r.model));
         app.dismiss_calibration();
         wait("control", &|s| s.calibration.is_none() && s.status.snapshot.fans.iter().any(|f| f.duty.is_some()));
+    }
+
+    #[test]
+    fn a_pump_found_by_the_check_is_not_a_case_fan() {
+        use crate::config::FanCfg;
+        let fan = |id: &str, role| FanCfg {
+            id: id.into(),
+            name: id.into(),
+            role,
+            min: 0.0,
+            max: 100.0,
+            start: 0.0,
+            stop: 0.0,
+        };
+        let mut cfg =
+            Config { fans: vec![fan("a", Role::Case), fan("b", Role::Case), fan("c", Role::Cpu)], ..Config::default() };
+        let found =
+            ["a", "c"].map(|id| Found { id: id.into(), name: id.into(), max_rpm: 4800.0, reacts: true, pump: true });
+        mark_pumps(&mut cfg, &found);
+        assert_eq!(cfg.fans.iter().map(|f| f.role).collect::<Vec<_>>(), [Role::Unknown, Role::Case, Role::Cpu]);
     }
 
     /// Waits, for at most a minute, until the window shows what `ok` wants.

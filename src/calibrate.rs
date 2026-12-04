@@ -1422,7 +1422,6 @@ fn solve_and_check(
     Ok(Report { rows: rows.collect(), config: out, check, notes: Vec::new(), model })
 }
 
-/// The five steps of section 5.4, in order.
 /// Reads the PC and arms the temperature limits. The CPU sensor is required, the others are used when the PC has them.
 fn arm(c: &mut Cal) -> R<()> {
     c.snap = c.rig.hw().read();
@@ -1504,28 +1503,31 @@ fn readable(c: &Cal, id: &str) -> bool {
 /// that is not `fan` goes back to the card.
 fn apply(c: &mut Cal, cfg: &Config, fan: &str) -> R<()> {
     let group = group_key(fan);
-    let plan: Vec<(String, Option<f32>)> = c
+    let plan: Vec<(String, Option<f32>, bool)> = c
         .snap
         .fans
         .iter()
         .filter_map(|f| {
             let rpm = f.rpm?;
             if group_key(&f.id) == group {
-                return Some((f.id.clone(), Some(100.0)));
+                return Some((f.id.clone(), Some(100.0), true));
             }
             let floor = match cfg.fans.iter().find(|x| x.id == f.id) {
                 Some(x) if x.role == Role::Gpu => None,
                 // Case fans may go down to 30 %, unless they are fast enough to be a pump.
                 Some(x) if x.role == Role::Case && rpm <= PUMP_RPM => Some(30f32.max(x.min).max(x.start + 10.0)),
                 Some(x) => Some(50f32.max(x.min)),
+                // At the first start no fan is listed, and the card looks after its own.
+                None if f.id.starts_with("nvml") => None,
                 None => Some(50.0),
             };
-            Some((f.id.clone(), floor.map(|d| d.min(100.0))))
+            // An empty header reads 0 rpm at any duty, and that must not end the search.
+            Some((f.id.clone(), floor.map(|d| d.min(100.0)), rpm > 0.0))
         })
         .collect();
-    for (id, duty) in plan {
+    for (id, duty, spins) in plan {
         match duty {
-            Some(d) => c.set(&id, d, true)?,
+            Some(d) => c.set(&id, d, spins)?,
             None => {
                 let _ = c.rig.hw().release(&id);
                 c.held.remove(&id);
@@ -1535,6 +1537,7 @@ fn apply(c: &mut Cal, cfg: &Config, fan: &str) -> R<()> {
     Ok(())
 }
 
+/// The five steps of section 5.4, in order.
 fn plan(c: &mut Cal, cfg: &Config) -> R<Report> {
     arm(c)?;
     let mut cfg = cfg.clone();
@@ -2262,7 +2265,10 @@ mod tests {
         // Between the first and the last write nothing is given back. The releases at the end come from `finish`.
         let first = log.iter().position(|e| matches!(e, Ev::Set(..))).unwrap();
         let last_set = log.iter().rposition(|e| matches!(e, Ev::Set(..))).unwrap();
-        assert!(!log[first..last_set].iter().any(|e| matches!(e, Ev::Release(_))), "a fan was given back");
+        assert!(
+            !log[first..last_set].iter().any(|e| matches!(e, Ev::Release(f) if !f.starts_with("nvml"))),
+            "a fan was given back"
+        );
         let last = |id: &str| sets(&log).iter().rev().find(|(i, _)| i == id).map(|(_, p)| *p);
         assert_eq!(last("ite/1"), Some(100.0));
         assert_eq!(last("ite/3"), Some(50.0));
@@ -2348,6 +2354,25 @@ mod tests {
             assert_released(&log);
             back_to_normal(&mut sim);
         }
+    }
+
+    #[test]
+    fn an_empty_header_does_not_end_a_spin() {
+        let mut sim = Sim::new(5);
+        // It reads 0 rpm from the start, as a header without a fan does.
+        sim.fault(Fault::Stalled("ite/2".into()));
+        for _ in 0..30 {
+            Hw::read(&mut sim);
+            sim.advance(1.0);
+        }
+        let mut spy = Spy::new(&mut sim);
+        let res = spin(&mut spy, &Config::default(), "ite/1", 20.0, &mut |_, _| Next::Go);
+        let log = spy.log.clone();
+        drop(spy);
+        res.unwrap();
+        // No fan is listed, and still no card fan is written.
+        assert!(sets(&log).iter().all(|(id, _)| !id.starts_with("nvml")));
+        assert_released(&log);
     }
 
     #[test]
