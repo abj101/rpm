@@ -324,9 +324,8 @@ impl Rig {
         Parts {
             board: [[-l + 6.0, top - board[1], -w + 4.0], [-l + 6.0 + board[0], top, -w + 10.0]],
             cooler: [[x - 24.0, y - half, z - 58.0], [x + 24.0, y + half, z + 60.0]],
-            card: (self.card_fans > 0).then(|| {
-                [[-l + 14.0, gy - 18.0, -w + 12.0], [-l + 14.0 + self.card_length(), gy + 22.0, -w + 140.0]]
-            }),
+            card: (self.card_fans > 0)
+                .then(|| [[-l + 14.0, gy - 18.0, -w + 12.0], [-l + 14.0 + self.card_length(), gy + 22.0, -w + 140.0]]),
         }
     }
 
