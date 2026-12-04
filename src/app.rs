@@ -59,7 +59,6 @@ pub enum Calibration {
     Failed(String),
 }
 
-#[allow(dead_code)] // until the window uses it
 #[derive(Clone, Debug)]
 pub enum Setup {
     Checking(Progress),
@@ -121,13 +120,11 @@ impl App {
     }
 
     /// Finds the fans. The result comes as `Setup::Found`.
-    #[allow(dead_code)] // until the window uses it
     pub fn check_fans(&self) {
         self.send(Cmd::Check);
     }
 
     /// Runs `fan` at full speed and the others quietly. See `calibrate::spin`.
-    #[allow(dead_code)] // until the window uses it
     pub fn spin(&self, fan: &str, seconds: f32) {
         self.send(Cmd::Spin(fan.into(), seconds));
     }

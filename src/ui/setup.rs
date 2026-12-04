@@ -18,17 +18,16 @@ const SPIN_S: f32 = 60.0;
 const WAIT: u8 = 1;
 const SETUP_ASK: &str = "rpm looks for your fans, then you show where each one is. About 2 minutes. No load, no microphone. Each fan gets loud for a moment.";
 
-// Buttons of the setup, at the bottom: the far left one, the one left of the default, and the default.
-const LATER: Rect = Rect::new(16, 418, 80, 24);
+// Buttons of the setup, at the bottom: the one left of the default, and the default.
 const LEFT: Rect = Rect::new(328, 418, 80, 24);
 const RIGHT: Rect = Rect::new(420, 418, 80, 24);
 /// The card of step 3, and what is in it.
-const CARD: Rect = Rect::new(318, 150, 182, 196);
+const CARD: Rect = Rect::new(318, 152, 184, 204);
 const CARD_NAME: Rect = Rect::new(384, 275, 110, 21);
 const CARD_WHERE: Rect = Rect::new(384, 301, 110, 21);
-const CARD_MORE: Rect = Rect::new(326, 328, 176, 18);
-const SKIP: Rect = Rect::new(318, 354, 86, 22);
-const AGAIN: Rect = Rect::new(412, 354, 86, 22);
+const CARD_MORE: Rect = Rect::new(326, 328, 168, 18);
+const SKIP: Rect = Rect::new(318, 364, 86, 22);
+const AGAIN: Rect = Rect::new(414, 364, 86, 22);
 /// Column of the PC's right side: the header and the card.
 const X: i32 = 322;
 
@@ -66,8 +65,6 @@ pub(super) enum Step {
 pub(super) struct Named {
     pub name: String,
     pub role: Role,
-    /// The user typed the name. A typed name is never replaced by a place's name.
-    pub typed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -86,8 +83,8 @@ pub(super) struct Wizard {
     pub named: BTreeMap<String, Named>,
     /// The checkbox: a click links and stays at the same fan.
     more: bool,
-    /// The app spins the fan asked about (seen), and the spin ended by itself since (`ended`).
-    spinning: bool,
+    /// The app spins the fan asked about, for this many seconds more. `ended`: it did, and stopped by itself.
+    spinning: Option<f32>,
     ended: bool,
     /// What the app failed with, shown with Try again.
     failed: Option<String>,
@@ -128,7 +125,7 @@ impl View {
             progress: None,
             named: BTreeMap::new(),
             more: false,
-            spinning: false,
+            spinning: None,
             ended: false,
             failed: None,
             wait: 0,
@@ -170,10 +167,8 @@ impl View {
         let mut v = Vec::new();
         match (w.step, failed) {
             (Step::Ask, _) => {
-                if w.first {
-                    v.push(b(SetupCtl::Later, LATER));
-                }
-                v.extend([b(SetupCtl::Cancel, LEFT), b(SetupCtl::Start, RIGHT)]);
+                let no = if w.first { SetupCtl::Later } else { SetupCtl::Cancel };
+                v.extend([b(no, LEFT), b(SetupCtl::Start, RIGHT)]);
             }
             (_, true) => v.extend([b(SetupCtl::TryAgain, LEFT), b(SetupCtl::Cancel, RIGHT)]),
             (Step::Look, false) => v.push(b(SetupCtl::Cancel, RIGHT)),
@@ -218,7 +213,7 @@ impl View {
         match shown {
             Some(Setup::Failed(text)) => {
                 w.failed = Some(text.clone());
-                w.spinning = false;
+                w.spinning = None;
                 w.ended = false;
             }
             Some(Setup::Found(found)) if w.step == Step::Look => {
@@ -227,10 +222,10 @@ impl View {
                 w.at = 0;
                 w.progress = None;
             }
-            Some(Setup::Spinning { .. }) if w.step == Step::Which => w.spinning = true,
+            Some(Setup::Spinning { left, .. }) if w.step == Step::Which => w.spinning = Some(*left),
             // The spin ended by itself: the app gives the fans back, and does not go on.
-            Some(Setup::Found(_)) if w.step == Step::Which && w.spinning => {
-                w.spinning = false;
+            Some(Setup::Found(_)) if w.step == Step::Which && w.spinning.is_some() => {
+                w.spinning = None;
                 w.ended = true;
             }
             _ => {}
@@ -396,7 +391,7 @@ impl View {
         w.step = Step::Which;
         w.at = 0;
         w.more = false;
-        w.spinning = false;
+        w.spinning = None;
         w.ended = false;
         w.wait = WAIT;
         let id = w.todo[0].id.clone();
@@ -413,7 +408,7 @@ impl View {
         let Some(id) = self.asking_id() else { return vec![] };
         if let Some(w) = self.setup.as_mut() {
             w.ended = false;
-            w.spinning = false;
+            w.spinning = None;
             w.wait = WAIT;
         }
         vec![Action::Spin(id, SPIN_S)]
@@ -432,7 +427,7 @@ impl View {
         if w.at >= w.todo.len() {
             return self.finish();
         }
-        w.spinning = false;
+        w.spinning = None;
         w.ended = false;
         w.wait = WAIT;
         let id = w.todo[w.at].id.clone();
@@ -451,7 +446,10 @@ impl View {
             self.message("The graphics card looks after its own fans.");
             return vec![];
         }
-        let k = if k.side == Side::Cooler { Slot::new(Side::Cooler, 0) } else { k };
+        // A second plug for a cooler with two fans goes to its second fan.
+        let [first, _] = &self.rig.cooler.plugs;
+        let second = self.rig.cooler.fans == 2 && !first.is_empty() && *first != id;
+        let k = if k.side == Side::Cooler { Slot::new(Side::Cooler, second as u8) } else { k };
         if k.side != Side::Cooler {
             // A free + takes the fan. A place that has a fan keeps it, and only its link changes.
             self.rig.add(k, &id);
@@ -482,10 +480,9 @@ impl View {
             || current == "CPU Fan"
             || Side::WALLS.iter().any(|s| (0..3).any(|i| Slot::new(*s, i).name() == current));
         let Some(w) = self.setup.as_mut() else { return };
-        let n = w.named.entry(id.into()).or_insert(Named { name: current.clone(), role, typed: false });
-        if !n.typed && guessed {
-            n.name = auto;
-        }
+        // With several places, the first one names it.
+        let name = if guessed { auto } else { current };
+        let n = w.named.entry(id.into()).or_insert(Named { name, role });
         n.role = role;
     }
 
@@ -499,9 +496,8 @@ impl View {
         }
         let (current, role) = (self.name_of(&id), self.role_of(&id));
         if let Some(w) = self.setup.as_mut() {
-            let n = w.named.entry(id).or_insert(Named { name: current, role, typed: false });
+            let n = w.named.entry(id).or_insert(Named { name: current, role });
             n.name = name;
-            n.typed = true;
         }
         vec![]
     }
@@ -602,7 +598,7 @@ impl View {
         }
         match (w.step, w.failed.is_some()) {
             (_, true) => "The fans are back to normal.".into(),
-            (Step::Ask, _) if w.first => "Later stores the default PC and asks no more.".into(),
+            (Step::Ask, _) if w.first => "You can also do it later, with Settings > Calibrate.".into(),
             (Step::Ask, _) => "Nothing is stored until the last step.".into(),
             (Step::Look, _) => "About 40 seconds on a real PC. No load, no microphone.".into(),
             (Step::NoFan, _) => "Fans that are not plugged in do not react.".into(),
@@ -648,10 +644,10 @@ impl View {
                 }
             }
             Step::Pc => {
-                c.text_in(Rect::new(X, 136, 180, 16), "2 of 3   Your PC", Align::Left);
+                c.text_in(Rect::new(X, 132, 180, 16), "2 of 3   Your PC", Align::Left);
             }
             Step::Which => {
-                c.text_in(Rect::new(X, 136, 180, 16), "3 of 3   Which is it?", Align::Left);
+                c.text_in(Rect::new(X, 132, 180, 16), "3 of 3   Which is it?", Align::Left);
                 if failed.is_none() {
                     self.draw_card(c, w, btn);
                 }
@@ -669,10 +665,8 @@ impl View {
         }
         match (w.step, failed.is_some()) {
             (Step::Ask, _) => {
-                if w.first {
-                    c.button(LATER, "Later", btn(SetupCtl::Later));
-                }
-                c.button(LEFT, "Cancel", btn(SetupCtl::Cancel));
+                let (no, text) = if w.first { (SetupCtl::Later, "Later") } else { (SetupCtl::Cancel, "Cancel") };
+                c.button(LEFT, text, btn(no));
                 c.button(RIGHT, "Start", Button { default: true, disabled: self.idle, ..btn(SetupCtl::Start) });
             }
             (_, true) => {
@@ -703,11 +697,14 @@ impl View {
         c.panel(CARD);
         c.text_in(Rect::new(326, 156, 170, 16), &format!("Fan {} of {}", w.at + 1, w.todo.len()), Align::Left);
         c.text_in(Rect::new(326, 172, 170, 16), &self.name_of(&id), Align::Left);
-        for (i, line) in wrap("is now the fast one. Find it in your PC, then click it here.", 170).iter().enumerate() {
+        for (i, line) in ["is now the fast one.", "Find it in your PC,", "then click it here."].iter().enumerate() {
             c.text(326, 190 + 16 * i as i32, line);
         }
         let rpm = self.rows.iter().find(|r| r.ids.contains(&id)).and_then(|r| r.rpm);
-        c.text_in(Rect::new(326, 240, 170, 16), &rpm_text(rpm), Align::Left);
+        c.text_in(Rect::new(326, 240, 100, 16), &rpm_text(rpm), Align::Left);
+        if let Some(left) = w.spinning {
+            c.text_in(Rect::new(426, 240, 66, 16), &format!("{left:.0} s"), Align::Right);
+        }
         if w.ended {
             c.text_in(Rect::new(326, 256, 170, 16), "The fans are normal.", Align::Left);
         }
@@ -862,7 +859,7 @@ mod tests {
     fn later_stores_the_default_rig() {
         let mut v = begun(true);
         v.rig.set_count(Side::Front, 2);
-        assert_eq!(press(&mut v, LATER), vec![Action::SaveRig(Box::default())]);
+        assert_eq!(press(&mut v, LEFT), vec![Action::SaveRig(Box::default())]);
         assert!(v.setup.is_none());
         assert_eq!(v.rig, Rig::default());
     }
@@ -963,7 +960,6 @@ mod tests {
         click(&mut v, x, y);
         let named = &v.setup.as_ref().unwrap().named;
         assert_eq!(named["ite/0"].name, "My CPU");
-        assert!(named["ite/0"].typed);
     }
 
     #[test]
@@ -975,9 +971,26 @@ mod tests {
         assert!(click(&mut v, x, y).is_empty(), "the same fan is asked again");
         assert_eq!(v.rig.slots[&Slot::new(Side::Front, 0)].fan, "ite/0");
         assert_eq!(v.setup.as_ref().unwrap().asking().unwrap().id, "ite/0");
+        // The first of several places names it.
+        let (x, y) = at_slot(&v, Slot::new(Side::Front, 1));
+        click(&mut v, x, y);
+        assert_eq!(v.rig.slots[&Slot::new(Side::Front, 1)].fan, "ite/0");
+        assert_eq!(v.name_of("ite/0"), "Front 1");
         // Next goes on, and the box is cleared.
         assert_eq!(press(&mut v, SKIP).last(), Some(&Action::Spin("ite/1".into(), SPIN_S)));
         assert!(!v.setup.as_ref().unwrap().more);
+    }
+
+    #[test]
+    fn a_cooler_with_two_fans_takes_two_plugs() {
+        let mut v = begun(false);
+        v.rig.set_count(Side::Cooler, 2);
+        to_which(&mut v);
+        for want in [["ite/0", "ite/0"], ["ite/0", "ite/1"]] {
+            let (x, y) = at_slot(&v, Slot::new(Side::Cooler, 0));
+            click(&mut v, x, y);
+            assert_eq!(v.rig.cooler.plugs, want);
+        }
     }
 
     #[test]
@@ -1183,7 +1196,7 @@ mod tests {
 
         v.setup.as_mut().unwrap().named.insert(
             "ite/0".into(),
-            Named { name: "A fan with a very long name that goes on and on".into(), role: Role::Cpu, typed: true },
+            Named { name: "A fan with a very long name that goes on and on".into(), role: Role::Cpu },
         );
         shot("8-which-long-name", &v);
 
