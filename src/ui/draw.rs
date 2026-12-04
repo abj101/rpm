@@ -57,7 +57,7 @@ impl Rect {
 }
 
 /// Whether the pattern puts black at this canvas pixel. Canvas-aligned so patterns tile.
-fn lit(ink: Ink, x: i32, y: i32) -> bool {
+pub(super) fn lit(ink: Ink, x: i32, y: i32) -> bool {
     let even = x.rem_euclid(2) == 0 && y.rem_euclid(2) == 0;
     match ink {
         Ink::Black => true,
@@ -174,7 +174,7 @@ impl Canvas {
     }
 
     /// Draws glyphs from `(x, y)`, the top of the 16 px line. Returns the advance width.
-    fn draw_str(&mut self, x: i32, y: i32, s: &str, ink: Ink, clip: Option<Rect>) -> i32 {
+    pub(super) fn draw_str(&mut self, x: i32, y: i32, s: &str, ink: Ink, clip: Option<Rect>) -> i32 {
         let mut pen = x;
         for c in s.chars() {
             let g = font::glyph(c);
@@ -543,6 +543,39 @@ pub fn text_width(s: &str) -> i32 {
     s.chars().map(|c| font::glyph(c).advance).sum()
 }
 
+/// Writes an uncompressed 24-bit BMP, pixels doubled by `scale`. For looking at pictures of the tests.
+#[cfg(test)]
+pub(super) fn write_bmp(path: &str, c: &Canvas, scale: usize) {
+    let (w, h) = (c.w as usize * scale, c.h as usize * scale);
+    let row = (w * 3 + 3) & !3;
+    let size = 54 + row * h;
+    let mut out = Vec::with_capacity(size);
+    out.extend(b"BM");
+    out.extend((size as u32).to_le_bytes());
+    out.extend([0u8; 4]);
+    out.extend(54u32.to_le_bytes());
+    out.extend(40u32.to_le_bytes());
+    out.extend((w as i32).to_le_bytes());
+    out.extend((h as i32).to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend(24u16.to_le_bytes());
+    out.extend([0u8; 4]); // no compression
+    out.extend(((row * h) as u32).to_le_bytes());
+    out.extend([0u8; 8]); // resolution
+    out.extend([0u8; 8]); // palette
+    for r in 0..h {
+        // Bottom-up rows.
+        let sy = (h - 1 - r) / scale;
+        for x in 0..w {
+            let v = if c.px[sy * c.w as usize + x / scale] == 1 { 0 } else { 255 };
+            out.extend([v, v, v]);
+        }
+        out.extend(std::iter::repeat_n(0u8, row - w * 3));
+    }
+    std::fs::create_dir_all("target").unwrap();
+    std::fs::write(path, out).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,38 +670,6 @@ mod tests {
         c.fill(Rect::new(-5, 0, 60, 60), Ink::Invert);
         assert_eq!(c.px, before);
         assert!(ink_count(&c) > 0);
-    }
-
-    /// Writes an uncompressed 24-bit BMP, pixels doubled by `scale`.
-    fn write_bmp(path: &str, c: &Canvas, scale: usize) {
-        let (w, h) = (c.w as usize * scale, c.h as usize * scale);
-        let row = (w * 3 + 3) & !3;
-        let size = 54 + row * h;
-        let mut out = Vec::with_capacity(size);
-        out.extend(b"BM");
-        out.extend((size as u32).to_le_bytes());
-        out.extend([0u8; 4]);
-        out.extend(54u32.to_le_bytes());
-        out.extend(40u32.to_le_bytes());
-        out.extend((w as i32).to_le_bytes());
-        out.extend((h as i32).to_le_bytes());
-        out.extend(1u16.to_le_bytes());
-        out.extend(24u16.to_le_bytes());
-        out.extend([0u8; 4]); // no compression
-        out.extend(((row * h) as u32).to_le_bytes());
-        out.extend([0u8; 8]); // resolution
-        out.extend([0u8; 8]); // palette
-        for r in 0..h {
-            // Bottom-up rows.
-            let sy = (h - 1 - r) / scale;
-            for x in 0..w {
-                let v = if c.px[sy * c.w as usize + x / scale] == 1 { 0 } else { 255 };
-                out.extend([v, v, v]);
-            }
-            out.extend(std::iter::repeat_n(0u8, row - w * 3));
-        }
-        std::fs::create_dir_all("target").unwrap();
-        std::fs::write(path, out).unwrap();
     }
 
     /// The test sheet: every control, every state, the character set, and a mock main window.
