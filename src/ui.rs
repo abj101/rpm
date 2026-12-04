@@ -637,6 +637,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_MOUSEMOVE => {
             let (x, y) = pos(lp, scale);
             feed(hwnd, Input::Move(x, y));
+            // Windows sends the timer only when nothing else waits, so the fans would stutter while the mouse moves.
+            let due = unsafe { state(hwnd) }.is_some_and(|st| {
+                let u = st.borrow();
+                u.animating && u.last_frame.elapsed().as_millis() >= FRAME_MS.into()
+            });
+            if due {
+                on_frame(hwnd);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {

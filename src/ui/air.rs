@@ -20,7 +20,7 @@ const TURN: f32 = 0.05;
 const PUSH: f32 = 110.0;
 /// And at least this fast elsewhere.
 const SLOW: f32 = 70.0;
-/// How close to the card and the walls the air starts to turn.
+/// How close to the walls the air starts to turn.
 const NEAR: f32 = 40.0;
 /// Seconds in which a trail runs out at its end.
 const FADE: f32 = 0.6;
@@ -101,7 +101,7 @@ impl Air {
             } else if a.leaving {
                 (scale(a.go, PUSH), 9.0)
             } else {
-                let mut v = wind(a.p, &turning);
+                let mut v = wind(a.p, &turning, card);
                 for &(f, _) in &turning {
                     let (d, across) = along_and_across(axpy(a.p, f.pos, -1.0), f.dir);
                     if across >= f.size * 0.47 {
@@ -131,8 +131,11 @@ impl Air {
                 }
                 // It never creeps, or it would end before it got anywhere.
                 v = scale(v, (SLOW / len(v).max(1.0)).max(1.0));
-                if let Some(c) = card {
-                    v = around(a.p, v, c);
+                if a.path.is_empty()
+                    && let Some(way) = card.and_then(|c| around_card(a.p, v, c, luck))
+                {
+                    a.path = way;
+                    a.life = a.age + 20.0;
                 }
                 // Along the walls, not into them.
                 for k in 0..3 {
@@ -213,47 +216,45 @@ fn through_card(p: V3, [lo, hi]: [V3; 2], luck: f32) -> (Vec<V3>, bool) {
     let along = ((p[0] - lo[0]) / (hi[0] - lo[0])).clamp(0.0, 1.0);
     let y = lo[1] + 28.0;
     let (over, up) = (hi[1] + 45.0, [p[0], y, p[2]]);
-    if luck < 0.8 - 0.65 * along {
+    if luck < 0.7 - 0.55 * along {
         let z = p[2].clamp(lo[2] + 20.0, hi[2] - 20.0);
         (vec![[lo[0] - 30.0, y, z], [lo[0] + 10.0, y, z], up], true)
-    } else if along > 0.6 && luck > 0.75 {
+    } else if along > 0.6 && luck > 0.85 {
         (vec![[hi[0] + 5.0, over, p[2]], [hi[0] + 24.0, y + 10.0, p[2]], up], false)
     } else {
         (vec![[p[0] - 10.0, over, hi[2] + 5.0], [p[0], y + 10.0, hi[2] + 28.0], up], false)
     }
 }
 
-/// `v`, turned aside where it would run into the card: over the nearest edge that is not at the board or the back.
-fn around(p: V3, mut v: V3, [lo, hi]: [V3; 2]) -> V3 {
-    for k in 0..3 {
-        let beside = (0..3).all(|i| i == k || (p[i] > lo[i] - 5.0 && p[i] < hi[i] + 5.0));
-        let gap = if p[k] >= hi[k] { p[k] - hi[k] } else { lo[k] - p[k] };
-        let towards = if p[k] >= hi[k] { v[k] < 0.0 } else { v[k] > 0.0 };
-        if !beside || !(0.0..NEAR).contains(&gap) {
-            continue;
-        }
-        if k != 1 && v[1] > 0.0 {
-            v[1] += SLOW; // up past an open side
-        }
-        if !towards {
-            continue;
-        }
-        let lost = v[k].abs() * (1.0 - gap / NEAR);
-        v[k] *= gap / NEAR;
-        let (to, sign) = match k {
-            1 if hi[2] - p[2] < hi[0] - p[0] => (2, 1.0),
-            1 => (0, 1.0),
-            _ if p[1] > (lo[1] + hi[1]) / 2.0 => (1, 1.0),
-            _ => (1, -1.0),
-        };
-        // Around the edge right here, not along the card to its back.
-        if k == 1 {
-            v[2 - to] *= gap / NEAR;
-        }
-        // Not back towards the middle of the card, or it would stand still there.
-        v[to] = (v[to] * sign).max(0.0) * sign + lost.max(SLOW * (1.0 - gap / NEAR)) * sign;
+/// The way around the card for air that would run into it, the next point last. From below it goes up past the long
+/// side, which is open to the side panel, or past the front end if that is near. From the front half of it passes the
+/// long side too, and the rest goes over or under the card.
+fn around_card(p: V3, v: V3, [lo, hi]: [V3; 2], luck: f32) -> Option<Vec<V3>> {
+    let within = |i: usize| p[i] > lo[i] - 5.0 && p[i] < hi[i] + 5.0;
+    let (mid, over) = ((lo[1] + hi[1]) / 2.0, hi[1] + 40.0);
+    // A bit to the rear, but not through the wall.
+    let back = |d: f32| (p[0] - d).max(lo[0] + 14.0);
+    // Not all in one line.
+    let beside = hi[2] + 14.0 + 34.0 * luck;
+    if v[1] > 0.0 && within(0) && within(2) && p[1] < lo[1] && p[1] > lo[1] - 32.0 {
+        let y = lo[1] - 14.0;
+        Some(if hi[0] - p[0] < 60.0 && luck < 0.4 {
+            vec![[hi[0], over, p[2]], [hi[0] + 22.0, mid, p[2]], [hi[0] + 8.0, y, p[2]]]
+        } else {
+            vec![[back(25.0), over, hi[2] - 5.0], [back(8.0), mid, beside], [p[0], y, hi[2]]]
+        })
+    } else if v[0] < 0.0 && within(1) && within(2) && p[0] > hi[0] && p[0] < hi[0] + 32.0 {
+        let x = hi[0];
+        Some(if luck < 0.5 {
+            let end = x - 120.0 - 160.0 * luck;
+            vec![[end - 30.0, over, hi[2] - 5.0], [end, mid, beside], [x - 20.0, p[1], beside], [x + 14.0, p[1], hi[2]]]
+        } else {
+            let y = if p[1] > mid { hi[1] + 22.0 } else { lo[1] - 22.0 };
+            vec![[x - 60.0, y, p[2]], [x + 6.0, y, p[2]]]
+        })
+    } else {
+        None
     }
-    v
 }
 
 /// Air that got into the card goes to the nearest face that is open.
@@ -268,7 +269,7 @@ fn push_out(p: &mut V3, [lo, hi]: [V3; 2]) {
 }
 
 /// The push at `p` from every turning fan: a jet in front of a fan, suction behind it.
-fn wind(p: V3, fans: &[(&Place, f32)]) -> V3 {
+fn wind(p: V3, fans: &[(&Place, f32)], card: Option<[V3; 2]>) -> V3 {
     let mut v = [0.0; 3];
     for &(f, q) in fans {
         let r = axpy(p, f.pos, -1.0);
@@ -276,6 +277,9 @@ fn wind(p: V3, fans: &[(&Place, f32)]) -> V3 {
         let radius = f.size / 2.0;
         if f.slot.side == Side::Card && d > 0.0 {
             continue; // the card is closed above its fans
+        }
+        if card.is_some_and(|c| behind(p, f.pos, c)) {
+            continue;
         }
         if d > 0.0 {
             let w = (radius * (0.8 + d / 260.0)).max(1.0);
@@ -291,6 +295,13 @@ fn wind(p: V3, fans: &[(&Place, f32)]) -> V3 {
         v[1] += 10.0;
     }
     v
+}
+
+/// Whether the card is between `p` and `q`, one above and one below it.
+fn behind(p: V3, q: V3, [lo, hi]: [V3; 2]) -> bool {
+    let t = ((lo[1] + hi[1]) / 2.0 - p[1]) / (q[1] - p[1]);
+    // Also false for NaN, when both are level.
+    (0.0..1.0).contains(&t) && [0, 2].iter().all(|&i| (lo[i]..hi[i]).contains(&(p[i] + (q[i] - p[i]) * t)))
 }
 
 /// How far `r` lies along `dir`, and how far from the line through the fan.

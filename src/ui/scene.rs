@@ -230,7 +230,7 @@ impl Scene {
             }
         }
         let [l, h, w] = dims.map(|v| v / 2.0);
-        self.cube([-l, -h, -w], [l, h, w], 0, true, |_, _, _, _, _| false);
+        self.case([l, h, w]);
 
         for trail in look.air {
             self.trail(trail.0, trail.1);
@@ -279,9 +279,9 @@ impl Scene {
         let white = |_: u8, _: f32, _: f32, _: i32, _: i32| false;
 
         // Floor shadow, the back of the tray, and the bottom of the case, which shows from above.
-        if self.pitch > 0.02 {
+        if self.pitch > 0.0 {
             self.quad(
-                [-l - 25.0, -h - 16.0, -w - 25.0],
+                [-l - 25.0, -h - 18.0, -w - 25.0],
                 [2.0 * l + 50.0, 0.0, 0.0],
                 [0.0, 0.0, 2.0 * w + 50.0],
                 0,
@@ -290,9 +290,9 @@ impl Scene {
         }
         self.quad([-l, -h, -w], [2.0 * l, 0.0, 0.0], [0.0, 2.0 * h, 0.0], 0, |_, _, x, y, _| lit(Ink::Light, x, y));
         // The feet go first and stay below the bottom, which then covers them from above.
-        for x in [-l + 20.0, l - 50.0] {
-            for z in [-w + 8.0, w - 28.0] {
-                self.cube([x, -h - 14.0, z], [x + 30.0, -h - 1.0, z + 20.0], 0, false, |_, _, _, _, _| true);
+        for x in [-l + 22.0, l - 54.0] {
+            for z in [-w + 20.0, w - 20.0] {
+                self.pill([x, -h - 9.0, z], 32.0, 8.0);
             }
         }
         if self.pitch > 0.0 {
@@ -300,28 +300,24 @@ impl Scene {
         }
 
         // Motherboard, with the memory sticks. They start beside the cooler, not under it.
-        self.cube(board_lo, board_hi, 0, false, white);
+        self.cube(board_lo, board_hi, 0, white);
         let (sticks, x0) = if bw > 200.0 { (4, 176.0) } else { (2, 150.0) };
         for i in 0..sticks {
             let x = board_lo[0] + x0 + i as f32 * 10.0;
-            self.cube(
-                [x, top - 143.0, board_hi[2]],
-                [x + 5.0, top - 10.0, board_hi[2] + 32.0],
-                0,
-                false,
-                |_, _, v, _, _| v > 0.8,
-            );
+            self.cube([x, top - 143.0, board_hi[2]], [x + 5.0, top - 10.0, board_hi[2] + 32.0], 0, |_, _, v, _, _| {
+                v > 0.8
+            });
         }
 
         // The card's slot, which the card hides. Then the SSD: a label, and a gold edge.
         let x = board_lo[0] + 60.0;
-        self.cube([x, gy - 4.0, board_hi[2]], [x + 89.0, gy + 4.0, board_hi[2] + 11.0], 0, false, |_, _, _, _, _| true);
-        self.cube(parts.ssd[0], parts.ssd[1], 0, false, |f, u, v, _, _| {
+        self.cube([x, gy - 4.0, board_hi[2]], [x + 89.0, gy + 4.0, board_hi[2] + 11.0], 0, |_, _, _, _, _| true);
+        self.cube(parts.ssd[0], parts.ssd[1], 0, |f, u, v, _, _| {
             f == 0 && (u < 0.06 || ((0.2..0.45).contains(&u) || (0.55..0.8).contains(&u)) && (0.2..0.8).contains(&v))
         });
 
         // The back. The cover is always there. The ports in their shield only when the back faces the viewer.
-        self.cube([-l + 6.0, iy, -w + 10.0], [-l + 46.0, top - 3.0, -w + 54.0], 0, false, white);
+        self.cube([-l + 6.0, iy, -w + 10.0], [-l + 46.0, top - 3.0, -w + 54.0], 0, white);
         if self.m[2][0] < 0.0 {
             let x = -l - 1.0;
             self.port([x, iy, -w + 4.0], top - 3.0 - iy, 54.0, false);
@@ -355,15 +351,15 @@ impl Scene {
         let (kx, ky) = ((cool_lo[0] + cool_hi[0]) / 2.0, (cool_lo[1] + cool_hi[1]) / 2.0);
         let mut z = board_hi[2];
         for (half, thick, black) in [(36.0, 3.0, false), (27.0, 4.0, true), (22.0, 9.0, false)] {
-            self.cube([kx - half, ky - half, z], [kx + half, ky + half, z + thick], 0, false, |_, _, _, _, _| black);
+            self.cube([kx - half, ky - half, z], [kx + half, ky + half, z + thick], 0, |_, _, _, _, _| black);
             z += thick;
         }
         for i in 0..4 {
             let y = ky - 18.0 + 12.0 * i as f32;
-            self.cube([kx - 4.0, y - 3.0, z], [kx + 4.0, y + 3.0, cool_lo[2]], 0, false, white);
+            self.cube([kx - 4.0, y - 3.0, z], [kx + 4.0, y + 3.0, cool_lo[2]], 0, white);
         }
         // Fins are flat plates, one above the other. From the side they are lines, from above one plate.
-        self.cube(cool_lo, cool_hi, 1, false, |f, u, v, _, _| match f {
+        self.cube(cool_lo, cool_hi, 1, |f, u, v, _, _| match f {
             0 => (0..4).any(|i| (u - 0.5).hypot((v - 0.2 - 0.2 * i as f32) * 2.5) < 0.1),
             _ => stripe(v),
         });
@@ -372,7 +368,7 @@ impl Scene {
             // Below the backplate is the shroud. Its long side has two dark openings. The far end of the
             // backplate is open above the last fan.
             let len = hi[0] - lo[0];
-            self.cube(lo, hi, 2, false, |f, u, v, x, y| match f {
+            self.cube(lo, hi, 2, |f, u, v, x, y| match f {
                 0 if v > 0.86 => true,
                 0 => {
                     // Slanted ends, mirrored about the middle.
@@ -385,7 +381,7 @@ impl Scene {
             });
             // Power socket.
             let x = lo[0] + 0.62 * len;
-            self.cube([x, hi[1] - 12.0, hi[2]], [x + 18.0, hi[1] - 2.0, hi[2] + 5.0], 2, false, |_, _, _, _, _| true);
+            self.cube([x, hi[1] - 12.0, hi[2]], [x + 18.0, hi[1] - 2.0, hi[2] + 5.0], 2, |_, _, _, _, _| true);
         }
     }
 
@@ -505,23 +501,38 @@ impl Scene {
         }
     }
 
-    /// A box with its edges black. `shade(face, u, v, x, y)`: face 0 is across z, 1 across x, 2 across y. Not
-    /// `open`: the faces are shaded, else only the edges are drawn.
-    fn cube(&mut self, lo: V3, hi: V3, id: u16, open: bool, shade: impl Fn(u8, f32, f32, i32, i32) -> bool) {
+    /// The edges of the case. The three at its far corner are dotted: with all alike, the eye may take the far corner
+    /// for the near one, and the case seems to turn inside out.
+    fn case(&mut self, half: V3) {
+        for k in 0..3 {
+            let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+            for (si, sj) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                let mut a = half;
+                a[i] *= si;
+                a[j] *= sj;
+                let mut b = a;
+                b[k] = -b[k];
+                // Both faces that meet here look away from the viewer.
+                let far = self.m[2][i] * si < 0.0 && self.m[2][j] * sj < 0.0;
+                self.stroke(a, b, Pen { dots: if far { 3 } else { 0 }, ..EDGE }, (0, 0));
+            }
+        }
+    }
+
+    /// A box with its edges black. `shade(face, u, v, x, y)`: face 0 is across z, 1 across x, 2 across y.
+    fn cube(&mut self, lo: V3, hi: V3, id: u16, shade: impl Fn(u8, f32, f32, i32, i32) -> bool) {
         let [a, b, c] = lo;
         let [d, e, f] = hi;
         let (dx, dy, dz) = ([d - a, 0.0, 0.0], [0.0, e - b, 0.0], [0.0, 0.0, f - c]);
-        if !open {
-            let z = |u, v, x, y, _| shade(0, u, v, x, y);
-            let s = |u, v, x, y, _| shade(1, u, v, x, y);
-            let t = |u, v, x, y, _| shade(2, u, v, x, y);
-            self.quad([a, b, c], dx, dy, id, z);
-            self.quad([a, b, f], dx, dy, id, z);
-            self.quad([a, b, c], dy, dz, id, s);
-            self.quad([d, b, c], dy, dz, id, s);
-            self.quad([a, b, c], dx, dz, id, t);
-            self.quad([a, e, c], dx, dz, id, t);
-        }
+        let z = |u, v, x, y, _| shade(0, u, v, x, y);
+        let s = |u, v, x, y, _| shade(1, u, v, x, y);
+        let t = |u, v, x, y, _| shade(2, u, v, x, y);
+        self.quad([a, b, c], dx, dy, id, z);
+        self.quad([a, b, f], dx, dy, id, z);
+        self.quad([a, b, c], dy, dz, id, s);
+        self.quad([d, b, c], dy, dz, id, s);
+        self.quad([a, b, c], dx, dz, id, t);
+        self.quad([a, e, c], dx, dz, id, t);
         for y in [b, e] {
             for z in [c, f] {
                 self.line([a, y, z], [d, y, z]);
@@ -533,6 +544,26 @@ impl Scene {
             }
             for y in [b, e] {
                 self.line([x, y, c], [x, y, f]);
+            }
+        }
+    }
+
+    /// A black rod along x with round ends: discs, one beside the other.
+    fn pill(&mut self, at: V3, len: f32, r: f32) {
+        let (r, n) = (r * self.scale, (len * self.scale).ceil().max(1.0) as i32);
+        for i in 0..=n {
+            let [cx, cy, z] = self.pr(add(at, [len, 0.0, 0.0], i as f32 / n as f32));
+            for y in (cy - r).floor() as i32..=(cy + r).ceil() as i32 {
+                for x in (cx - r).floor() as i32..=(cx + r).ceil() as i32 {
+                    let inside = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) <= r;
+                    if inside && self.stage.contains(x, y) {
+                        let at = self.at(x, y);
+                        if z >= self.depth[at] {
+                            self.depth[at] = z;
+                            self.ink[at] = true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -863,7 +894,7 @@ mod tests {
             fan: String::new(),
         };
         let places = [fan(30.0, 0), fan(0.0, 1)];
-        let rig = Rig::default();
+        let rig = Rig { card_fans: 0, ..Rig::default() };
         let look =
             Look { rig: &rig, places: &places, turns: &[], lit: &[], arrows: &[], hover: None, plus: false, air: &[] };
         let mut s = Scene::new();

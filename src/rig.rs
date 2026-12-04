@@ -39,8 +39,8 @@ impl Case {
     pub fn dims(self) -> V3 {
         match self {
             Self::Itx => [335.0, 320.0, 200.0],
-            Self::Matx => [435.0, 435.0, 220.0],
-            Self::Atx => [470.0, 500.0, 225.0],
+            Self::Matx => [375.0, 435.0, 220.0],
+            Self::Atx => [385.0, 500.0, 225.0],
         }
     }
 
@@ -374,7 +374,7 @@ impl Rig {
         Parts {
             board: [[-l + 6.0, top - board[1], -w + 4.0], [-l + 6.0 + board[0], top, -w + 10.0]],
             cooler: [[x - 24.0, y - half, z - 58.0], [x + 24.0, y + half, z + 60.0]],
-            ssd: [[x - 40.0, gy + 26.0, -w + 10.0], [x + 40.0, gy + 48.0, -w + 14.0]],
+            ssd: [[x - 52.0, gy + 26.0, -w + 10.0], [x + 28.0, gy + 48.0, -w + 14.0]],
             // From the back of the case, where its ports are.
             card: (self.card_fans > 0).then(|| {
                 [[-l + 1.0, gy - CARD_DOWN, -w + 12.0], [-l + 14.0 + self.card_length(), gy + 20.0, -w + 140.0]]
@@ -397,7 +397,8 @@ impl Rig {
                 let (pos, inwards) = match side {
                     Side::Front => ([l - wall, -along, 0.0], [-1.0, 0.0, 0.0]),
                     Side::Top => ([along, h - wall, 0.0], [0.0, -1.0, 0.0]),
-                    Side::Bottom => ([along, -h + wall, 0.0], [0.0, 1.0, 0.0]),
+                    // From the rear on.
+                    Side::Bottom => ([-l + 2.0 + pitch * (f32::from(i) + 0.5), -h + wall, 0.0], [0.0, 1.0, 0.0]),
                     // Next to the ports of the board.
                     _ => ([-l + wall, self.cpu()[1], w - 78.0], [1.0, 0.0, 0.0]),
                 };
