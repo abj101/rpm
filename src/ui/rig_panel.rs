@@ -329,7 +329,7 @@ impl View {
                 vec![]
             }
             None => {
-                self.slot = None;
+                self.choose_in_rig(None, None);
                 vec![]
             }
         }
@@ -378,7 +378,7 @@ impl View {
         match ctl {
             Ctl::Stage => vec![],
             Ctl::Close => {
-                self.slot = None;
+                self.choose_in_rig(None, None);
                 vec![]
             }
             Ctl::Name => {
@@ -421,7 +421,7 @@ impl View {
             return vec![];
         }
         self.rig.slots.remove(&p.slot);
-        self.slot = None;
+        self.choose_in_rig(None, None);
         vec![Action::SaveRig(Box::new(self.rig.clone()))]
     }
 

@@ -1457,7 +1457,7 @@ impl View {
         }
         // On My Rig, Escape takes the selected slot away: the popup closes, the dropdowns come back.
         if k == Key::Escape && self.panel == Panel::Rig {
-            self.slot = None;
+            self.choose_in_rig(None, None);
             return vec![];
         }
         match k {
