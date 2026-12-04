@@ -288,13 +288,13 @@ impl Scene {
                 |_, _, x, y, _| lit(Ink::Grey, x, y),
             );
         }
-        self.quad([-l, -h, -w], [2.0 * l, 0.0, 0.0], [0.0, 2.0 * h, 0.0], 0, |_, _, _, _, _| false);
-        // The mesh of the back and the top, each a bit different; the tray is plain. Only their insides: from outside
-        // they are see-through.
+        self.quad([-l, -h, -w], [2.0 * l, 0.0, 0.0], [0.0, 2.0 * h, 0.0], 0, |_, _, x, y, _| lit(Ink::Light, x, y));
+        // The mesh of the back and the top, each lighter than the tray and a bit different. Only their insides: from
+        // outside they are see-through.
         const MESH: u16 = u16::MAX;
         if self.m[2][0] > 0.0 {
             self.quad([-l, -h, -w], [0.0, 2.0 * h, 0.0], [0.0, 0.0, 2.0 * w], MESH, |_, _, x, y, _| {
-                lit(Ink::Light, x, y)
+                y % 2 == 0 && (x + y) % 4 == 0
             });
         }
         if self.pitch < 0.0 {
@@ -1104,7 +1104,7 @@ mod tests {
             draw(&mut s, &mut Canvas::new(512, 472), Rect::new(1, 144, 510, 300), &pic);
             let (x, y) = s.on_screen(p);
             let black = (0..64).filter(|i| s.ink[s.at(x - 4 + i % 8, y - 4 + i / 8)]).count();
-            assert_eq!(black >= 8, mesh, "{p:?} at {yaw} {pitch}: {black}");
+            assert_eq!(black == 8, mesh, "{p:?} at {yaw} {pitch}: {black}");
         }
     }
 
