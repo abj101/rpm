@@ -3190,6 +3190,7 @@ mod tests {
             profile: "Balanced".into(),
             idle: false,
             calibration: None,
+            setup: None,
         }
     }
 

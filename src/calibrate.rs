@@ -11,6 +11,7 @@ use crate::{
     optimize,
 };
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
@@ -96,9 +97,69 @@ pub fn run(
     cfg: &Config,
     progress: &mut dyn FnMut(&Progress, &Snapshot) -> bool,
 ) -> Result<Report, Stop> {
+    guarded(rig, progress, |c| plan(c, cfg))
+}
+
+/// A fan that the quick check found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub id: String,   // first fan of its group: a graphics card with two fans is one entry
+    pub name: String, // from the config if listed, else as preflight names it
+    pub max_rpm: f32,
+    /// It follows its duty. Otherwise it stays under the firmware.
+    pub reacts: bool,
+    /// So fast that it may be a pump.
+    pub pump: bool,
+}
+
+/// What a spin does next, answered twice a second.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Next {
+    Go,
+    To(String),
+    Stop,
+}
+
+/// Every fan to 100 %, then to 50 %. No load, no microphone, under a minute. Never stops a fan.
+pub fn check(
+    rig: &mut dyn Rig,
+    cfg: &Config,
+    progress: &mut dyn FnMut(&Progress, &Snapshot) -> bool,
+) -> Result<Vec<Found>, Stop> {
+    guarded(rig, progress, |c| quick(c, cfg))
+}
+
+/// Runs one fan at 100 % and the others quietly, so that the user can find it. `next` is asked twice a second, with the
+/// seconds left, and can move on to another fan without giving the fans back in between. Ends by itself `seconds` after
+/// the last change.
+pub fn spin(
+    rig: &mut dyn Rig,
+    cfg: &Config,
+    fan: &str,
+    seconds: f32,
+    next: &mut dyn FnMut(f32, &Snapshot) -> Next,
+) -> Result<(), Stop> {
+    let seconds = if seconds.is_finite() { seconds.clamp(1.0, 60.0) } else { 10.0 };
+    let (left, answer) = (Cell::new(seconds), RefCell::new(Next::Go));
+    // The progress of `tick` only keeps time here: `spin_run` acts on the answer after each tick.
+    let mut progress = |_: &Progress, snap: &Snapshot| {
+        let a = next(left.get(), snap);
+        let go = a != Next::Stop;
+        *answer.borrow_mut() = a;
+        go
+    };
+    guarded(rig, &mut progress, |c| spin_run(c, cfg, fan, seconds, &left, &answer))
+}
+
+/// Runs `body` with the fans for itself, and gives them back however it ends: a stop, an error, a limit or a panic
+/// (which becomes `Stop::Failed`). Shared by calibration, the check and the spin.
+fn guarded<T>(
+    rig: &mut dyn Rig,
+    progress: &mut dyn FnMut(&Progress, &Snapshot) -> bool,
+    body: impl FnOnce(&mut Cal) -> R<T>,
+) -> R<T> {
     let mut c = Cal::new(rig, progress);
-    let body = catch_unwind(AssertUnwindSafe(|| plan(&mut c, cfg)));
-    let result = match body {
+    let result = match catch_unwind(AssertUnwindSafe(|| body(&mut c))) {
         Ok(r) => r,
         Err(p) => Err(Stop::Failed(format!("calibration crashed: {}", panic_text(&p)))),
     };
@@ -1361,14 +1422,124 @@ fn solve_and_check(
     Ok(Report { rows: rows.collect(), config: out, check, notes: Vec::new(), model })
 }
 
-/// The five steps of section 5.4, in order.
-fn plan(c: &mut Cal, cfg: &Config) -> R<Report> {
+/// Reads the PC and arms the temperature limits. The CPU sensor is required, the others are used when the PC has them.
+fn arm(c: &mut Cal) -> R<()> {
     c.snap = c.rig.hw().read();
     if temp(&c.snap, "cpu").is_none() {
         return fail("The CPU temperature sensor gives no reading. Calibration needs it for its safety limit.");
     }
     c.sensors =
         ["cpu", "nvml0", "ite/temp4"].into_iter().filter(|id| c.snap.temps.iter().any(|t| t.id == *id)).collect();
+    Ok(())
+}
+
+/// Finds the fans of the PC. Empty headers are left out, and a fan that ignores its duty is listed with `reacts` false.
+fn quick(c: &mut Cal, cfg: &Config) -> R<Vec<Found>> {
+    arm(c)?;
+    // Each step may wait for the speeds to settle, see `steady`.
+    c.total = 2.0 * (3.0 + STEADY_MAX_S);
+    c.say(1, "Looking for fans");
+    let fans: Vec<Fan> = c.snap.fans.iter().filter(|f| f.rpm.is_some()).cloned().collect();
+    let mut seen = Vec::new();
+    for pct in [100.0, 50.0] {
+        for f in &fans {
+            c.set(&f.id, pct, false)?;
+        }
+        c.steady()?;
+        seen.push(c.snap.clone());
+    }
+    let mut groups = BTreeSet::new();
+    let mut found = Vec::new();
+    for f in &fans {
+        let group = group_key(&f.id);
+        if groups.contains(&group) {
+            continue;
+        }
+        let top = rpm_of(&seen[0], &f.id).unwrap_or(0.0);
+        if top <= 0.0 {
+            continue;
+        }
+        groups.insert(group);
+        let half = rpm_of(&seen[1], &f.id).unwrap_or(0.0);
+        let name = match cfg.fans.iter().find(|x| x.id == f.id) {
+            Some(x) => x.name.clone(),
+            None if f.id.starts_with("nvml") => "GPU".into(),
+            None => f.name.clone(),
+        };
+        let reacts = (top - half).abs() >= 0.05 * top;
+        found.push(Found { id: f.id.clone(), name, max_rpm: top, reacts, pump: top > PUMP_RPM });
+    }
+    Ok(found)
+}
+
+/// Starts the spin: `fan` at 100 %, and then one answer per tick, until the time after the last change is up.
+fn spin_run(c: &mut Cal, cfg: &Config, fan: &str, seconds: f32, left: &Cell<f32>, answer: &RefCell<Next>) -> R<()> {
+    arm(c)?;
+    c.say(1, "Finding the fan");
+    if !readable(c, fan) {
+        return fail(format!("no fan called {fan}"));
+    }
+    apply(c, cfg, fan)?;
+    let mut until = c.now + seconds;
+    while c.now < until {
+        left.set(until - c.now);
+        c.tick()?;
+        // An unknown fan is ignored: nothing is written to it, and the spin goes on as before.
+        if let Next::To(id) = answer.replace(Next::Go)
+            && readable(c, &id)
+        {
+            apply(c, cfg, &id)?;
+            until = c.now + seconds;
+        }
+    }
+    Ok(())
+}
+
+fn readable(c: &Cal, id: &str) -> bool {
+    c.snap.fans.iter().any(|f| f.id == id && f.rpm.is_some())
+}
+
+/// `fan` at 100 %, and every other readable fan at its floor, which no fan ever goes below. A graphics card's fan
+/// that is not `fan` goes back to the card.
+fn apply(c: &mut Cal, cfg: &Config, fan: &str) -> R<()> {
+    let group = group_key(fan);
+    let plan: Vec<(String, Option<f32>, bool)> = c
+        .snap
+        .fans
+        .iter()
+        .filter_map(|f| {
+            let rpm = f.rpm?;
+            if group_key(&f.id) == group {
+                return Some((f.id.clone(), Some(100.0), true));
+            }
+            let floor = match cfg.fans.iter().find(|x| x.id == f.id) {
+                Some(x) if x.role == Role::Gpu => None,
+                // Case fans may go down to 30 %, unless they are fast enough to be a pump.
+                Some(x) if x.role == Role::Case && rpm <= PUMP_RPM => Some(30f32.max(x.min).max(x.start + 10.0)),
+                Some(x) => Some(50f32.max(x.min)),
+                // At the first start no fan is listed, and the card looks after its own.
+                None if f.id.starts_with("nvml") => None,
+                None => Some(50.0),
+            };
+            // An empty header reads 0 rpm at any duty, and that must not end the search.
+            Some((f.id.clone(), floor.map(|d| d.min(100.0)), rpm > 0.0))
+        })
+        .collect();
+    for (id, duty, spins) in plan {
+        match duty {
+            Some(d) => c.set(&id, d, spins)?,
+            None => {
+                let _ = c.rig.hw().release(&id);
+                c.held.remove(&id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The five steps of section 5.4, in order.
+fn plan(c: &mut Cal, cfg: &Config) -> R<Report> {
+    arm(c)?;
     let mut cfg = cfg.clone();
     if limits::fit(&mut cfg, &c.snap) {
         c.note("The temperature ceilings of the profiles were lowered to suit this CPU and graphics card.");
@@ -1513,6 +1684,8 @@ mod tests {
         no_mic: bool,
         /// So many calls of `release` fail first.
         bad_releases: u32,
+        /// Fans whose id starts with one of these are not reported at all, as on a PC without them.
+        hide: Vec<&'static str>,
     }
 
     impl<'a> Spy<'a> {
@@ -1533,6 +1706,7 @@ mod tests {
                 whine: 0.0,
                 no_mic: false,
                 bad_releases: 0,
+                hide: Vec::new(),
             }
         }
         fn at(mut self, t: f32, what: Inject) -> Self {
@@ -1608,7 +1782,9 @@ mod tests {
         fn read(&mut self) -> Snapshot {
             self.log.push(Ev::Read);
             self.read_since_extend = true;
-            self.rig.sim.read()
+            let mut s = self.rig.sim.read();
+            s.fans.retain(|f| !self.hide.iter().any(|h| f.id.starts_with(h)));
+            s
         }
         fn set(&mut self, fan: &str, percent: f32) -> Res<()> {
             self.log.push(Ev::Set(fan.into(), percent));
@@ -1899,5 +2075,321 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert!(gap <= 1.0, "beat gap {gap} s while a fan was held");
         assert_eq!(bad, 0);
+    }
+
+    /// Every (fan, duty) written, in order.
+    fn sets(log: &[Ev]) -> Vec<(String, f32)> {
+        log.iter()
+            .filter_map(|e| match e {
+                Ev::Set(id, p) => Some((id.clone(), *p)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every fan that was written is given back after its last write.
+    fn assert_released(log: &[Ev]) {
+        for (i, e) in log.iter().enumerate() {
+            if let Ev::Set(id, _) = e {
+                assert!(log[i..].contains(&Ev::Release(id.clone())), "{id} was never given back");
+            }
+        }
+    }
+
+    /// The top speeds of the simulated fans, as `check` must find them.
+    const TOP_RPM: [(&str, f32); 6] = [
+        ("nvml0/0", 3291.0),
+        ("ite/0", 1500.0),
+        ("ite/1", 3184.0),
+        ("ite/2", 1607.0),
+        ("ite/3", 1480.0),
+        ("ite/4", 1658.0),
+    ];
+
+    #[test]
+    fn check_finds_the_fans_of_three_pcs() {
+        for seed in [1u64, 2, 3] {
+            let mut sim = Sim::new(seed);
+            let mut spy = Spy::new(&mut sim);
+            let mut last = -1.0f32;
+            let mut mono = true;
+            let res = check(&mut spy, &Config::default(), &mut |p: &Progress, _: &Snapshot| {
+                mono &= p.done >= last;
+                last = p.done;
+                true
+            });
+            let (total, log) = (spy.t, spy.log.clone());
+            drop(spy);
+            let found = res.unwrap_or_else(|e| panic!("seed {seed}: {e:?}"));
+            assert!(mono, "progress went back");
+            assert!(total < 90.0, "seed {seed}: {total} s of simulated time");
+            assert!(sets(&log).iter().all(|(_, d)| *d >= 50.0), "seed {seed}: a duty below 50 %");
+            assert_released(&log);
+            back_to_normal(&mut sim);
+
+            let ids: Vec<&str> = found.iter().map(|f| f.id.as_str()).collect();
+            assert_eq!(ids, TOP_RPM.map(|t| t.0), "seed {seed}");
+            for (f, (id, top)) in found.iter().zip(TOP_RPM) {
+                assert!((f.max_rpm - top).abs() <= 0.05 * top, "{id}: {} rpm, really {top}", f.max_rpm);
+                assert!(f.reacts && !f.pump, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn check_needs_no_cpu_or_graphics_fan() {
+        let mut sim = Sim::new(2);
+        let mut spy = Spy::new(&mut sim);
+        spy.hide = vec!["ite/0", "nvml"];
+        let found = check(&mut spy, &Config::default(), &mut |_: &Progress, _: &Snapshot| true);
+        drop(spy);
+        let ids: Vec<String> = found.unwrap().iter().map(|f| f.id.clone()).collect();
+        assert_eq!(ids, ["ite/1", "ite/2", "ite/3", "ite/4"]);
+        back_to_normal(&mut sim);
+    }
+
+    #[test]
+    fn check_stopped_by_the_user_at_ten_moments() {
+        let mut sim = Sim::new(4);
+        for k in 1..=10u32 {
+            let stop_at = 4 * k; // progress calls, every 0.5 s of simulated time
+            let mut calls = 0;
+            let mut spy = Spy::new(&mut sim);
+            let res = check(&mut spy, &Config::default(), &mut |_: &Progress, _: &Snapshot| {
+                calls += 1;
+                calls < stop_at
+            });
+            let log = spy.log.clone();
+            drop(spy);
+            assert_eq!(res, Err(Stop::User), "stop {k}");
+            assert_released(&log);
+            back_to_normal(&mut sim);
+        }
+    }
+
+    #[test]
+    fn check_gives_up_and_releases_on_every_fault() {
+        // (name, the PC is hot, what goes wrong at 3 s, the message must say)
+        let cases: Vec<(&str, bool, Vec<Inject>, &str)> = vec![
+            ("cpu sensor", false, vec![Inject::Fault(Fault::SensorMissing("cpu".into()))], "CPU"),
+            ("stolen", false, board_gpu(|id| Fault::Stolen(id, 33.0)), "another program"),
+            ("write", false, board_gpu(Fault::WriteFails), "could not set"),
+            ("overheat", true, vec![], "reached"),
+        ];
+        for (name, hot, faults, word) in cases {
+            let mut sim = Sim::new(5);
+            if hot {
+                sim.load(400.0, 400.0);
+            }
+            let mut spy = Spy::new(&mut sim);
+            for f in faults {
+                spy = spy.at(3.0, f);
+            }
+            let res = check(&mut spy, &Config::default(), &mut |_: &Progress, _: &Snapshot| true);
+            let log = spy.log.clone();
+            drop(spy);
+            let Err(Stop::Failed(msg)) = res else { panic!("{name}: {res:?}") };
+            assert!(msg.contains(word), "{name}: '{msg}' does not say '{word}'");
+            assert_released(&log);
+            back_to_normal(&mut sim);
+        }
+    }
+
+    /// `Config` with these fans listed. `start` and `min` in percent.
+    fn listed(id: &str, role: Role, min: f32, start: f32) -> FanCfg {
+        FanCfg { id: id.into(), name: id.into(), role, min, max: 100.0, start, stop: 0.0 }
+    }
+
+    /// Case fans start at 16 %, so their floor is 30 %. The CPU fan's floor is 50 %, and the card's fans are given back.
+    fn spin_config() -> Config {
+        Config {
+            fans: vec![
+                listed("ite/0", Role::Cpu, 0.0, 0.0),
+                listed("ite/1", Role::Case, 0.0, 16.0),
+                listed("ite/2", Role::Case, 0.0, 16.0),
+                listed("ite/3", Role::Case, 0.0, 16.0),
+                listed("ite/4", Role::Case, 0.0, 16.0),
+                listed("nvml0/0", Role::Gpu, 0.0, 0.0),
+                listed("nvml0/1", Role::Gpu, 0.0, 0.0),
+            ],
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn spin_gives_the_chosen_fan_full_speed_and_nothing_goes_below_its_floor() {
+        let mut sim = Sim::new(1);
+        let mut spy = Spy::new(&mut sim);
+        let mut last: Vec<(String, f32)> = vec![];
+        let res = spin(&mut spy, &spin_config(), "ite/1", 10.0, &mut |_, snap: &Snapshot| {
+            last = snap.fans.iter().map(|f| (f.id.clone(), f.rpm.unwrap_or(0.0))).collect();
+            Next::Go
+        });
+        let log = spy.log.clone();
+        drop(spy);
+        res.unwrap();
+        let rpm = |id: &str| last.iter().find(|f| f.0 == id).unwrap().1;
+        for (id, r) in &last {
+            if id != "ite/1" {
+                assert!(*r < rpm("ite/1"), "{id} at {r} rpm is as fast as the chosen fan");
+            }
+        }
+        for (id, pct) in sets(&log) {
+            if id == "ite/1" {
+                assert_eq!(pct, 100.0);
+            } else {
+                let floor = if id == "ite/0" { 50.0 } else { 30.0 };
+                assert!(pct >= floor, "{id} at {pct} % is below its floor {floor}");
+            }
+        }
+        assert!(log.contains(&Ev::Release("nvml0/0".into())), "the card's fan was not given back");
+        assert!(sets(&log).iter().all(|(id, _)| !id.starts_with("nvml")), "a card fan was written");
+        assert_released(&log);
+        back_to_normal(&mut sim);
+    }
+
+    #[test]
+    fn moving_on_gives_nothing_back_and_the_time_starts_again() {
+        let mut sim = Sim::new(3);
+        let mut spy = Spy::new(&mut sim);
+        let mut calls = 0;
+        let res = spin(&mut spy, &Config::default(), "ite/3", 3.0, &mut |_, _| {
+            calls += 1;
+            if calls == 4 { Next::To("ite/1".into()) } else { Next::Go }
+        });
+        let (t, log) = (spy.t, spy.log.clone());
+        drop(spy);
+        res.unwrap();
+        // The move comes at 2 s, so the spin ends 3 s later, at 5 s.
+        assert!((t - 5.0).abs() < 0.01, "ended at {t} s");
+        // Between the first and the last write nothing is given back. The releases at the end come from `finish`.
+        let first = log.iter().position(|e| matches!(e, Ev::Set(..))).unwrap();
+        let last_set = log.iter().rposition(|e| matches!(e, Ev::Set(..))).unwrap();
+        assert!(
+            !log[first..last_set].iter().any(|e| matches!(e, Ev::Release(f) if !f.starts_with("nvml"))),
+            "a fan was given back"
+        );
+        let last = |id: &str| sets(&log).iter().rev().find(|(i, _)| i == id).map(|(_, p)| *p);
+        assert_eq!(last("ite/1"), Some(100.0));
+        assert_eq!(last("ite/3"), Some(50.0));
+        assert_released(&log);
+        back_to_normal(&mut sim);
+    }
+
+    #[test]
+    fn spin_seconds_are_clamped_and_not_a_number_means_ten() {
+        for (secs, want) in [(0.1, 1.0), (1000.0, 60.0), (f32::NAN, 10.0)] {
+            let mut sim = Sim::new(1);
+            let mut spy = Spy::new(&mut sim);
+            spin(&mut spy, &Config::default(), "ite/1", secs, &mut |_, _| Next::Go).unwrap();
+            let t = spy.t;
+            drop(spy);
+            assert!((t - want).abs() < 0.01, "{secs} s asked, {t} s run");
+            back_to_normal(&mut sim);
+        }
+    }
+
+    #[test]
+    fn spin_stops_on_request_and_ignores_unknown_fans() {
+        let mut sim = Sim::new(1);
+        let mut spy = Spy::new(&mut sim);
+        let mut calls = 0;
+        let res = spin(&mut spy, &Config::default(), "ite/1", 30.0, &mut |_, _| {
+            calls += 1;
+            if calls == 5 { Next::Stop } else { Next::Go }
+        });
+        let log = spy.log.clone();
+        drop(spy);
+        assert_eq!(res, Err(Stop::User));
+        assert_released(&log);
+        back_to_normal(&mut sim);
+
+        // An unknown fan is an error before anything is written.
+        let mut spy = Spy::new(&mut sim);
+        let res = spin(&mut spy, &Config::default(), "nope", 5.0, &mut |_, _| Next::Go);
+        let log = spy.log.clone();
+        drop(spy);
+        assert!(matches!(res, Err(Stop::Failed(_))), "{res:?}");
+        assert!(sets(&log).is_empty(), "something was written");
+        back_to_normal(&mut sim);
+
+        // An unknown fan in a move is ignored: nothing is written to it.
+        let mut spy = Spy::new(&mut sim);
+        let mut calls = 0;
+        let res = spin(&mut spy, &Config::default(), "ite/1", 3.0, &mut |_, _| {
+            calls += 1;
+            if calls == 2 { Next::To("nope".into()) } else { Next::Go }
+        });
+        let log = spy.log.clone();
+        drop(spy);
+        res.unwrap();
+        assert!(sets(&log).iter().all(|(id, _)| id != "nope"));
+        back_to_normal(&mut sim);
+    }
+
+    #[test]
+    fn spin_gives_up_and_releases_on_every_abort() {
+        // (name, the PC is hot, what is wrong from the start, the message must say)
+        let cases: Vec<(&str, bool, Option<Fault>, &str)> = vec![
+            ("cpu sensor", false, Some(Fault::SensorMissing("cpu".into())), "CPU"),
+            ("stalled", false, Some(Fault::Stalled("ite/1".into())), "0 RPM"),
+            ("stolen", false, Some(Fault::Stolen("ite/1".into(), 33.0)), "another program"),
+            ("write", false, Some(Fault::WriteFails("ite/4".into())), "could not set"),
+            ("overheat", true, None, "reached"),
+        ];
+        for (name, hot, fault, word) in cases {
+            let mut sim = Sim::new(5);
+            if hot {
+                sim.load(400.0, 400.0);
+            }
+            if let Some(f) = fault {
+                sim.fault(f);
+            }
+            let mut spy = Spy::new(&mut sim);
+            let res = spin(&mut spy, &Config::default(), "ite/1", 60.0, &mut |_, _| Next::Go);
+            let log = spy.log.clone();
+            drop(spy);
+            let Err(Stop::Failed(msg)) = res else { panic!("{name}: {res:?}") };
+            assert!(msg.contains(word), "{name}: '{msg}' does not say '{word}'");
+            assert_released(&log);
+            back_to_normal(&mut sim);
+        }
+    }
+
+    #[test]
+    fn an_empty_header_does_not_end_a_spin() {
+        let mut sim = Sim::new(5);
+        // It reads 0 rpm from the start, as a header without a fan does.
+        sim.fault(Fault::Stalled("ite/2".into()));
+        for _ in 0..30 {
+            Hw::read(&mut sim);
+            sim.advance(1.0);
+        }
+        let mut spy = Spy::new(&mut sim);
+        let res = spin(&mut spy, &Config::default(), "ite/1", 20.0, &mut |_, _| Next::Go);
+        let log = spy.log.clone();
+        drop(spy);
+        res.unwrap();
+        // No fan is listed, and still no card fan is written.
+        assert!(sets(&log).iter().all(|(id, _)| !id.starts_with("nvml")));
+        assert_released(&log);
+    }
+
+    #[test]
+    fn spin_releases_everything_when_next_panics() {
+        let mut sim = Sim::new(6);
+        let mut spy = Spy::new(&mut sim);
+        let mut calls = 0;
+        let res = spin(&mut spy, &Config::default(), "ite/1", 30.0, &mut |_, _| {
+            calls += 1;
+            assert!(calls < 4, "panic in next for the test");
+            Next::Go
+        });
+        let log = spy.log.clone();
+        drop(spy);
+        let Err(Stop::Failed(msg)) = res else { panic!("{res:?}") };
+        assert!(msg.contains("panic in next"), "{msg}");
+        assert_released(&log);
+        back_to_normal(&mut sim);
     }
 }
