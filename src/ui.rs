@@ -1,10 +1,8 @@
 //! The main window: a borderless popup that shows `view::View`. Win32 only moves input in and the canvas out.
 
-#[allow(dead_code)] // until the My Rig tab uses it
 mod air;
 mod draw;
 mod font;
-#[allow(dead_code)] // until the My Rig tab uses it
 mod scene;
 mod view;
 
@@ -13,6 +11,7 @@ use crate::{
     config::Config,
     model::Model,
     monitor::{self, Heard},
+    rig::Rig,
     shell,
 };
 use draw::Canvas;
@@ -72,6 +71,8 @@ struct Ui {
     last_frame: Instant,
     /// The user chose Pause, so a resume after sleep must not undo it.
     user_paused: bool,
+    /// The animation timer runs. It is started and stopped only when that changes.
+    animating: bool,
 }
 
 /// A window class of its own for the simulator, so that it can run next to the real one.
@@ -110,8 +111,17 @@ pub fn run(sim: bool, hidden: bool) {
         Some(Err(e)) => (Config::default(), Some(format!("Config ignored: {e}"))),
     };
     let (model, model_note) = dir.as_ref().map_or((None, None), |d| load_model(&d.join("model.toml")));
+    // My Rig: a broken file is reported and not overwritten until the user changes something.
+    let (rig, rig_note) = match dir.as_ref().map(|d| Rig::load(&d.join("rig.toml"))) {
+        Some(Ok(r)) => (r, None),
+        Some(Err(e)) => (None, Some(format!("My Rig ignored: {e}"))),
+        None => (None, None),
+    };
     let mut view = View::new(cfg.clone(), model.clone());
-    if let Some(n) = cfg_note.or(model_note) {
+    if let Some(r) = rig {
+        view.set_rig(r);
+    }
+    if let Some(n) = cfg_note.or(model_note).or(rig_note) {
         view.message(&n);
     }
     let scale = view.scale();
@@ -128,6 +138,7 @@ pub fn run(sim: bool, hidden: bool) {
         motion: motion(),
         last_frame: Instant::now(),
         user_paused: false,
+        animating: false,
     };
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -187,26 +198,27 @@ fn motion() -> bool {
     on.as_bool()
 }
 
-/// The fans on screen turn.
+/// The fans on screen turn, and the airflow sketch moves.
 fn moves(u: &Ui) -> bool {
-    u.motion && u.view.turning()
+    u.motion && (u.view.turning() || u.view.air_moves())
 }
 
-/// Starts or stops the animation to fit what is on screen.
+/// Starts or stops the animation to fit what is on screen. A running timer is left alone: setting it again would
+/// restart its period, so that frames would starve while the mouse moves.
 fn animate(hwnd: HWND) {
     let Some(st) = (unsafe { state(hwnd) }) else { return };
-    let wanted = {
-        let Ok(mut u) = st.try_borrow_mut() else { return };
-        u.last_frame = Instant::now();
-        moves(&u) || u.mic.is_some()
-    };
+    let Ok(mut u) = st.try_borrow_mut() else { return };
+    let wanted =
+        (moves(&u) || u.mic.is_some()) && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
     unsafe {
-        if wanted && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+        if wanted && !u.animating {
+            u.last_frame = Instant::now();
             SetTimer(Some(hwnd), ANIMATION, FRAME_MS, None);
-        } else {
+        } else if !wanted && u.animating {
             let _ = KillTimer(Some(hwnd), ANIMATION);
         }
     }
+    u.animating = wanted;
 }
 
 fn on_frame(hwnd: HWND) {
@@ -294,6 +306,8 @@ fn feed(hwnd: HWND, i: Input) {
     };
     run_actions(hwnd, acts);
     refresh(hwnd);
+    // Tab, airflow switch and the like may change what moves.
+    animate(hwnd);
 }
 
 /// Runs what the view asked for.
@@ -368,6 +382,14 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
             Action::Listen(on) => {
                 st.borrow_mut().mic = on.then(monitor::start);
                 animate(hwnd);
+            }
+            Action::Find(fan) => with_app(st, |a| a.spin(&fan, 3.0)),
+            Action::SaveRig(rig) => {
+                let u = &mut *st.borrow_mut();
+                // Only the file: My Rig never touches Save and Revert.
+                if let Err(e) = u.dir.as_ref().map_or(Ok(()), |d| rig.save(&d.join("rig.toml"))) {
+                    u.view.message(&format!("Save failed: {e}"));
+                }
             }
             Action::Close if st.borrow().view.quits() => return quit(hwnd),
             Action::Close => {
@@ -492,16 +514,20 @@ fn on_timer(hwnd: HWND) {
         u.app.as_ref().map(App::shared).map_or(vec![], |s| u.view.update(&s))
     };
     run_actions(hwnd, acts);
-    let u = &mut *st.borrow_mut();
-    // Nothing else takes it while the window is minimised.
-    if listen(u) {
-        u.mic = None;
+    {
+        let u = &mut *st.borrow_mut();
+        // Nothing else takes it while the window is minimised.
+        if listen(u) {
+            u.mic = None;
+        }
+        // A hidden window is not repainted; the next paint draws the current view anyway.
+        u.fresh = false;
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            repaint(hwnd, u);
+        }
     }
-    // A hidden window is not repainted; the next paint draws the current view anyway.
-    u.fresh = false;
-    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        repaint(hwnd, u);
-    }
+    // A calibration may have started or ended, and then the sketch stops or goes on.
+    animate(hwnd);
 }
 
 /// Gives the fans back, for sleep and logoff.
