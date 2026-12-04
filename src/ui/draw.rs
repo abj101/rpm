@@ -802,27 +802,33 @@ mod tests {
     #[test]
     #[ignore = "writes assets/rpm.ico"]
     fn writes_icon() {
+        /// Samples per pixel and axis. 16 pixels of 5 are the 20 of the list's fan, 4 times.
+        const SUB: i32 = 5;
         let sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
         let images = sizes.map(|n: i32| {
             // Large ones are small ones with big pixels, as everything in the window. The small ones, for the tray, are
-            // a larger one shrunk to greys: so few pixels in black and white would not look like it.
+            // the fan of the list: whole, and scaled to their size in greys.
             let k = if n >= 128 { n / 64 } else { 1 };
-            let shrink = [(16, 3), (20, 2), (24, 2)].iter().find(|s| s.0 == n).map_or(1, |s| s.1);
-            let mut c = Canvas::new(n * shrink / k, n * shrink / k);
+            let size = if n < 32 { 20 } else { n / k };
+            let mut c = Canvas::new(size, size);
             c.fan(0, 0, c.w, 0.02);
             let mut b: Vec<u8> = [40, n, 2 * n].iter().flat_map(|v| v.to_le_bytes()).collect();
             b.extend([1, 0, 32, 0]);
             b.resize(40, 0);
             for y in (0..n / k).rev().flat_map(|y| std::iter::repeat_n(y, k as usize)) {
                 for x in (0..n / k).flat_map(|x| std::iter::repeat_n(x, k as usize)) {
-                    // Of the pixels that become this one: how many are in the rounded frame, and how many of them white.
-                    let from = (0..shrink * shrink).map(|i| (x * shrink + i % shrink, y * shrink + i / shrink));
-                    let inside = from.filter(|&(x, y)| !corner_gap(Rect::new(0, 0, c.w, c.h), x, y));
+                    // Of the samples in this pixel: how many are inside the corners, and how many of them white.
+                    let at = |p: i32, i: i32| (p * SUB + i) * size / (n / k * SUB);
+                    let from = (0..SUB * SUB).map(|i| (at(x, i % SUB), at(y, i / SUB)));
+                    let last = size - 1;
+                    let corner = |x, y| [0, last].contains(&x) && [0, last].contains(&y);
+                    let gap = |x, y| corner(x, y) || (size >= 32 && corner_gap(Rect::new(0, 0, size, size), x, y));
+                    let inside = from.filter(|&(x, y)| !gap(x, y));
                     let (all, white) = inside.fold((0, 0), |(all, white), (x, y)| {
                         (all + 1, white + 1 - i32::from(c.px[(y * c.w + x) as usize]))
                     });
                     let v = (255 * white / all.max(1)) as u8;
-                    b.extend([v, v, v, (255 * all / (shrink * shrink)) as u8]);
+                    b.extend([v, v, v, (255 * all / (SUB * SUB)) as u8]);
                 }
             }
             // The old 1-bit mask, unused with alpha.
