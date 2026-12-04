@@ -552,51 +552,35 @@ fn resume_app(hwnd: HWND) {
     }
 }
 
-/// The canvas in the size of the window, `w` pixels wide. A pixel is as large as a pixel of the canvas, or larger, so it
-/// lies on one or two of them in each direction and gets the mix: whole sizes stay sharp, and lines stay even in others.
-fn stretch(c: &Canvas, w: i32) -> Vec<u32> {
-    // For each pixel: the canvas pixel where it starts, the one where it ends, and the share of the latter in 256ths.
-    let share = |n: i32, of: i32| -> Vec<(usize, usize, u32)> {
-        (0..n)
-            .map(|i| {
-                let (from, to) = (i * of, (i + 1) * of);
-                let last = (to - 1) / n;
-                let over = if last > from / n { (to - last * n) * 256 / of } else { 0 };
-                ((from / n) as usize, last as usize, over as u32)
-            })
-            .collect()
-    };
-    let (xs, ys) = (share(w, c.w), share(height(w), c.h));
-    let mut out = Vec::with_capacity(xs.len() * ys.len());
-    for &(y0, y1, v) in &ys {
-        let row = |y: usize| &c.px[y * c.w as usize..][..c.w as usize];
-        let (a, b) = (row(y0), row(y1));
-        out.extend(xs.iter().map(|&(x0, x1, u)| {
-            let mix = |r: &[u8]| u32::from(r[x0]) * (256 - u) + u32::from(r[x1]) * u;
-            let white = 255 - (mix(a) * (256 - v) + mix(b) * v) * 255 / 65536;
-            white * 0x0001_0101
-        }));
-    }
-    out
-}
-
+/// The canvas fills the window, `w` pixels wide. That is a whole multiple of the canvas, see `snap`, so it stays sharp.
 unsafe fn blit(dc: HDC, c: &Canvas, w: i32) {
-    let h = height(w);
-    let px = stretch(c, w);
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
+    #[repr(C)]
+    struct Info {
+        head: BITMAPINFOHEADER,
+        colors: [RGBQUAD; 2],
+    }
+    let white = RGBQUAD { rgbBlue: 255, rgbGreen: 255, rgbRed: 255, rgbReserved: 0 };
+    let info = Info {
+        head: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
+            biWidth: c.w,
             // Negative height: rows top-down, as the canvas stores them.
-            biHeight: -h,
+            biHeight: -c.h,
             biPlanes: 1,
-            biBitCount: 32,
+            biBitCount: 8,
             biCompression: BI_RGB.0,
+            biClrUsed: 2,
             ..Default::default()
         },
-        bmiColors: [RGBQUAD::default()],
+        colors: [white, RGBQUAD::default()],
     };
-    unsafe { StretchDIBits(dc, 0, 0, w, h, 0, 0, w, h, Some(px.as_ptr().cast()), &bmi, DIB_RGB_COLORS, SRCCOPY) };
+    // A row of a bitmap is a multiple of 4 bytes.
+    const { assert!(WIDTH % 4 == 0) };
+    unsafe {
+        SetStretchBltMode(dc, COLORONCOLOR);
+        let (px, info) = (c.px.as_ptr().cast(), (&raw const info).cast());
+        StretchDIBits(dc, 0, 0, w, height(w), 0, 0, c.w, c.h, Some(px), info, DIB_RGB_COLORS, SRCCOPY);
+    }
 }
 
 /// Height of a window that is `w` wide. It always has the shape of the canvas.
@@ -604,11 +588,21 @@ fn height(w: i32) -> i32 {
     (w * HEIGHT + WIDTH / 2) / WIDTH
 }
 
-/// Width to start with: as the user left it (`window.txt`), or from the config. At least the canvas, at most the screen.
+/// The nearest width at which each pixel of the canvas is a whole number of pixels, and the window fits the screen.
+/// Any other would blur the text or make its lines uneven.
+fn snap(w: i32, screen: (i32, i32)) -> i32 {
+    let most = (screen.0 / WIDTH).min(screen.1 / HEIGHT).max(1);
+    ((w + WIDTH / 2) / WIDTH).clamp(1, most) * WIDTH
+}
+
+fn screen() -> (i32, i32) {
+    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+/// Width to start with: as the user left it (`window.txt`), or from the config.
 fn width(dir: Option<&Path>, scale: u8) -> i32 {
     let kept = dir.and_then(|d| std::fs::read_to_string(d.join(SIZE_FILE)).ok()?.trim().parse().ok());
-    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    kept.unwrap_or(i32::from(scale) * WIDTH).min(w).min(h * WIDTH / HEIGHT).max(WIDTH)
+    snap(kept.unwrap_or(i32::from(scale) * WIDTH), screen())
 }
 
 /// The edge or corner of the window under `(x, y)`, as Windows calls it.
@@ -628,7 +622,7 @@ fn edge(r: &RECT, x: i32, y: i32) -> u32 {
 }
 
 /// The user dragged the edge or corner `by` this far. The other side stays, and so does the shape.
-fn drag(r: &mut RECT, by: u32, dx: i32, dy: i32) {
+fn drag(r: &mut RECT, by: u32, dx: i32, dy: i32, screen: (i32, i32)) {
     let left = matches!(by, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT);
     let top = matches!(by, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT);
     let w = r.right - r.left + if left { -dx } else { dx };
@@ -637,8 +631,8 @@ fn drag(r: &mut RECT, by: u32, dx: i32, dy: i32) {
         WMSZ_LEFT | WMSZ_RIGHT => w,
         WMSZ_TOP | WMSZ_BOTTOM => h,
         _ => w.max(h),
-    }
-    .max(WIDTH);
+    };
+    let w = snap(w, screen);
     if left {
         r.left = r.right - w;
     } else {
@@ -715,7 +709,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if let (Some(st), Some((by, mut r, from))) = (unsafe { state(hwnd) }, sizing) {
                 let mut p = POINT::default();
                 let _ = unsafe { GetCursorPos(&mut p) };
-                drag(&mut r, by, p.x - from.0, p.y - from.1);
+                drag(&mut r, by, p.x - from.0, p.y - from.1, screen());
                 let w = r.right - r.left;
                 st.borrow_mut().width = w;
                 unsafe {
@@ -895,15 +889,16 @@ mod tests {
     #[test]
     fn resizing_keeps_the_shape_and_the_other_side() {
         let start = RECT { left: 100, top: 100, right: 100 + 2 * WIDTH, bottom: 100 + 2 * HEIGHT };
+        let big = (2560, 1440);
         // The right edge out, the top edge down, and a corner as far in as it goes.
         let mut r = start;
-        drag(&mut r, WMSZ_RIGHT, WIDTH, 77);
+        drag(&mut r, WMSZ_RIGHT, WIDTH - 99, 77, big);
         assert_eq!(r, RECT { left: 100, top: 100, right: 100 + 3 * WIDTH, bottom: 100 + 3 * HEIGHT });
         let mut r = start;
-        drag(&mut r, WMSZ_TOP, 77, HEIGHT / 2);
-        assert_eq!((r.bottom, r.bottom - r.top, r.right - r.left), (start.bottom, HEIGHT * 3 / 2, WIDTH * 3 / 2));
+        drag(&mut r, WMSZ_TOP, 77, HEIGHT * 2 / 3, big);
+        assert_eq!((r.bottom, r.bottom - r.top, r.right - r.left), (start.bottom, HEIGHT, WIDTH));
         let mut r = start;
-        drag(&mut r, WMSZ_TOPLEFT, 2000, 2000);
+        drag(&mut r, WMSZ_TOPLEFT, 2000, 2000, big);
         assert_eq!(r, RECT { left: start.right - WIDTH, top: start.bottom - HEIGHT, ..start });
         for (x, y, at) in [(101, 101, HTTOPLEFT), (500, 500, HTCLIENT), (start.right - 1, 500, HTRIGHT)] {
             assert_eq!(edge(&start, x, y), at);
@@ -911,21 +906,48 @@ mod tests {
     }
 
     #[test]
-    fn stretches_whole_sizes_sharp_and_others_evenly() {
+    fn every_size_is_a_whole_multiple_that_fits() {
+        for (w, screen, want) in [
+            (960, (2560, 1440), 2),
+            (700, (2560, 1440), 1),
+            (9000, (2560, 1440), 3),
+            (9000, (1920, 1080), 2),
+            (-50, (1920, 1080), 1),
+            (1024, (400, 300), 1),
+        ] {
+            assert_eq!(snap(w, screen), want * WIDTH, "{w} on {screen:?}");
+        }
+    }
+
+    #[test]
+    fn the_window_shows_the_canvas_pixel_by_pixel() {
         let mut c = Canvas::new(WIDTH, HEIGHT);
         c.px.iter_mut().enumerate().for_each(|(i, p)| *p = (i % 7 == 0) as u8);
-        let twice = stretch(&c, 2 * WIDTH);
-        for (i, p) in twice.iter().enumerate() {
-            let (x, y) = (i / 2 % WIDTH as usize, i / (4 * WIDTH as usize));
-            assert_eq!(*p == 0, c.px[y * WIDTH as usize + x] == 1, "{x} {y}");
-            assert!([0, 0x00FF_FFFF].contains(p));
-        }
-        // Between whole sizes the picture keeps its brightness: no row or column is lost or doubled.
-        for w in [WIDTH + 1, 700, 1000, 1500] {
-            let px = stretch(&c, w);
-            assert_eq!(px.len(), (w * height(w)) as usize);
-            let white = px.iter().map(|p| (p & 255) as f32 / 255.0).sum::<f32>() / px.len() as f32;
-            assert!((white - 6.0 / 7.0).abs() < 0.01, "{w}: {white}");
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let head = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 2 * WIDTH,
+                biHeight: -2 * HEIGHT,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let info = BITMAPINFO { bmiHeader: head, ..Default::default() };
+            let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, bmp.into());
+            blit(dc, &c, 2 * WIDTH);
+            let _ = GdiFlush();
+            let px = std::slice::from_raw_parts(bits.cast::<u32>(), (4 * WIDTH * HEIGHT) as usize);
+            for (i, p) in px.iter().enumerate() {
+                let (x, y) = (i / 2 % WIDTH as usize, i / (4 * WIDTH as usize));
+                let want = if c.px[y * WIDTH as usize + x] == 1 { 0 } else { 0x00FF_FFFF };
+                assert_eq!(p & 0x00FF_FFFF, want, "{x} {y}");
+            }
+            SelectObject(dc, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(dc);
         }
     }
 

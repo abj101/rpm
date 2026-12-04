@@ -359,9 +359,12 @@ impl View {
         }
     }
 
-    /// A fan or a body of the PC: its slot, and its row in the list.
+    /// A fan or a body of the PC: its slot, and its row in the list. Again: neither.
     fn rig_select(&mut self, k: Slot) {
         let k = group(k);
+        if self.slot == Some(k) {
+            return self.choose_in_rig(None, None);
+        }
         let fan = self.places().into_iter().find(|p| p.slot == k).map(|p| p.fan).unwrap_or_default();
         let row = self.row_of_fan(&fan).map(|r| r.key().to_string());
         self.choose_in_rig(row, Some(k));

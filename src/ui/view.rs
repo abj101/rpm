@@ -1130,7 +1130,11 @@ impl View {
             let hit = (0..VISIBLE).find(|&j| self.list_row(j).contains(x, y));
             if let Some(row) = hit.and_then(|j| self.rows.get(self.top + j)) {
                 let key = row.key().to_string();
-                self.select(key);
+                if self.panel == Panel::Rig && self.sel.as_ref() == Some(&key) {
+                    self.choose_in_rig(None, None);
+                } else {
+                    self.select(key);
+                }
             }
             self.focus = Focus::Fans;
             return vec![];
@@ -4870,6 +4874,14 @@ mod tests {
         assert_eq!(v.slot, Some(Slot::new(Side::Front, 0)));
         assert_eq!(v.sel.as_deref(), Some("ite/1"));
         assert!(v.rig_controls().iter().any(|c| c.0 == Ctl::Remove));
+        // Again, and it is not selected any more. The same in the list.
+        click(&mut v, x, y);
+        assert_eq!((v.slot, v.sel.as_deref()), (None, None));
+        let r = v.list_row(row_of(&v, "ite/1") - v.top);
+        click(&mut v, r.x + 20, r.y + 5);
+        assert_eq!(v.sel.as_deref(), Some("ite/1"));
+        click(&mut v, r.x + 20, r.y + 5);
+        assert_eq!((v.slot, v.sel.as_deref()), (None, None));
     }
 
     #[test]
@@ -4934,6 +4946,7 @@ mod tests {
     #[test]
     fn cooler_and_card_select_their_group_and_have_no_remove() {
         let mut v = rig_view(linked());
+        v.choose_in_rig(None, None);
         let (x, y) = at_slot(&v, Slot::new(Side::Cooler, 0));
         click(&mut v, x, y);
         assert_eq!(v.slot, Some(Slot::new(Side::Cooler, 0)));
