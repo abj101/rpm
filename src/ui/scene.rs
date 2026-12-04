@@ -921,12 +921,15 @@ mod tests {
         for _ in 0..10 {
             draw(&mut s, &mut c, area, &pic);
         }
-        let n = 200;
-        let t = Instant::now();
-        for _ in 0..n {
-            draw(&mut s, &mut c, area, &pic);
-        }
-        println!("draw with 12 fans: {:.3} ms per draw", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        // The fastest of many, as the rest of the PC is busy too.
+        let best = (0..1000)
+            .map(|_| {
+                let t = Instant::now();
+                draw(&mut s, &mut c, area, &pic);
+                t.elapsed()
+            })
+            .min();
+        println!("draw with 12 fans: {best:?}");
     }
 
     /// Pictures to look at, as draw.rs does: `target/rig-*.bmp`, then convert them to PNG and look.
