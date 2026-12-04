@@ -11,8 +11,10 @@ const YAW_MAX: f32 = 1.2;
 const PITCH_MAX: f32 = 0.95;
 /// Arrow keys turn by this much.
 const KEY_TURN: f32 = 0.1;
-/// Find it spins a fan for this many seconds.
-const FIND_S: f32 = 3.0;
+/// Find it asks for this many seconds (the most that `App::spin` gives), and again when fewer than `FIND_AGAIN_S` are
+/// left. So the fans are given back soon if this window hangs.
+const FIND_S: f32 = 60.0;
+const FIND_AGAIN_S: f32 = 40.0;
 /// A press that moves further than this many pixels turns the PC. Otherwise it is a click.
 const CLICK_PX: i32 = 3;
 /// A fan at this many rpm pushes air at full strength (`Air::step`).
@@ -47,6 +49,8 @@ pub(super) enum Ctl {
     Card,
     /// Show airflow.
     Flow,
+    /// Clean View.
+    Clean,
 }
 
 /// What a menu of My Rig sets.
@@ -81,10 +85,16 @@ fn count_text(n: u8) -> String {
 }
 
 impl View {
-    /// The PC's part of the window.
+    /// Only the PC: no dropdowns and no free slots. The setup needs both.
+    fn clean(&self) -> bool {
+        self.rig.clean && self.setup.is_none()
+    }
+
+    /// The PC's part of the window: all of it in Clean View, until a popup needs its place.
     pub(super) fn rig_stage(&self) -> Rect {
         let s = self.stage();
-        Rect::new(s.x, s.y, STAGE_W, s.h)
+        let w = if self.clean() && self.slot_place().is_none() { s.w } else { STAGE_W };
+        Rect::new(s.x, s.y, w, s.h)
     }
 
     /// Every fan, and every free slot of the walls. The card's fans are the row of the graphics card.
@@ -94,12 +104,12 @@ impl View {
     }
 
     /// The row that has this fan id among its fans.
-    fn row_of_fan(&self, fan: &str) -> Option<&Row> {
+    pub(super) fn row_of_fan(&self, fan: &str) -> Option<&Row> {
         self.rows.iter().find(|r| !fan.is_empty() && r.ids.iter().any(|i| i == fan))
     }
 
     /// Speed (rpm, as it glides) and angle (in turns) of a fan. A fan that is not on screen stands still.
-    fn spin_of(&self, fan: &str) -> (f32, f32) {
+    pub(super) fn spin_of(&self, fan: &str) -> (f32, f32) {
         self.row_of_fan(fan).and_then(|r| self.spins.get(r.key())).copied().unwrap_or((0.0, 0.0))
     }
 
@@ -163,10 +173,9 @@ impl View {
         if self.setup.is_some() { vec![] } else { vec![Action::SaveRig(Box::new(self.rig.clone()))] }
     }
 
-    /// Enter on Find it, and Find it itself: possible for a linked fan that is not paused, not calibrating and not
-    /// already spinning.
+    /// Find it is possible for a linked fan, when rpm is not paused and not calibrating.
     fn find_on(&self) -> bool {
-        self.slot_row().is_some() && !self.idle && !self.busy() && self.spinning.is_none()
+        self.slot_row().is_some() && !self.idle && !self.busy()
     }
 
     /// Rows of the popup of a slot, under its title. The name comes first.
@@ -187,7 +196,7 @@ impl View {
         let stage = self.rig_stage();
         let rows = self.popup_rows(p).len() as i32;
         let h = rows * ROW_STEP + if p.slot.side.is_group() { 86 } else { 114 };
-        Rect::new(SIDE_X, stage.y + ((stage.h - 24 - h) / 2).max(4), POPUP_W, h)
+        Rect::new(SIDE_X, stage.y + ((stage.h - 44 - h) / 2).max(4), POPUP_W, h)
     }
 
     /// The popup's controls: close box, one per row, then Find it, Limits and (case fans only) Remove.
@@ -227,22 +236,24 @@ impl View {
         .collect()
     }
 
-    fn flow_rect(&self) -> Rect {
-        let s = self.rig_stage();
-        Rect::new(SIDE_X, s.y + s.h - 24, 160, 18)
+    /// Clean View above Show airflow, at the bottom right.
+    fn switches(&self) -> [(Ctl, Rect); 2] {
+        let s = self.stage();
+        [(Ctl::Clean, 42), (Ctl::Flow, 22)].map(|(c, up)| (c, Rect::new(400, s.y + s.h - up, 104, 18)))
     }
 
-    /// Every control of My Rig in Tab order: the PC, then the popup or the dropdowns, then the airflow switch.
+    /// Every control of My Rig in Tab order: the PC, then the popup or the dropdowns, then the switches.
     pub(super) fn rig_controls(&self) -> Vec<(Ctl, Rect)> {
-        let mut v = vec![(Ctl::Stage, self.rig_stage())];
+        // Left of the switches, also where the PC has the whole width.
+        let mut v = vec![(Ctl::Stage, Rect { w: STAGE_W, ..self.rig_stage() })];
         match self.slot_place() {
             Some(p) => v.extend(self.popup_controls(&p)),
-            None if self.dropdowns_on() => v.extend(self.dropdown_controls()),
+            None if self.dropdowns_on() && !self.clean() => v.extend(self.dropdown_controls()),
             None => {}
         }
-        // The setup has no airflow switch.
+        // The setup has no switches.
         if self.setup.is_none() {
-            v.push((Ctl::Flow, self.flow_rect()));
+            v.extend(self.switches());
         }
         v
     }
@@ -277,13 +288,15 @@ impl View {
     pub(super) fn rig_status(&self) -> String {
         let linked = self.places().iter().any(|p| p.on && !p.fan.is_empty() && p.slot.side != Side::Card);
         if self.slot_place().is_some() {
-            "Pick where its air goes. Changes here are kept at once.".into()
+            "Configure fan settings.".into()
+        } else if self.clean() {
+            "Drag to turn. Click a fan to configure it.".into()
         } else if self.sel_row().is_some_and(|r| self.slot_of_row(r.key()).is_none()) {
             "Not placed yet. Click a + where this fan is.".into()
         } else if !linked {
             "Fans are not placed yet. Settings > Calibrate does it, or click a +.".into()
         } else {
-            "Drag to turn. Click a fan to edit it, or a + to add one.".into()
+            "Configure your rig. Drag to turn. Use + to add and configure fans.".into()
         }
     }
 
@@ -409,6 +422,14 @@ impl View {
                 self.air.clear();
                 self.store_rig()
             }
+            Ctl::Clean => {
+                self.rig.clean = !self.rig.clean;
+                self.hover = None;
+                if self.rig.clean {
+                    self.choose_in_rig(None, None);
+                }
+                self.store_rig()
+            }
             _ => {
                 self.open_rig_menu(ctl);
                 vec![]
@@ -416,17 +437,53 @@ impl View {
         }
     }
 
+    /// On until it is clicked again: this fan at full speed, the others turned down.
     fn find(&mut self) -> Vec<Action> {
+        if self.finding.is_some() {
+            return self.stop_find();
+        }
         let Some(row) = self.slot_row().filter(|_| self.find_on()) else { return vec![] };
-        self.finding = true;
+        self.finding = Some(row.key().into());
         self.spin_seen = false;
         vec![Action::Spin(row.key().into(), FIND_S)]
+    }
+
+    /// Ends Find it, if it is on.
+    pub fn stop_find(&mut self) -> Vec<Action> {
+        self.spin_seen = false;
+        self.finding.take().map(|_| Action::StopCalibration).into_iter().collect()
+    }
+
+    /// Find it belongs to the popup: it ends when another fan, another tab or a calibration is shown.
+    pub(super) fn leave_find(&mut self) -> Vec<Action> {
+        let shown = self.panel == Panel::Rig && self.setup.is_none() && !self.busy();
+        let here = shown && self.slot_row().is_some_and(|r| Some(r.key()) == self.finding.as_deref());
+        if here { vec![] } else { self.stop_find() }
+    }
+
+    /// Once per update: keeps the fan at full speed while Find it is on, and notices its end. A failure is shown once.
+    pub(super) fn find_update(&mut self, shown: &Option<Setup>) -> Vec<Action> {
+        let Some(key) = self.finding.clone() else { return vec![] };
+        match shown {
+            Some(Setup::Spinning { fan, left }) if *fan == key => {
+                self.spin_seen = true;
+                if *left < FIND_AGAIN_S { vec![Action::Spin(key, FIND_S)] } else { vec![] }
+            }
+            Some(Setup::Failed(e)) => {
+                self.finding = None;
+                self.message(e);
+                vec![Action::DismissCalibration]
+            }
+            // Something else took the fans back, such as a pause or a change of the settings.
+            None | Some(Setup::Found(_)) if self.spin_seen => self.stop_find(),
+            _ => vec![],
+        }
     }
 
     fn limits(&mut self) -> Vec<Action> {
         let Some(row) = self.slot_row() else { return vec![] };
         self.sel = Some(row.key().into());
-        self.open_fan_dialog()
+        self.open_fan_dialog(true)
     }
 
     fn remove_slot(&mut self) -> Vec<Action> {
@@ -550,7 +607,7 @@ impl View {
         self.store_rig()
     }
 
-    /// The whole of My Rig: the PC, then the popup or the dropdowns, then the airflow switch.
+    /// The whole of My Rig: the PC, then the popup or the dropdowns, then the switches.
     /// Lit: the selected slot's group, and every slot with the selected row's fan (a splitter).
     pub(super) fn lit(&self, places: &[Place]) -> Vec<bool> {
         // The setup lights the places of the fan it asks about.
@@ -580,22 +637,14 @@ impl View {
             .collect();
         let turns: Vec<f32> = places.iter().map(|p| self.spin_of(&p.fan).1).collect();
         let air = if self.rig.airflow && self.setup.is_none() { self.air.lines() } else { Vec::new() };
-        // The setup has no airflow: the scene's caption about it goes with the lines.
-        let no_flow;
-        let rig = if self.setup.is_some() {
-            no_flow = Rig { airflow: false, ..self.rig.clone() };
-            &no_flow
-        } else {
-            &self.rig
-        };
         let look = Look {
-            rig,
+            rig: &self.rig,
             places: &places,
             turns: &turns,
             lit: &lit,
             arrows: &arrows,
             hover: self.hover,
-            plus: true,
+            plus: !self.clean(),
             air: &air,
         };
         self.pc.borrow_mut().draw(c, stage, &look);
@@ -620,12 +669,17 @@ impl View {
                 }
                 self.draw_popup(c, &p);
             }
-            None if self.dropdowns_on() => self.draw_dropdowns(c),
+            None if self.dropdowns_on() && !self.clean() => self.draw_dropdowns(c),
             _ => {}
         }
         if self.setup.is_none() {
-            let flow = self.flow_rect();
-            c.check(flow, "Show airflow", self.rig.airflow, self.focus == Focus::Rig(Ctl::Flow));
+            for (ctl, at) in self.switches() {
+                let (text, on) = match ctl {
+                    Ctl::Flow => ("Show airflow", self.rig.airflow),
+                    _ => ("Clean View", self.rig.clean),
+                };
+                c.check(at, text, on, self.focus == Focus::Rig(ctl));
+            }
         }
     }
 
@@ -686,8 +740,9 @@ impl View {
         c.text_in(Rect::new(w.x + 8, y, 164, 20), &speed, Align::Left);
         let y = y + ROW_STEP;
         let button = |ctl: Ctl, disabled: bool| Button { focus: focus(ctl), disabled, ..Button::default() };
-        c.button(Rect::new(w.x + 8, y, 78, 22), "Find it", button(Ctl::Find, !self.find_on()));
-        c.button(Rect::new(w.x + 94, y, 78, 22), "Limits...", button(Ctl::Limits, row.is_none()));
+        let find = Button { pressed: self.finding.is_some(), ..button(Ctl::Find, !self.find_on()) };
+        c.button(Rect::new(w.x + 8, y, 78, 22), "Find it", find);
+        c.button(Rect::new(w.x + 94, y, 78, 22), "Limits", button(Ctl::Limits, row.is_none()));
         if !p.slot.side.is_group() {
             c.button(Rect::new(w.x + 8, y + 28, 164, 22), "Remove this fan", button(Ctl::Remove, false));
         }
@@ -706,8 +761,8 @@ impl View {
         }
     }
 
-    /// The footer line while a Find spins a fan.
+    /// The footer line while Find it is on.
     pub(super) fn spin_status(&self) -> Option<String> {
-        self.spinning.as_ref().map(|fan| format!("{} speeds up for three seconds.", self.name_of(fan)))
+        self.finding.as_ref().map(|k| format!("{} runs at 100%. The others are turned down.", self.name_of(k)))
     }
 }

@@ -153,6 +153,9 @@ pub struct Rig {
     pub case: Case,
     /// Show the airflow sketch.
     pub airflow: bool,
+    /// Clean View: only the PC, without the dropdowns and the free slots.
+    #[serde(default)]
+    pub clean: bool,
     /// Fans of the graphics card, 0 to 3. 0 is no card.
     pub card_fans: u8,
     pub cooler: Cooler,
@@ -191,6 +194,7 @@ impl Default for Rig {
             version: 1,
             case: Case::Atx,
             airflow: true,
+            clean: false,
             card_fans: 2,
             cooler: Cooler { fans: 1, size: 120, forward: false, plugs: Default::default() },
             slots: BTreeMap::new(),

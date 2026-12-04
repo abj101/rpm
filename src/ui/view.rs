@@ -105,7 +105,7 @@ pub enum Action {
 }
 
 // Layout, unscaled. Every control has one rect, used for both drawing and hit tests: a constant here, or a
-// function of the view for the parts that move with the tab (`list_row`, `panel_tabs`, `save_rect`, ...).
+// function of the view for the parts that move with the tab (`list_row`, `stage`, ...).
 const TITLE_H: i32 = 20;
 const PROFILE: Rect = Rect::new(10, 26, 144, 22);
 /// Starts the long run. Drawn disabled while a calibration panel is shown.
@@ -114,21 +114,24 @@ const OPTIMIZE: Rect = Rect::new(162, 26, 86, 22);
 const MIC: Rect = Rect::new(256, 26, 27, 22);
 /// "+10 dB" is 49 px. Beside it the temperatures get exactly the width of their widest text (three digits), with one
 /// space between the two parts: with two spaces the level and the temperatures would not fit in the 191 px before
-/// the cog. `level_and_temperatures_fit_in_the_top_row` checks it.
+/// the cog. `widest_texts_fit` checks it.
 const LEVEL: Rect = Rect::new(286, 26, 50, 22);
 const TEMPS: Rect = Rect::new(338, 26, 133, 22);
 const COG: Rect = Rect::new(474, 26, 28, 22);
-/// Top of the fan list's first row. The list is six rows on the other tabs, and two columns of three on My Rig.
-const LIST_Y: i32 = 54;
-const ROW_H: i32 = 28;
-const SHORT_ROW_H: i32 = 22;
+/// The fan list: two columns of three rows.
+const LIST: Rect = Rect::new(8, 52, 496, 70);
+const ROW_H: i32 = 22;
 const VISIBLE: usize = 6;
+/// Top of the tab row, right under the fan list, and the line under the tabs.
+const TABS_Y: i32 = 128;
+const TAB_LINE: i32 = TABS_Y + 20;
+const REVERT: Rect = Rect::new(390, TABS_Y - 1, 56, 18);
+const SAVE: Rect = Rect::new(454, TABS_Y - 1, 48, 18);
 /// Content of the lower half ends above the footer line.
 const FOOT_LINE: i32 = 448;
 const CONTENT_END: i32 = 446;
 /// Fan picture of a row, and how many of them make it turn by one blade.
-const FAN: i32 = 25;
-const SMALL_FAN: i32 = 20;
+const FAN: i32 = 20;
 const FRAMES: usize = 32;
 const BLADES: f32 = 7.0;
 /// A picture cannot show 25 turns a second, so it shows one for this many. At 3300 rpm a blade then moves by a third of
@@ -144,47 +147,56 @@ const TAB_NAMES: [(Panel, &str, i32, i32); 4] = [
 ];
 
 // Noise tab: the number on the left, the waveform above the level of the last 80 seconds on the right.
-const BIG_Y: i32 = 296;
+const BIG_Y: i32 = 244;
 /// What the number is compared with, below it. Both are in the middle of this width.
-const SIDE: Rect = Rect::new(8, 344, 144, 16);
-const TURN_ON: Rect = Rect::new(166, 344, 180, 24);
-const WAVE: Rect = Rect::new(178, 258, 326, 76);
-const HISTORY: Rect = Rect::new(178, 352, 326, 76);
+const SIDE: Rect = Rect::new(8, 292, 144, 16);
+const SOUND_TEXT: Rect = Rect::new(16, 266, 480, 16);
+const TURN_ON: Rect = Rect::new(166, 294, 180, 24);
+const WAVE: Rect = Rect::new(178, 160, 326, 122);
+const HISTORY: Rect = Rect::new(178, 302, 326, 122);
 /// Columns of the level graph per second.
 const PER_SEC: usize = 4;
 
 // Compare tab: a row of bars per profile, for one thing that the PC does.
 /// Name, load of the CPU and of the GPU (1 is as in the calibration), button.
 const SCENES: [(&str, [f32; 2], Rect); 4] = [
-    ("Idle", [0.0, 0.0], Rect::new(122, 256, 60, 22)),
-    ("Light use", [0.3, 0.1], Rect::new(188, 256, 86, 22)),
-    ("Gaming", [0.4, 1.0], Rect::new(280, 256, 76, 22)),
-    ("Full load", [1.0, 1.0], Rect::new(362, 256, 86, 22)),
+    ("Idle", [0.0, 0.0], Rect::new(122, 158, 60, 22)),
+    ("Light use", [0.3, 0.1], Rect::new(188, 158, 86, 22)),
+    ("Gaming", [0.4, 1.0], Rect::new(280, 158, 76, 22)),
+    ("Full load", [1.0, 1.0], Rect::new(362, 158, 86, 22)),
 ];
-const CMP_HEAD: i32 = 286;
-/// The rows are spread over the height that is left: one per `CMP_H`.
-const CMP_ROW: i32 = 308;
-const CMP_H: i32 = 22;
+const CMP_HEAD: i32 = 194;
+/// The rows are spread over the height that is left, but not further apart than `CMP_H`.
+const CMP_ROW: i32 = 216;
+const CMP_H: i32 = 52;
 const CMP_ROWS: usize = 6;
 /// Longest bar.
 const CMP_BAR: i32 = 72;
 const CMP_EMPTY: &str = "Optimize first: it measures how loud each fan is and how well it cools. Then this shows the noise and the temperatures of every profile.";
 
 // Fan curve tab: a toolbar, then the plot. Its controls are one row under the tab row.
-const MODE: Rect = Rect::new(12, 257, 118, 22);
-const TAB_CPU: Rect = Rect::new(138, 257, 80, 22);
-const TAB_GPU: Rect = Rect::new(224, 257, 80, 22);
+const MODE: Rect = Rect::new(12, 157, 118, 22);
+const TAB_CPU: Rect = Rect::new(138, 157, 80, 22);
+const TAB_GPU: Rect = Rect::new(224, 157, 80, 22);
 /// Which sensor sets the speed of the selected fan.
-const LEADER: Rect = Rect::new(308, 257, 76, 22);
+const LEADER: Rect = Rect::new(308, 157, 76, 22);
 /// Fixed speed and "Same as": the slider, then its value. Both end before `INFO`.
-const SLIDER: Rect = Rect::new(138, 259, 170, 18);
-const SLIDER_VALUE: Rect = Rect::new(312, 257, 72, 22);
-const INFO: Rect = Rect::new(392, 257, 110, 22);
-const PLOT: Rect = Rect::new(52, 285, 452, 137);
+const SLIDER: Rect = Rect::new(138, 159, 170, 18);
+const SLIDER_VALUE: Rect = Rect::new(312, 157, 72, 22);
+const INFO: Rect = Rect::new(392, 157, 110, 22);
+const PLOT: Rect = Rect::new(52, 187, 452, 235);
 const PLOT_PAD: i32 = 8;
 /// Footer: a line, then the status on the left and the version on the right.
 const STATUS: Rect = Rect::new(10, 450, 440, 16);
-const FAN_DLG: Rect = Rect::new(40, 40, 432, 300);
+/// Rows of the Edit fan window. Limits has only the last four.
+const FAN_FIELDS: [(Focus, &str, &str); 6] = [
+    (Focus::Name, "Name", ""),
+    (Focus::Role, "Role", ""),
+    (Focus::Min, "Min", "Slowest it may turn"),
+    (Focus::Max, "Max", "Fastest, unless the PC is hot"),
+    (Focus::Start, "Start", "Enough to start turning"),
+    (Focus::Stop, "Stop", "Below this it stands still"),
+];
 const PROFILE_DLG: Rect = Rect::new(40, 24, 432, 352);
 /// Taller than before: the first-start steps are reached from here.
 const SETTINGS_DLG: Rect = Rect::new(76, 36, 360, 320);
@@ -202,23 +214,23 @@ const SET_CANCEL: Rect = Rect::new(244, 318, 80, 24);
 /// Seconds between signing in and the start of rpm.
 const DELAYS: [(u32, &str); 3] = [(0, "Right after sign-in"), (30, "30 seconds later"), (120, "2 minutes later")];
 
-// Calibration panel, from y 232 down. Its buttons sit on one row, y 440.
+// Calibration panel, right under the fan list. Its buttons sit on one row, y 440.
 const CAL_WIDTH: i32 = 480;
-const CAL_TEXT_Y: i32 = 256;
-const CAL_MIC_LABEL: Rect = Rect::new(16, 332, 90, 22);
-const CAL_MIC: Rect = Rect::new(110, 332, 300, 22);
-const CAL_HINT: Rect = Rect::new(16, 364, 480, 16);
-const CAL_STEP: Rect = Rect::new(16, 258, 480, 16);
-const CAL_BAR: Rect = Rect::new(16, 282, 480, 14);
-const CAL_LEFT: Rect = Rect::new(16, 312, 480, 16);
-const CAL_LEVEL: Rect = Rect::new(16, 332, 480, 16);
-const CAL_CAPTION: Rect = Rect::new(16, 252, 480, 16);
-const CAL_HEAD_Y: i32 = 268;
-const CAL_ROW_Y: i32 = 284;
+const CAL_TEXT_Y: i32 = 146;
+const CAL_MIC_LABEL: Rect = Rect::new(16, 222, 90, 22);
+const CAL_MIC: Rect = Rect::new(110, 222, 300, 22);
+const CAL_HINT: Rect = Rect::new(16, 254, 480, 16);
+const CAL_STEP: Rect = Rect::new(16, 148, 480, 16);
+const CAL_BAR: Rect = Rect::new(16, 174, 480, 14);
+const CAL_LEFT: Rect = Rect::new(16, 200, 480, 16);
+const CAL_LEVEL: Rect = Rect::new(16, 222, 480, 16);
+const CAL_CAPTION: Rect = Rect::new(16, 140, 480, 16);
+const CAL_HEAD_Y: i32 = 164;
+const CAL_ROW_Y: i32 = 184;
 const CAL_ROWS: usize = 6;
-const CAL_CHECK: Rect = Rect::new(16, 384, 480, 16);
-const CAL_NOTE_Y: i32 = 404;
-const NOTE_LINES: usize = 2;
+const CAL_CHECK: Rect = Rect::new(16, 312, 480, 16);
+const CAL_NOTE_Y: i32 = 340;
+const NOTE_LINES: usize = 5;
 const CAL_FAIL_LINES: usize = 8;
 const CAL_CANCEL: Rect = Rect::new(328, 440, 80, 24);
 const CAL_START: Rect = Rect::new(420, 440, 80, 24);
@@ -387,6 +399,8 @@ struct Menu {
 #[derive(Clone, Debug)]
 enum Dialog {
     Fan {
+        /// Only the four numbers, for My Rig, where name and role are beside it.
+        limits: bool,
         ids: Vec<String>,
         name: String,
         role: Role,
@@ -532,9 +546,8 @@ pub struct View {
     dismissed: bool,
     panel: Panel,
     sound: Sound,
-    /// The fan picture at `FRAMES` angles within one blade, at `FAN` and at `SMALL_FAN` px.
+    /// The fan picture at `FRAMES` angles within one blade.
     frames: Vec<Canvas>,
-    small_frames: Vec<Canvas>,
     /// Speed shown and angle in turns, by row key.
     spins: BTreeMap<String, (f32, f32)>,
     /// What the profiles are compared at: index into `SCENES`.
@@ -553,10 +566,8 @@ pub struct View {
     hover: Option<Slot>,
     /// The name being typed, while the name field of a fan is open.
     name_edit: Option<String>,
-    /// Fan that Find is spinning now, from `Setup::Spinning`.
-    spinning: Option<String>,
-    /// A Find was started and its result is not dealt with yet. `spin_seen`: its spin has begun.
-    finding: bool,
+    /// Find it is on for this fan. `spin_seen`: its spin has begun.
+    finding: Option<String>,
     spin_seen: bool,
     /// The list has selected a row once. Until then, the first row is selected.
     listed: bool,
@@ -596,7 +607,6 @@ impl View {
             panel: Panel::Curve,
             sound: Sound::new(Listening::Off),
             frames: fan_frames(FAN),
-            small_frames: fan_frames(SMALL_FAN),
             spins: BTreeMap::new(),
             scene: 2,
             lines: Vec::new(),
@@ -607,8 +617,7 @@ impl View {
             slot: None,
             hover: None,
             name_edit: None,
-            spinning: None,
-            finding: false,
+            finding: None,
             spin_seen: false,
             listed: false,
             setup: None,
@@ -694,21 +703,6 @@ impl View {
             }
         }
         self.scroll();
-        // The spin of Find: its status while it runs, and its failure shown once.
-        let failed = match &s.setup {
-            Some(Setup::Failed(e)) if self.finding => Some(e.clone()),
-            _ => None,
-        };
-        self.spinning = match &s.setup {
-            Some(Setup::Spinning { fan, .. }) => Some(fan.clone()),
-            _ => None,
-        };
-        if self.spinning.is_some() {
-            self.spin_seen = true;
-        } else if self.spin_seen {
-            self.finding = false;
-            self.spin_seen = false;
-        }
         let seen = match &s.calibration {
             None => {
                 self.dismissed = false;
@@ -723,13 +717,7 @@ impl View {
         };
         let mut acts = self.cal_update(seen);
         acts.extend(self.setup_update(&s.setup));
-        if let Some(e) = failed {
-            // The spin failed: its reason once, then the window forgets it.
-            self.finding = false;
-            self.spin_seen = false;
-            self.message(&e);
-            acts.push(Action::DismissCalibration);
-        }
+        acts.extend(self.find_update(&s.setup));
         self.compare_profiles();
         acts
     }
@@ -753,6 +741,15 @@ impl View {
         if self.guard && matches!(i, Input::Key(_)) {
             return vec![];
         }
+        let acts = self.route(i);
+        // First, so that it cannot stop what the other actions start.
+        let mut all = self.leave_find();
+        all.extend(acts);
+        all
+    }
+
+    /// To what is on top: the menu, the dialog, the setup, the calibration or the main window.
+    fn route(&mut self, i: Input) -> Vec<Action> {
         if self.menu.is_some() {
             return self.menu_input(i);
         }
@@ -866,55 +863,22 @@ impl View {
 
     // ----- layout ------------------------------------------------------------------------
 
-    /// The fan list is short on My Rig. A calibration panel always has the long list.
-    fn short(&self) -> bool {
-        self.setup.is_some() || (self.panel == Panel::Rig && !self.cal_active())
-    }
-
-    fn list_frame(&self) -> Rect {
-        if self.short() { Rect::new(8, 52, 496, 70) } else { Rect::new(8, 52, 496, 172) }
-    }
-
-    /// The `j`th row on screen, from the top. Short: two columns of three, filled column by column as in the
-    /// mockup.
+    /// The `j`th row on screen, filled column by column.
     fn list_row(&self, j: usize) -> Rect {
-        if self.short() {
-            let (col, row) = ((j / 3) as i32, (j % 3) as i32);
-            // Inside the frame with a gap at both sides and at the divider.
-            Rect::new(10 + col * 248, LIST_Y + row * SHORT_ROW_H, 244, SHORT_ROW_H)
-        } else {
-            Rect::new(9, LIST_Y + j as i32 * ROW_H, 494, ROW_H)
-        }
-    }
-
-    /// Top of the tab row, right under the fan list.
-    fn tabs_y(&self) -> i32 {
-        if self.short() { 128 } else { 230 }
+        let (col, row) = ((j / 3) as i32, (j % 3) as i32);
+        // Inside the frame with a gap at both sides and at the divider.
+        Rect::new(LIST.x + 2 + col * 248, LIST.y + 2 + row * ROW_H, 244, ROW_H)
     }
 
     /// The folder tabs of the lower half, with their rects.
     fn panel_tabs(&self) -> [(Panel, &'static str, Rect); 4] {
-        TAB_NAMES.map(|(p, name, x, w)| (p, name, Rect::new(x, self.tabs_y(), w, 21)))
-    }
-
-    /// The line under the tabs.
-    fn tab_line(&self) -> i32 {
-        self.tabs_y() + 20
-    }
-
-    /// Revert and Save, at the right end of the tab row.
-    fn revert_rect(&self) -> Rect {
-        Rect::new(390, self.tabs_y() - 1, 56, 18)
-    }
-
-    fn save_rect(&self) -> Rect {
-        Rect::new(454, self.tabs_y() - 1, 48, 18)
+        TAB_NAMES.map(|(p, name, x, w)| (p, name, Rect::new(x, TABS_Y, w, 21)))
     }
 
     /// The content under the tab row, down to the footer. Its rect for My Rig, and the same for the other tabs.
     fn stage(&self) -> Rect {
         // The setup has no tabs: its content starts right under the line of the short list.
-        let y = if self.setup.is_some() { self.tabs_y() + 1 } else { self.tab_line() + 1 };
+        let y = if self.setup.is_some() { TABS_Y } else { TAB_LINE } + 1;
         Rect::new(1, y, WIDTH - 2, CONTENT_END - y)
     }
 
@@ -929,10 +893,10 @@ impl View {
             (Focus::Optimize, OPTIMIZE),
             (Focus::Mic, MIC),
             (Focus::Settings, COG),
-            (Focus::Fans, self.list_frame()),
+            (Focus::Fans, LIST),
         ];
         v.extend(self.panel_tabs().map(|(p, _, r)| (Focus::Panel(p), r)));
-        v.extend([(Focus::Revert, self.revert_rect()), (Focus::Save, self.save_rect())]);
+        v.extend([(Focus::Revert, REVERT), (Focus::Save, SAVE)]);
         match self.panel {
             Panel::Curve => {
                 v.push((Focus::Mode, MODE));
@@ -1050,16 +1014,6 @@ impl View {
         let row = self.sel_row()?;
         let Drive::Curve { cpu, gpu } = self.drive(row.key()) else { return None };
         Some(if self.tab == Tab::Cpu { cpu } else { gpu })
-    }
-
-    /// Length of a row's bar, 0-1: the percent shown next to it, or the speed when the percent is not known.
-    fn fraction(&self, row: &Row) -> f32 {
-        if let Some(d) = row.duty {
-            return d / 100.0;
-        }
-        // ponytail: 2000 RPM is a guess for fans that rpm does not drive and that are not calibrated yet.
-        let max = self.model_fan(row.key()).map_or(2000.0, FanModel::max_rpm).max(1.0);
-        row.rpm.map_or(0.0, |r| r / max)
     }
 
     fn mode_label(&self, row: &Row) -> String {
@@ -1228,7 +1182,7 @@ impl View {
             self.open_profile_menu();
             return vec![];
         }
-        if self.list_frame().contains(x, y) {
+        if LIST.contains(x, y) {
             let hit = (0..VISIBLE).find(|&j| self.list_row(j).contains(x, y));
             if let Some(row) = hit.and_then(|j| self.rows.get(self.top + j)) {
                 let key = row.key().to_string();
@@ -1292,7 +1246,8 @@ impl View {
         self.focus = Focus::Panel(p);
         if p == Panel::Rig {
             // The current row, as a list click on it would select.
-            self.slot = self.sel.as_deref().and_then(|k| self.slot_of_row(k));
+            let key = self.sel.as_deref().filter(|_| !self.rig.clean);
+            self.slot = key.and_then(|k| self.slot_of_row(k));
         } else if self.sel.is_none()
             && let Some(k) = self.rows.first().map(|r| r.key().to_string())
         {
@@ -1329,7 +1284,7 @@ impl View {
             self.focus = Focus::Scene(i);
             return vec![];
         }
-        let line = self.lines.iter().enumerate().find(|(n, _)| compare_row(*n).contains(x, y));
+        let line = self.lines.iter().enumerate().find(|(n, _)| self.compare_row(*n).contains(x, y));
         if let Some((_, l)) = line {
             return l.profile.map_or(vec![], |i| self.choose_profile(i));
         }
@@ -1385,7 +1340,7 @@ impl View {
         db.is_finite().then_some(db)
     }
 
-    /// Buttons that are the same on every tab. `Edit fan...` only exists on the fan curve tab.
+    /// Buttons that are the same on every tab. `Edit fan` only exists on the fan curve tab.
     fn buttons_at(&mut self, x: i32, y: i32) -> Vec<Action> {
         if OPTIMIZE.contains(x, y) {
             self.focus = Focus::Optimize;
@@ -1393,13 +1348,13 @@ impl View {
         }
         if self.panel == Panel::Curve && INFO.contains(x, y) {
             self.focus = Focus::Info;
-            return self.open_fan_dialog();
+            return self.open_fan_dialog(false);
         }
-        if self.revert_rect().contains(x, y) {
+        if REVERT.contains(x, y) {
             self.focus = Focus::Revert;
             return self.revert();
         }
-        if self.save_rect().contains(x, y) {
+        if SAVE.contains(x, y) {
             self.focus = Focus::Save;
             return self.save();
         }
@@ -1515,11 +1470,11 @@ impl View {
                 Focus::Slider => self.nudge_slider(-1.0),
                 _ => vec![],
             },
-            // The short list has two columns of three: Left and Right move one column, as in `list_row`.
+            // The list has two columns of three: Left and Right move one column, as in `list_row`.
             Key::Left => match self.focus {
                 Focus::Curve => self.nudge_point(-1, 0),
                 Focus::Slider => self.nudge_slider(-1.0),
-                Focus::Fans if self.short() => {
+                Focus::Fans => {
                     self.move_sel(-3);
                     vec![]
                 }
@@ -1528,7 +1483,7 @@ impl View {
             Key::Right => match self.focus {
                 Focus::Curve => self.nudge_point(1, 0),
                 Focus::Slider => self.nudge_slider(1.0),
-                Focus::Fans if self.short() => {
+                Focus::Fans => {
                     self.move_sel(3);
                     vec![]
                 }
@@ -1585,7 +1540,7 @@ impl View {
                 vec![]
             }
             Focus::Optimize => self.ask(),
-            Focus::Info => self.open_fan_dialog(),
+            Focus::Info => self.open_fan_dialog(false),
             Focus::Revert => self.revert(),
             Focus::Save => self.save(),
             Focus::Rig(c) => self.rig_press(c),
@@ -1873,11 +1828,12 @@ impl View {
 
     // ----- dialogs -------------------------------------------------------------------------
 
-    fn open_fan_dialog(&mut self) -> Vec<Action> {
+    fn open_fan_dialog(&mut self, limits: bool) -> Vec<Action> {
         let Some(row) = self.sel_row().cloned() else { return vec![] };
         let c = self.cfg.fans.iter().find(|f| f.id == row.key()).cloned();
         let Some(c) = c else { return vec![] };
         self.dialog = Some(Dialog::Fan {
+            limits,
             ids: row.ids.clone(),
             name: c.name,
             role: c.role,
@@ -1887,7 +1843,7 @@ impl View {
             stop: c.stop.to_string(),
             msg: String::new(),
         });
-        self.focus = Focus::Name;
+        self.focus = if limits { Focus::Min } else { Focus::Name };
         vec![]
     }
 
@@ -2003,16 +1959,6 @@ impl View {
 
     fn dialog_cycle(&mut self, d: i32) -> Vec<Action> {
         let stops: Vec<Focus> = match &self.dialog {
-            Some(Dialog::Fan { .. }) => vec![
-                Focus::Name,
-                Focus::Role,
-                Focus::Min,
-                Focus::Max,
-                Focus::Start,
-                Focus::Stop,
-                Focus::Ok,
-                Focus::Cancel,
-            ],
             Some(Dialog::Profile { .. }) => vec![
                 Focus::Name,
                 Focus::CpuCeil,
@@ -2024,7 +1970,9 @@ impl View {
                 Focus::Ok,
                 Focus::Cancel,
             ],
-            Some(d @ Dialog::Settings { .. }) => dialog_controls(d).into_iter().map(|c| c.0).collect(),
+            Some(d @ (Dialog::Fan { .. } | Dialog::Settings { .. })) => {
+                dialog_controls(d).into_iter().map(|c| c.0).collect()
+            }
             None => return vec![],
         };
         let i = stops.iter().position(|&f| f == self.focus).map_or(0, |i| i as i32);
@@ -2489,37 +2437,39 @@ impl View {
             return self.draw_setup(c);
         }
         if self.cal_active() {
-            c.fill(Rect::new(1, 232, WIDTH - 2, 1), Ink::Black);
+            c.fill(Rect::new(1, TABS_Y, WIDTH - 2, 1), Ink::Black);
             // The panel's buttons are where the footer would be, so the footer is left out.
             return self.draw_cal(c);
         }
         self.draw_panels(c);
         let dirty = self.dirty();
-        c.button(
-            self.revert_rect(),
-            "Revert",
-            Button { focus: f == Focus::Revert, disabled: !dirty, ..Button::default() },
-        );
-        c.button(self.save_rect(), "Save", Button { focus: f == Focus::Save, disabled: !dirty, ..Button::default() });
+        c.button(REVERT, "Revert", Button { focus: f == Focus::Revert, disabled: !dirty, ..Button::default() });
+        c.button(SAVE, "Save", Button { focus: f == Focus::Save, disabled: !dirty, ..Button::default() });
         match self.panel {
             Panel::Curve => {
                 if let Some(row) = self.sel_row() {
                     self.draw_mode(c, row);
                 }
-                c.button(INFO, "Edit fan...", Button { focus: f == Focus::Info, ..Button::default() });
+                c.button(INFO, "Edit fan", Button { focus: f == Focus::Info, ..Button::default() });
             }
             Panel::Rig => self.draw_rig(c),
             Panel::Sound => self.draw_sound(c),
             Panel::Compare => self.draw_compare(c),
         }
         c.fill(Rect::new(1, FOOT_LINE, WIDTH - 2, 1), Ink::Black);
-        c.text_in(STATUS, &self.status_line(), Align::Left);
+        let line = self.status_line();
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
-        c.faded(WIDTH - 10 - text_width(&version), STATUS.y, &version);
+        let x = WIDTH - 10 - text_width(&version);
+        // A long line gets the place of the version.
+        let fits = STATUS.x + text_width(&line) < x;
+        c.text_in(Rect { w: if fits { x } else { WIDTH - 10 } - STATUS.x, ..STATUS }, &line, Align::Left);
+        if fits {
+            c.faded(x, STATUS.y, &version);
+        }
     }
 
     fn draw_panels(&self, c: &mut Canvas) {
-        let line = self.tab_line();
+        let line = TAB_LINE;
         c.fill(Rect::new(1, line, WIDTH - 2, 1), Ink::Black);
         for (p, name, r) in self.panel_tabs() {
             let on = self.panel == p;
@@ -2546,12 +2496,12 @@ impl View {
         let s = &self.sound;
         if s.state == Listening::Off {
             let text = "Hear how loud the PC is right now, and what a change does to it.";
-            c.text_in(Rect::new(16, 316, 480, 16), text, Align::Centre);
+            c.text_in(SOUND_TEXT, text, Align::Centre);
             let st = Button { focus: self.focus == Focus::TurnOn, ..Button::default() };
             return c.button(TURN_ON, "Turn on microphone", st);
         }
         let Some(db) = self.heard() else {
-            return c.text_in(Rect::new(16, 316, 480, 16), "Listening...", Align::Centre);
+            return c.text_in(SOUND_TEXT, "Listening...", Align::Centre);
         };
         let number = format!("{:+.0}", whole(db));
         let x = SIDE.x + (SIDE.w - 3 * text_width(&number) - text_width("dB")) / 2;
@@ -2614,21 +2564,26 @@ impl View {
         }
     }
 
+    fn compare_row(&self, n: usize) -> Rect {
+        let h = ((CONTENT_END - CMP_ROW) / self.lines.len().max(1) as i32).min(CMP_H);
+        Rect::new(9, CMP_ROW + h * n as i32, 494, h)
+    }
+
     fn draw_compare(&self, c: &mut Canvas) {
         if self.lines.is_empty() {
             for (i, l) in wrap(CMP_EMPTY, CAL_WIDTH).iter().enumerate() {
-                c.text(16, 290 + 16 * i as i32, l);
+                c.text(16, SCENES[0].2.y + 16 * i as i32, l);
             }
             return;
         }
-        c.text_in(Rect::new(14, 256, 104, 22), "When the PC is", Align::Left);
+        c.text_in(Rect::new(14, SCENES[0].2.y, 104, 22), "When the PC is", Align::Left);
         for (i, (name, _, r)) in SCENES.iter().enumerate() {
             let st = Button { pressed: self.scene == i, focus: self.focus == Focus::Scene(i), ..Button::default() };
             c.button(*r, name, st);
         }
         for l in self.lines.iter().enumerate() {
-            let r = compare_row(l.0);
-            c.text_in(Rect::new(14, r.y + 3, 104, 16), &l.1.name, Align::Left);
+            let r = self.compare_row(l.0);
+            c.text_in(Rect::new(14, r.y, 104, r.h), &l.1.name, Align::Left);
         }
         type Value = fn(&Forecast) -> f32;
         let columns: [(&str, Value); 3] = [("Noise", |f| f.db), ("CPU temp", |f| f.cpu), ("GPU temp", |f| f.gpu)];
@@ -2640,20 +2595,21 @@ impl View {
             // coolest: what matters is the difference.
             let (lo, hi) = if k == 0 { (0.0, max.max(10.0)) } else { (min - 5.0, max.max(min + 10.0)) };
             for (n, l) in self.lines.iter().enumerate() {
-                let y = compare_row(n).y;
+                let r = self.compare_row(n);
+                let y = r.y + r.h / 2;
                 let v = l.at.as_ref().map(value);
                 let w = v.map_or(0, |v| ((v - lo) / (hi - lo) * CMP_BAR as f32).round().max(1.0) as i32);
-                c.fill(Rect::new(CMP_COLS[k], y + 6, w, 10), Ink::Black);
+                c.fill(Rect::new(CMP_COLS[k], y - 8, w, 16), Ink::Black);
                 let text = match v {
                     None => "--".into(),
                     Some(v) if k == 0 => format!("{:+.0} dB", whole(v)),
                     Some(v) => format!("{v:.0}°"),
                 };
-                c.text(CMP_COLS[k] + w + 5, y + 3, &text);
+                c.text(CMP_COLS[k] + w + 5, y - 8, &text);
             }
         }
         if let Some(n) = self.lines.iter().position(|l| l.active) {
-            c.fill(compare_row(n), Ink::Invert);
+            c.fill(self.compare_row(n), Ink::Invert);
         }
     }
 
@@ -2693,7 +2649,7 @@ impl View {
                 c.text_in(head[1], "Noise", Align::Right);
                 c.text_in(head[2], "Cools by", Align::Left);
                 for (n, row) in report.rows.iter().take(CAL_ROWS).enumerate() {
-                    let [name, noise, cool] = columns(CAL_ROW_Y + 16 * n as i32);
+                    let [name, noise, cool] = columns(CAL_ROW_Y + 20 * n as i32);
                     c.text_in(name, &row.name, Align::Left);
                     c.text_in(noise, &noise_text(row.noise), Align::Right);
                     let cooling =
@@ -2738,40 +2694,23 @@ impl View {
     }
 
     fn draw_list(&self, c: &mut Canvas) {
-        let frame = self.list_frame();
-        c.frame(frame);
+        c.frame(LIST);
         if self.rows.is_empty() {
-            c.text_in(frame.inset(2), "No fans found yet.", Align::Centre);
+            c.text_in(LIST.inset(2), "No fans found yet.", Align::Centre);
             return;
         }
-        if self.short() {
-            c.fill(Rect::new(256, frame.y + 1, 1, frame.h - 2), Ink::Black);
-        }
+        c.fill(Rect::new(256, LIST.y + 1, 1, LIST.h - 2), Ink::Black);
         for (j, row) in self.rows.iter().skip(self.top).take(VISIBLE).enumerate() {
             let r = self.list_row(j);
             let selected = self.sel.as_deref() == Some(row.key());
             let turn = self.spins.get(row.key()).map_or(0.0, |s| s.1);
             let k = ((turn * BLADES).fract() * FRAMES as f32) as usize;
-            if self.short() {
-                c.stamp(r.x + 3, r.y + 1, &self.small_frames[k.min(FRAMES - 1)]);
-                c.text_in(Rect::new(r.x + 28, r.y, 88, r.h), &self.name_of(row.key()), Align::Left);
-                c.text_in(Rect::new(r.x + 116, r.y, 78, r.h), &rpm_text(row.rpm), Align::Right);
-                c.text_in(Rect::new(r.x + 196, r.y, 40, r.h), &duty_text(row), Align::Right);
-                if selected {
-                    c.fill(r, Ink::Invert);
-                }
-                continue;
-            }
-            c.text_in(Rect::new(46, r.y, 100, r.h), &self.name_of(row.key()), Align::Left);
-            let bar = Rect::new(150, r.y + 8, 140, 12);
-            c.bar(bar, self.fraction(row));
-            c.text_in(Rect::new(296, r.y, 100, r.h), &rpm_text(row.rpm), Align::Right);
-            c.text_in(Rect::new(398, r.y, 98, r.h), &duty_text(row), Align::Right);
-            c.stamp(14, r.y + 1, &self.frames[k.min(FRAMES - 1)]);
+            c.stamp(r.x + 3, r.y + 1, &self.frames[k.min(FRAMES - 1)]);
+            c.text_in(Rect::new(r.x + 26, r.y, 96, r.h), &self.name_of(row.key()), Align::Left);
+            c.text_in(Rect::new(r.x + 122, r.y, 76, r.h), &rpm_text(row.rpm), Align::Right);
+            c.text_in(Rect::new(r.x + 202, r.y, 38, r.h), &duty_text(row), Align::Right);
             if selected {
                 c.fill(r, Ink::Invert);
-                // Back to normal: inverted, the filled part of the bar looks like the empty part.
-                c.fill(bar, Ink::Invert);
             }
         }
     }
@@ -2863,6 +2802,7 @@ impl View {
     fn draw_dialog(&self, c: &mut Canvas, d: &Dialog) {
         let r = dialog_rect(d);
         let title = match d {
+            Dialog::Fan { limits: true, .. } => "Limits",
             Dialog::Fan { .. } => "Edit fan",
             Dialog::Profile { .. } => "Profile",
             Dialog::Settings { .. } => "Settings",
@@ -2873,32 +2813,37 @@ impl View {
         let label = |c: &mut Canvas, y: i32, s: &str| c.text_in(Rect::new(60, y, 104, 22), s, Align::Left);
         let caret = |on: bool, s: &str| on.then(|| s.chars().count());
         match d {
-            Dialog::Fan { name, role, min, max, start, stop, msg, .. } => {
-                label(c, 76, "Name");
-                c.field(Rect::new(170, 76, 270, 22), name, caret(f == Focus::Name, name));
-                label(c, 106, "Role");
-                c.popup(Rect::new(170, 106, 170, 22), role_name(*role), f == Focus::Role);
-                for (y, text, value, focus) in [
-                    (136, "Min", min, Focus::Min),
-                    (166, "Max", max, Focus::Max),
-                    (196, "Start", start, Focus::Start),
-                    (226, "Stop", stop, Focus::Stop),
-                ] {
-                    label(c, y, text);
-                    c.field(Rect::new(170, y, 90, 22), value, caret(f == focus, value));
-                    c.text(266, y + 3, "%");
+            Dialog::Fan { limits, name, role, min, max, start, stop, msg, .. } => {
+                let controls = dialog_controls(d);
+                for (&(focus, text, hint), (_, rc)) in fan_fields(*limits).iter().zip(&controls) {
+                    c.text_in(Rect::new(r.x + 16, rc.y, 54, 22), text, Align::Left);
+                    let value = match focus {
+                        Focus::Role => {
+                            c.popup(*rc, role_name(*role), f == focus);
+                            continue;
+                        }
+                        Focus::Name => name,
+                        Focus::Min => min,
+                        Focus::Max => max,
+                        Focus::Start => start,
+                        _ => stop,
+                    };
+                    c.field(*rc, value, caret(f == focus, value));
+                    if focus != Focus::Name {
+                        c.text(rc.x + rc.w + 5, rc.y + 3, "%");
+                        c.text(rc.x + rc.w + 26, rc.y + 3, hint);
+                    }
                 }
-                c.text_in(Rect::new(60, 262, 370, 16), msg, Align::Left);
-                c.button(
-                    Rect::new(250, 292, 80, 24),
-                    "Cancel",
-                    Button { focus: f == Focus::Cancel, ..Button::default() },
-                );
-                c.button(
-                    Rect::new(342, 292, 80, 24),
-                    "OK",
-                    Button { default: true, focus: f == Focus::Ok, ..Button::default() },
-                );
+                c.text_in(Rect::new(r.x + 16, r.y + r.h - 62, r.w - 32, 16), msg, Align::Left);
+                for (focus, rc) in controls {
+                    match focus {
+                        Focus::Ok => {
+                            c.button(rc, "OK", Button { default: true, focus: f == focus, ..Button::default() })
+                        }
+                        Focus::Cancel => c.button(rc, "Cancel", Button { focus: f == focus, ..Button::default() }),
+                        _ => {}
+                    }
+                }
             }
             Dialog::Profile { name, cpu, gpu, slider, stop_case, stop_gpu, apps, msg, .. } => {
                 label(c, 60, "Name");
@@ -3081,10 +3026,6 @@ impl Axis {
     }
 }
 
-fn compare_row(n: usize) -> Rect {
-    Rect::new(9, CMP_ROW + CMP_H * n as i32, 494, CMP_H)
-}
-
 /// The fan picture at `FRAMES` angles, `n` px square.
 fn fan_frames(n: i32) -> Vec<Canvas> {
     (0..FRAMES)
@@ -3243,6 +3184,7 @@ fn rpm_text(rpm: Option<f32>) -> String {
 fn duty_text(row: &Row) -> String {
     match row.mode {
         Mode::Software => finite(row.duty).map_or("--".into(), |d| format!("{d:.0}%")),
+        Mode::Firmware if row.card() && row.rpm == Some(0.0) => "0%".into(),
         Mode::Firmware if row.card() => "card".into(),
         Mode::Firmware => "BIOS".into(),
         Mode::Unknown => "--".into(),
@@ -3336,25 +3278,37 @@ fn guess(f: &Fan) -> FanCfg {
 
 fn dialog_rect(d: &Dialog) -> Rect {
     match d {
-        Dialog::Fan { .. } => FAN_DLG,
+        Dialog::Fan { limits, .. } => {
+            let h = 102 + 28 * fan_fields(*limits).len() as i32;
+            Rect::new(76, (HEIGHT - h) / 2, 360, h)
+        }
         Dialog::Profile { .. } => PROFILE_DLG,
         Dialog::Settings { .. } => SETTINGS_DLG,
     }
 }
 
+fn fan_fields(limits: bool) -> &'static [(Focus, &'static str, &'static str)] {
+    &FAN_FIELDS[if limits { 2 } else { 0 }..]
+}
+
 /// Focusable controls of the open dialog, with their rects.
 fn dialog_controls(d: &Dialog) -> Vec<(Focus, Rect)> {
     match d {
-        Dialog::Fan { .. } => vec![
-            (Focus::Name, Rect::new(170, 76, 270, 22)),
-            (Focus::Role, Rect::new(170, 106, 170, 22)),
-            (Focus::Min, Rect::new(170, 136, 90, 22)),
-            (Focus::Max, Rect::new(170, 166, 90, 22)),
-            (Focus::Start, Rect::new(170, 196, 90, 22)),
-            (Focus::Stop, Rect::new(170, 226, 90, 22)),
-            (Focus::Ok, Rect::new(342, 292, 80, 24)),
-            (Focus::Cancel, Rect::new(250, 292, 80, 24)),
-        ],
+        Dialog::Fan { limits, .. } => {
+            let r = dialog_rect(d);
+            let fields = fan_fields(*limits).iter().enumerate().map(|(i, f)| {
+                let w = match f.0 {
+                    Focus::Name => 240,
+                    Focus::Role => 150,
+                    _ => 56,
+                };
+                (f.0, Rect::new(r.x + 72, r.y + 34 + 28 * i as i32, w, 22))
+            });
+            let y = r.y + r.h - 38;
+            fields
+                .chain([(Focus::Ok, Rect::new(r.x + 264, y, 80, 24)), (Focus::Cancel, Rect::new(r.x + 172, y, 80, 24))])
+                .collect()
+        }
         Dialog::Profile { .. } => vec![
             (Focus::Name, Rect::new(170, 60, 270, 22)),
             (Focus::CpuCeil, Rect::new(170, 90, 90, 22)),
@@ -3720,16 +3674,6 @@ mod tests {
                 assert!(matches!(v.input(Input::Up(0, 0)).as_slice(), [Action::Apply(_)]));
             }
         }
-    }
-
-    #[test]
-    fn bar_matches_the_percent_next_to_it() {
-        let v = view();
-        let row = |duty, rpm| Row { ids: vec!["nvml0/0".into()], rpm: Some(rpm), mode: Mode::Software, duty };
-        for rpm in [0.0, 1500.0, 3000.0] {
-            assert_eq!(v.fraction(&row(Some(50.0), rpm)), 0.5);
-        }
-        assert!(v.fraction(&row(None, 1500.0)) > v.fraction(&row(None, 500.0)));
     }
 
     #[test]
@@ -4131,7 +4075,7 @@ mod tests {
         let gaming = full(&v, 0);
         click(&mut v, SCENES[0].2.x + 5, SCENES[0].2.y + 5);
         assert!(full(&v, 0).gpu < gaming.gpu - 5.0);
-        let r = compare_row(0);
+        let r = v.compare_row(0);
         assert!(matches!(click(&mut v, r.x + 50, r.y + 5).as_slice(), [Action::Apply(_), Action::Save(_)]));
         assert!(v.cfg.active == "Silent" && v.lines[0].active);
         // A fan that the BIOS drives cannot be predicted.
@@ -4263,6 +4207,9 @@ mod tests {
         let mut v = rig_view(linked());
         v.choose_in_rig(None, None);
         write_bmp("target/rpm-rig-dropdowns.bmp", &v.draw(), 2);
+        v.rig.clean = true;
+        write_bmp("target/rpm-rig-clean.bmp", &v.draw(), 2);
+        v.rig.clean = false;
         select_row(&mut v, "ite/1");
         write_bmp("target/rpm-rig-front-fan.bmp", &v.draw(), 2);
         let (x, y) = at_ctl(&v, Ctl::Plug(0));
@@ -4323,8 +4270,10 @@ mod tests {
         write_bmp("target/rpm-gpu-curve.bmp", &v.draw(), 2);
 
         // Dialogs.
-        v.open_fan_dialog();
+        v.open_fan_dialog(false);
         write_bmp("target/rpm-fan-info.bmp", &v.draw(), 2);
+        v.open_fan_dialog(true);
+        write_bmp("target/rpm-fan-limits.bmp", &v.draw(), 2);
         v.cancel();
         v.open_profile_dialog(Some(1), v.cfg.profiles[1].clone());
         v.set_message_in_dialog("CPU ceiling must be 50-90 °C".into());
@@ -4752,10 +4701,9 @@ mod tests {
     }
 
     #[test]
-    fn short_list_selects_by_mouse_and_keys() {
+    fn list_selects_by_mouse_and_keys() {
         let mut v = view();
         v.show_panel(Panel::Rig);
-        assert!(v.short(), "My Rig has the short list");
         // Two columns of three, filled column by column: the fourth fan is the top of the right column.
         let fourth = v.list_row(3);
         click(&mut v, fourth.x + 20, fourth.y + 5);
@@ -4771,8 +4719,8 @@ mod tests {
     }
 
     #[test]
-    fn long_lists_scroll_in_both_layouts() {
-        // Eight fans: more than the six rows on screen, on the short list as on the long one.
+    fn long_lists_scroll() {
+        // Eight fans: more than the six rows on screen.
         let mut s = pc();
         s.status.snapshot.fans = (0..8)
             .map(|i| fan(&format!("ite/{i}"), &format!("Fan {i}"), Some(500.0 + i as f32), Mode::Software, Some(10.0)))
@@ -4804,12 +4752,16 @@ mod tests {
     }
 
     #[test]
-    fn level_and_temperatures_fit_in_the_top_row() {
+    fn widest_texts_fit() {
         // The widest case: a level of +10 dB and three-digit temperatures.
         let level_end = LEVEL.x + text_width("+10 dB");
         let temps_start = TEMPS.x + TEMPS.w - text_width("CPU 100° GPU 100°");
         assert!(level_end < temps_start, "level ends at {level_end}, temperatures start at {temps_start}");
         const { assert!(TEMPS.x + TEMPS.w <= COG.x - 2) };
+        // The columns of the fan list, as in `draw_list`.
+        for (text, w) in [("System Fan 4", 96), ("8888 rpm", 76), ("BIOS", 38), ("100%", 38)] {
+            assert!(text_width(text) <= w, "{text} needs {}", text_width(text));
+        }
     }
 
     #[test]
@@ -4821,7 +4773,7 @@ mod tests {
             if mic {
                 v.switch_mic();
             }
-            let save = v.save_rect();
+            let save = SAVE;
             assert!(click(&mut v, save.x + 5, save.y + 5).is_empty(), "{panel:?}: nothing to save, Save is off");
             v.set_drive(&["ite/2".to_string()], Drive::Manual(60.0));
             let acts = click(&mut v, save.x + 5, save.y + 5);
@@ -4830,7 +4782,7 @@ mod tests {
             assert!(!v.dirty());
             v.set_drive(&["ite/2".to_string()], Drive::Manual(70.0));
             let stored = v.stored.clone();
-            let revert = v.revert_rect();
+            let revert = REVERT;
             let acts = click(&mut v, revert.x + 5, revert.y + 5);
             assert!(matches!(acts.as_slice(), [Action::Apply(_)]), "{panel:?}: {acts:?}");
             assert_eq!(v.cfg, stored, "{panel:?}: back to the stored settings");
@@ -5225,7 +5177,7 @@ mod tests {
         let mut v = rig_view(linked());
         v.slot = Some(Slot::new(Side::Front, 0));
         v.focus = Focus::Rig(Ctl::Find);
-        assert_eq!(key(&mut v, Key::Enter), vec![Action::Spin("ite/1".into(), 3.0)]);
+        assert_eq!(key(&mut v, Key::Enter), vec![Action::Spin("ite/1".into(), 60.0)]);
         v.focus = Focus::Rig(Ctl::Flow);
         let acts = key(&mut v, Key::Space);
         assert!(!v.rig.airflow && saved_rig(&acts).is_some());
@@ -5263,39 +5215,110 @@ mod tests {
     }
 
     #[test]
-    fn find_is_off_when_paused_or_spinning_or_unlinked() {
+    fn find_is_a_switch() {
         let mut v = rig_view(linked());
         v.slot = Some(Slot::new(Side::Front, 0));
         let find = |v: &mut View| {
             let (x, y) = at_ctl(v, Ctl::Find);
             click(v, x, y)
         };
-        assert_eq!(find(&mut v), vec![Action::Spin("ite/1".into(), 3.0)]);
+        let on = vec![Action::Spin("ite/1".into(), 60.0)];
+        let off = vec![Action::StopCalibration];
+        let spinning = |left| {
+            let mut s = pc();
+            s.setup = Some(Setup::Spinning { fan: "ite/1".into(), left });
+            s
+        };
         v.idle = true;
         assert!(find(&mut v).is_empty());
         v.idle = false;
-        v.spinning = Some("ite/1".into());
-        assert!(find(&mut v).is_empty());
-        v.spinning = None;
-        assert_eq!(find(&mut v), vec![Action::Spin("ite/1".into(), 3.0)]);
+        assert_eq!(find(&mut v), on);
+        assert!(v.update(&spinning(59.0)).is_empty());
+        assert!(v.status_line().contains("runs at 100%"));
+        // It is asked for again long before its time is up, so it goes on for as long as the switch is on.
+        assert_eq!(v.update(&spinning(20.0)), on);
+        assert_eq!(find(&mut v), off);
+        assert!(v.update(&spinning(20.0)).is_empty(), "and no longer once it is off");
+        // Another fan, no fan, another tab, and a closed window end it.
+        for leave in [
+            (|v| {
+                let (x, y) = at_slot(v, Slot::new(Side::Rear, 0));
+                click(v, x, y)
+            }) as fn(&mut View) -> Vec<Action>,
+            |v| {
+                let (x, y) = at_ctl(v, Ctl::Close);
+                click(v, x, y)
+            },
+            |v| click(v, TAB_NAMES[0].2 + 5, TABS_Y + 8),
+            |v| v.stop_find(),
+        ] {
+            v.show_panel(Panel::Rig);
+            v.slot = Some(Slot::new(Side::Front, 0));
+            assert_eq!(find(&mut v), on);
+            assert_eq!(leave(&mut v), off);
+            assert!(v.finding.is_none());
+        }
+        v.show_panel(Panel::Rig);
+        v.slot = Some(Slot::new(Side::Front, 0));
+        find(&mut v);
+        v.update(&spinning(59.0));
+        // The app gave the fans back by itself: the switch goes off.
+        v.update(&pc());
+        assert!(v.finding.is_none());
     }
 
     #[test]
-    fn find_shows_its_spin_and_its_failure_once() {
+    fn find_shows_its_failure_once() {
         let mut v = rig_view(linked());
         v.slot = Some(Slot::new(Side::Front, 0));
         let (x, y) = at_ctl(&v, Ctl::Find);
         click(&mut v, x, y);
         let mut s = pc();
-        s.setup = Some(Setup::Spinning { fan: "ite/1".into(), left: 2.0 });
-        v.update(&s);
-        assert_eq!(v.status_line(), format!("{} speeds up for three seconds.", v.name_of("ite/1")));
-        let mut s = pc();
         s.setup = Some(Setup::Failed("No fan answered.".into()));
-        let acts = v.update(&s);
-        assert_eq!(acts, vec![Action::DismissCalibration]);
+        assert_eq!(v.update(&s), vec![Action::DismissCalibration]);
         assert_eq!(v.status_line(), "No fan answered.");
         assert!(v.update(&pc()).is_empty());
+    }
+
+    #[test]
+    fn clean_view_shows_only_the_pc() {
+        let mut v = rig_view(linked());
+        let free = v.places().into_iter().find(|p| !p.on).unwrap().slot;
+        let (x, y) = at_ctl(&v, Ctl::Clean);
+        let acts = click(&mut v, x, y);
+        assert!(saved_rig(&acts).is_some_and(|r| r.clean));
+        let controls: Vec<Ctl> = v.rig_controls().into_iter().map(|c| c.0).collect();
+        assert_eq!(controls, [Ctl::Stage, Ctl::Clean, Ctl::Flow]);
+        // No + to click.
+        let (x, y) = at_slot(&v, free);
+        click(&mut v, x, y);
+        assert!(!v.rig.slots.contains_key(&free));
+        // A fan still opens its popup.
+        let (x, y) = at_slot(&v, Slot::new(Side::Front, 0));
+        click(&mut v, x, y);
+        assert_eq!(v.slot, Some(Slot::new(Side::Front, 0)));
+        let (x, y) = at_ctl(&v, Ctl::Clean);
+        click(&mut v, x, y);
+        assert!(!v.rig.clean);
+    }
+
+    #[test]
+    fn fans_in_the_pc_turn_as_in_the_list() {
+        let mut r = linked();
+        r.set_count(Side::Cooler, 2);
+        let mut v = rig_view(r);
+        for _ in 0..200 {
+            v.spin(0.033);
+        }
+        let mut seen = 0;
+        for p in v.places().into_iter().filter(|p| p.on) {
+            match v.row_of_fan(&p.fan) {
+                Some(row) => assert_eq!(v.spin_of(&p.fan), v.spins[row.key()], "{:?}", p.slot),
+                None => assert_eq!(v.spin_of(&p.fan), (0.0, 0.0), "{:?}", p.slot),
+            }
+            seen += usize::from(v.spin_of(&p.fan).0 > 100.0);
+        }
+        assert!(seen >= 4, "{seen} turn");
     }
 
     #[test]

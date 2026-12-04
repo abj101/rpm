@@ -611,7 +611,7 @@ impl View {
     /// The setup's screen below the fan list, and its footer.
     pub(super) fn draw_setup(&self, c: &mut Canvas) {
         let Some(w) = &self.setup else { return };
-        c.fill(Rect::new(1, self.tabs_y(), WIDTH - 2, 1), Ink::Black);
+        c.fill(Rect::new(1, TABS_Y, WIDTH - 2, 1), Ink::Black);
         let f = self.focus;
         let btn = |ctl: SetupCtl| Button { focus: f == Focus::Wizard(ctl), ..Button::default() };
         let failed = w.failed.as_deref();

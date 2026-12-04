@@ -404,7 +404,8 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
                     u.shown = None;
                 }
                 // Closing during the setup ends it, and gives the fans back.
-                let more = st.borrow_mut().view.end_setup();
+                let mut more = st.borrow_mut().view.end_setup();
+                more.extend(st.borrow_mut().view.stop_find());
                 run_actions(hwnd, more);
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);

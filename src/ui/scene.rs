@@ -189,7 +189,7 @@ impl Scene {
             Case::Atx => 1.0,
         };
         self.scale = (area.h as f32 - 34.0) / 650.0 * k;
-        self.centre = (area.x as f32 + 166.0, area.y as f32 + area.h as f32 / 2.0 + 2.0);
+        self.centre = (area.x as f32 + area.w as f32 / 2.0 + 8.5, area.y as f32 + area.h as f32 / 2.0 + 2.0);
         let (ca, sa) = (self.yaw.cos(), self.yaw.sin());
         let (cb, sb) = (self.pitch.cos(), self.pitch.sin());
         self.m = [[ca, 0.0, sa], [sa * sb, cb, -ca * sb], [-sa * cb, sb, ca * cb]];
@@ -251,16 +251,6 @@ impl Scene {
             for (dst, &black) in c.px[at..at + sw].iter_mut().zip(row) {
                 *dst = black as u8;
             }
-        }
-        if rig.airflow {
-            // Says what it is, so that nobody reads it as a measurement.
-            c.draw_str(
-                self.stage.x + 8,
-                self.stage.y + 5,
-                "Airflow is a sketch, not a measurement",
-                Ink::Grey,
-                Some(self.stage),
-            );
         }
     }
 
@@ -338,14 +328,23 @@ impl Scene {
             }
         }
 
-        // Cooler: a base, and the fins in a box of the cooler's size. Clicking any of it selects the cooler.
+        // Cooler, from the board up: the socket, the flat CPU, the cold plate, four heat pipes, and the fins in a box of
+        // the cooler's size. The pipes end in the top fin. Clicking the fins selects the cooler.
         let [cool_lo, cool_hi] = parts.cooler;
         let (kx, ky) = ((cool_lo[0] + cool_hi[0]) / 2.0, (cool_lo[1] + cool_hi[1]) / 2.0);
-        self.cube([kx - 15.0, ky - 15.0, -w + 10.0], [kx + 15.0, ky + 15.0, cool_lo[2]], 0, false, white);
+        let mut z = board_hi[2];
+        for (half, thick, black) in [(36.0, 3.0, false), (27.0, 4.0, true), (22.0, 9.0, false)] {
+            self.cube([kx - half, ky - half, z], [kx + half, ky + half, z + thick], 0, false, |_, _, _, _, _| black);
+            z += thick;
+        }
+        for i in 0..4 {
+            let y = ky - 18.0 + 12.0 * i as f32;
+            self.cube([kx - 4.0, y - 3.0, z], [kx + 4.0, y + 3.0, cool_lo[2]], 0, false, white);
+        }
+        // Fins are flat plates, one above the other. From the side they are lines, from above one plate.
         self.cube(cool_lo, cool_hi, 1, false, |f, u, v, _, _| match f {
-            0 => stripe(v),
-            1 => stripe(u),
-            _ => false,
+            0 => (0..4).any(|i| (u - 0.5).hypot((v - 0.2 - 0.2 * i as f32) * 2.5) < 0.1),
+            _ => stripe(v),
         });
 
         if let Some([lo, hi]) = parts.card {
@@ -988,6 +987,9 @@ mod tests {
         shots.push(("behind", Pic::new(Rig::default()), 1.0, 0.3));
         let itx = Pic::new(rig(Case::Itx, 2, 2, 3));
         shots.push(("itx_many", itx, -0.62, 0.3));
+        shots.push(("cooler1", Pic::new(rig(Case::Atx, 0, 1, 2)), 1.2, 0.1));
+        shots.push(("cooler2", Pic::new(rig(Case::Atx, 1, 2, 2)), 1.2, 0.5));
+        shots.push(("cooler3", Pic::new(rig(Case::Atx, 0, 2, 2)), 0.5, 0.2));
         let mut one = Pic::new(Rig::default());
         one.lit[0] = true;
         one.arrows[0] = true;
