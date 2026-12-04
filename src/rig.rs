@@ -39,8 +39,8 @@ impl Case {
     pub fn dims(self) -> V3 {
         match self {
             Self::Itx => [335.0, 320.0, 200.0],
-            Self::Matx => [375.0, 435.0, 220.0],
-            Self::Atx => [385.0, 500.0, 225.0],
+            Self::Matx => [375.0, 430.0, 220.0],
+            Self::Atx => [385.0, 440.0, 225.0],
         }
     }
 
@@ -258,6 +258,11 @@ impl Rig {
         self.case.fits(side).min(if large && !side.is_group() { 2 } else { 3 })
     }
 
+    /// Whether a fan of 140 mm could be here: not at the rear, and not as one of three.
+    pub fn takes_large(&self, side: Side) -> bool {
+        side == Side::Cooler || (side != Side::Rear && self.count(side) < 3)
+    }
+
     /// Sets the size of a fan. Returns its slot, as it may have moved up when a third slot went away.
     pub fn set_size(&mut self, k: Slot, size: u16) -> Slot {
         if k.side == Side::Cooler {
@@ -276,6 +281,10 @@ impl Rig {
 
     /// Makes the fans of each side fit: three are 120 mm at most, and two next to a large one have no gap.
     fn settle(&mut self) {
+        // No room for more next to the ports.
+        if let Some(f) = self.slots.get_mut(&Slot::new(Side::Rear, 0)) {
+            f.size = f.size.min(120);
+        }
         for side in Side::WALLS {
             let [a, b, c] = [0, 1, 2].map(|i| Slot::new(side, i));
             if self.fits(side) == 3 || !self.slots.contains_key(&c) {
@@ -538,6 +547,9 @@ mod tests {
         r.slots.remove(&a);
         assert_eq!(r.set_size(b, 120), b);
         assert_eq!(r.fits(Side::Front), 3);
+        let rear = Slot::new(Side::Rear, 0);
+        r.set_size(rear, 140);
+        assert_eq!(r.slots[&rear].size, 120);
         r.check().unwrap();
     }
 

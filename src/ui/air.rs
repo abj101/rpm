@@ -5,8 +5,8 @@ use crate::rig::{Place, Rig, Side, V3};
 use std::f32::consts::TAU;
 
 /// Pieces of air at most, and at most this many per intake fan.
-const MAX_AIR: usize = 70;
-const PER_INTAKE: usize = 15;
+const MAX_AIR: usize = 36;
+const PER_INTAKE: usize = 9;
 /// Points of a trail at most, and the mm between them.
 const TRAIL: usize = 26;
 const STEP: f32 = 6.0;
@@ -22,6 +22,8 @@ const PUSH: f32 = 110.0;
 const SLOW: f32 = 70.0;
 /// How close to the walls the air starts to turn.
 const NEAR: f32 = 40.0;
+/// Middle of the grille below the card's ports, above the card's bottom (`Scene::still`).
+const GRILLE: f32 = 13.0;
 /// Seconds in which a trail runs out at its end.
 const FADE: f32 = 0.6;
 
@@ -60,7 +62,7 @@ impl Air {
             fans.iter().filter(|(f, q)| f.on && q.is_finite() && *q >= TURN).map(|(f, q)| (f, (*q).min(1.4))).collect();
         let intakes: Vec<&Place> = turning.iter().map(|t| t.0).filter(|f| is_intake(f)).collect();
         let want = (PER_INTAKE * intakes.len()).min(MAX_AIR);
-        if !intakes.is_empty() && self.puffs.len() < want && self.rand() < dt * 70.0 {
+        if !intakes.is_empty() && self.puffs.len() < want && self.rand() < dt * want as f32 / 3.0 {
             let n = intakes.len();
             let f = intakes[((self.rand() * n as f32) as usize).min(n - 1)];
             // The air starts 75 mm outside the fan, somewhere on a disc of 52 mm.
@@ -80,6 +82,7 @@ impl Air {
         let card = rig.parts().card;
         let h = rig.case.dims().map(|v| v / 2.0);
         let inner = h.map(|v| v - MARGIN);
+        let card_on = turning.iter().any(|(f, _)| f.slot.side == Side::Card);
         for i in 0..self.puffs.len() {
             let luck = self.rand();
             let a = &mut self.puffs[i];
@@ -90,8 +93,13 @@ impl Air {
                 let d = axpy(to, a.p, -1.0);
                 if len(d) < 18.0 {
                     a.path.pop();
+                    if a.leaving {
+                        // Still inside the card, where it is not seen: straight at the grille from here.
+                        (a.p[1], a.p[2]) = (to[1], to[2]);
+                        a.v = scale(a.go, PUSH);
+                    }
                     if a.path.is_empty() {
-                        a.life = a.age + if a.leaving { 0.2 + FADE } else { 5.0 };
+                        a.life = a.age + if a.leaving { 0.45 + FADE } else { 5.0 };
                     }
                 }
                 (scale(d, PUSH / len(d).max(1.0)), 9.0)
@@ -132,10 +140,11 @@ impl Air {
                 // It never creeps, or it would end before it got anywhere.
                 v = scale(v, (SLOW / len(v).max(1.0)).max(1.0));
                 if a.path.is_empty()
-                    && let Some(way) = card.and_then(|c| around_card(a.p, v, c, luck))
+                    && a.life - a.age > FADE
+                    && let Some(way) = card.and_then(|c| around_card(a.p, v, c, card_on, luck))
                 {
+                    a.life = a.age + if way.is_empty() { FADE } else { 20.0 };
                     a.path = way;
-                    a.life = a.age + 20.0;
                 }
                 // Along the walls, not into them.
                 for k in 0..3 {
@@ -200,7 +209,7 @@ fn is_wall(f: &Place) -> bool {
     !matches!(f.slot.side, Side::Cooler | Side::Card)
 }
 
-/// Where air may be outside the case: at each turning wall fan, and at the card's ports if its fans turn.
+/// Where air may be outside the case: at each turning wall fan, and at the card's grille if its fans turn.
 fn exits(rig: &Rig, turning: &[(&Place, f32)]) -> Vec<V3> {
     let mut v: Vec<V3> = turning.iter().filter(|(f, _)| is_wall(f)).map(|(f, _)| f.pos).collect();
     if let Some([lo, hi]) = rig.parts().card.filter(|_| turning.iter().any(|(f, _)| f.slot.side == Side::Card)) {
@@ -210,16 +219,16 @@ fn exits(rig: &Rig, turning: &[(&Place, f32)]) -> Vec<V3> {
 }
 
 /// The way of air that a fan of the card took in at `p`, the next point last, and whether it leaves the case. The card's
-/// far side is closed. So the air goes out at the back through the ports, mostly from the fans near them, or out of the
-/// long side or the front end, and up around the card.
+/// far side is closed. So most air goes out at the back through the grille, above all from the fans near it. The rest comes
+/// out of the long side or the front end, and goes up around the card.
 fn through_card(p: V3, [lo, hi]: [V3; 2], luck: f32) -> (Vec<V3>, bool) {
     let along = ((p[0] - lo[0]) / (hi[0] - lo[0])).clamp(0.0, 1.0);
     let y = lo[1] + 28.0;
     let (over, up) = (hi[1] + 45.0, [p[0], y, p[2]]);
-    if luck < 0.7 - 0.55 * along {
-        let z = p[2].clamp(lo[2] + 20.0, hi[2] - 20.0);
-        (vec![[lo[0] - 30.0, y, z], [lo[0] + 10.0, y, z], up], true)
-    } else if along > 0.6 && luck > 0.85 {
+    if luck < 1.0 - 0.25 * along {
+        let (y, z) = (lo[1] + GRILLE, p[2].clamp(lo[2] + 14.0, lo[2] + 98.0));
+        (vec![[lo[0] + 20.0, y, z], [p[0], y, z]], true)
+    } else if along > 0.6 && luck > 0.92 {
         (vec![[hi[0] + 5.0, over, p[2]], [hi[0] + 24.0, y + 10.0, p[2]], up], false)
     } else {
         (vec![[p[0] - 10.0, over, hi[2] + 5.0], [p[0], y + 10.0, hi[2] + 28.0], up], false)
@@ -227,9 +236,10 @@ fn through_card(p: V3, [lo, hi]: [V3; 2], luck: f32) -> (Vec<V3>, bool) {
 }
 
 /// The way around the card for air that would run into it, the next point last. From below it goes up past the long
-/// side, which is open to the side panel, or past the front end if that is near. From the front half of it passes the
-/// long side too, and the rest goes over or under the card.
-fn around_card(p: V3, v: V3, [lo, hi]: [V3; 2], luck: f32) -> Option<Vec<V3>> {
+/// side, which is open to the side panel, or past the front end if that is near, and a part only spreads and ends there:
+/// no points. From the front some of it passes the long side too, and the rest goes over or under the card. Fans of the
+/// card that turn (`on`) leave little for the sides.
+fn around_card(p: V3, v: V3, [lo, hi]: [V3; 2], on: bool, luck: f32) -> Option<Vec<V3>> {
     let within = |i: usize| p[i] > lo[i] - 5.0 && p[i] < hi[i] + 5.0;
     let (mid, over) = ((lo[1] + hi[1]) / 2.0, hi[1] + 40.0);
     // A bit to the rear, but not through the wall.
@@ -238,15 +248,17 @@ fn around_card(p: V3, v: V3, [lo, hi]: [V3; 2], luck: f32) -> Option<Vec<V3>> {
     let beside = hi[2] + 14.0 + 34.0 * luck;
     if v[1] > 0.0 && within(0) && within(2) && p[1] < lo[1] && p[1] > lo[1] - 32.0 {
         let y = lo[1] - 14.0;
-        Some(if hi[0] - p[0] < 60.0 && luck < 0.4 {
+        Some(if luck > if on { 0.05 } else { 0.4 } {
+            vec![]
+        } else if hi[0] - p[0] < 60.0 && luck < 0.2 {
             vec![[hi[0], over, p[2]], [hi[0] + 22.0, mid, p[2]], [hi[0] + 8.0, y, p[2]]]
         } else {
             vec![[back(25.0), over, hi[2] - 5.0], [back(8.0), mid, beside], [p[0], y, hi[2]]]
         })
     } else if v[0] < 0.0 && within(1) && within(2) && p[0] > hi[0] && p[0] < hi[0] + 32.0 {
         let x = hi[0];
-        Some(if luck < 0.5 {
-            let end = x - 120.0 - 160.0 * luck;
+        Some(if luck < if on { 0.05 } else { 0.2 } {
+            let end = x - 120.0 - 320.0 * luck;
             vec![[end - 30.0, over, hi[2] - 5.0], [end, mid, beside], [x - 20.0, p[1], beside], [x + 14.0, p[1], hi[2]]]
         } else {
             let y = if p[1] > mid { hi[1] + 22.0 } else { lo[1] - 22.0 };
@@ -465,7 +477,9 @@ mod tests {
                     for &q in air.lines().iter().flat_map(|l| l.0) {
                         let level = q[1] > lo[1] && q[1] < hi[1];
                         seen[0] |= in_box(q, [lo, hi], -1.0);
-                        seen[1] |= level && q[0] < lo[0] - 10.0 && q[2] < hi[2];
+                        let out = level && q[0] < lo[0] - 10.0 && q[2] < hi[2];
+                        assert!(!out || (q[1] - lo[1] - GRILLE).abs() < 5.0, "{q:?} is not at the grille");
+                        seen[1] |= out;
                         seen[2] |= level && q[2] > hi[2] && q[0] < hi[0];
                     }
                 });

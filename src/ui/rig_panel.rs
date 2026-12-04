@@ -553,8 +553,7 @@ impl View {
             (Ctl::Size, Some(p)) => {
                 let cur = self.size_of(&p);
                 let mut sizes = if p.slot.side == Side::Cooler { COOLER_SIZES.to_vec() } else { SIZES.to_vec() };
-                // Three large ones do not fit.
-                sizes.retain(|&s| s <= 120 || p.slot.side == Side::Cooler || self.rig.count(p.slot.side) < 3);
+                sizes.retain(|&s| s <= 120 || self.rig.takes_large(p.slot.side));
                 sizes.into_iter().map(|s| (format!("{s} mm"), Pick::Rig(RigPick::Size(p.slot, s)), s == cur)).collect()
             }
             (Ctl::Blows, Some(p)) => {
