@@ -182,12 +182,10 @@ impl Scene {
         // Scale from the height, as the mockup does, with its factor for the Mini-ITX case.
         let rig = look.rig;
         let dims = rig.case.dims();
-        let k = if dims[1] < 320.0 {
-            1.22
-        } else if dims[1] < 420.0 {
-            1.08
-        } else {
-            1.0
+        let k = match rig.case {
+            Case::Itx => 1.22,
+            Case::Matx => 1.08,
+            Case::Atx => 1.0,
         };
         self.scale = (area.h as f32 - 34.0) / 650.0 * k;
         self.centre = (area.x as f32 + 166.0, area.y as f32 + area.h as f32 / 2.0 + 2.0);
@@ -289,7 +287,7 @@ impl Scene {
         if look.plus {
             for p in look.places.iter().filter(|p| !p.on) {
                 self.free_slot(p, look.hover == Some(p.slot));
-                let at = self.screen(p.pos);
+                let at = self.on_screen(p.pos);
                 self.marks.push((p.slot, at));
             }
         }
@@ -346,11 +344,6 @@ impl Scene {
         self.marks.iter().filter(|m| d2(m.1) < 400).min_by_key(|m| d2(m.1)).map(|m| m.0)
     }
 
-    /// Where a point of the PC was in the last `draw`, in canvas pixels.
-    pub fn on_screen(&self, p: V3) -> (i32, i32) {
-        self.screen(p)
-    }
-
     fn pr(&self, p: V3) -> V3 {
         [
             self.centre.0 + self.scale * dot(self.m[0], p),
@@ -359,7 +352,8 @@ impl Scene {
         ]
     }
 
-    fn screen(&self, p: V3) -> (i32, i32) {
+    /// Where a point of the PC was in the last `draw`, in canvas pixels.
+    pub fn on_screen(&self, p: V3) -> (i32, i32) {
         let q = self.pr(p);
         (q[0].floor() as i32, q[1].floor() as i32)
     }
@@ -613,7 +607,7 @@ impl Scene {
             }
         }
         let head = t[t.len() - 1];
-        let (x, y) = self.screen(head);
+        let (x, y) = self.on_screen(head);
         // Not drawn where the head is behind the PC.
         if !self.stage.contains(x, y) || self.pr(head)[2] < self.depth[self.at(x, y)] {
             return;
