@@ -38,6 +38,11 @@ pub struct Scene {
     hits: Vec<Slot>,
     /// Free slots and the canvas pixel of their +.
     marks: Vec<(Slot, (i32, i32))>,
+    /// Everything that does not move: the buffers after `still`, and what they show. It is a third of the work.
+    kept: Option<(Rig, V3, V3, Rect)>,
+    kept_depth: Vec<f32>,
+    kept_id: Vec<u16>,
+    kept_ink: Vec<bool>,
 }
 
 /// How a line is drawn. It shows if it is at most `bias` mm behind what is there, so that lines on a face show.
@@ -148,6 +153,10 @@ impl Scene {
             ink: Vec::new(),
             hits: Vec::new(),
             marks: Vec::new(),
+            kept: None,
+            kept_depth: Vec::new(),
+            kept_id: Vec::new(),
+            kept_ink: Vec::new(),
         }
     }
 
@@ -169,14 +178,6 @@ impl Scene {
         let x1 = area.x.saturating_add(area.w).min(c.w);
         let y1 = area.y.saturating_add(area.h).min(c.h);
         self.stage = Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0));
-        let n = (self.stage.w * self.stage.h) as usize;
-        self.depth.clear();
-        self.depth.resize(n, f32::MIN);
-        self.id.clear();
-        self.id.resize(n, 0);
-        self.ink.clear();
-        self.ink.resize(n, false);
-        self.hits.clear();
         self.marks.clear();
 
         // Scale from the height, as the mockup does, with its factor for the Mini-ITX case.
@@ -192,10 +193,88 @@ impl Scene {
         let (ca, sa) = (self.yaw.cos(), self.yaw.sin());
         let (cb, sb) = (self.pitch.cos(), self.pitch.sin());
         self.m = [[ca, 0.0, sa], [sa * sb, cb, -ca * sb], [-sa * cb, sb, ca * cb]];
+        // The bodies of the cooler and the card are the first two, whether there is a card or not.
+        self.hits = vec![Slot::new(Side::Cooler, 0), Slot::new(Side::Card, 0)];
         if self.stage.w == 0 || self.stage.h == 0 {
             return;
         }
+        let key = (rig.clone(), self.m[0], self.m[1], area);
+        if self.kept.as_ref() == Some(&key) {
+            self.depth.copy_from_slice(&self.kept_depth);
+            self.id.copy_from_slice(&self.kept_id);
+            self.ink.copy_from_slice(&self.kept_ink);
+        } else {
+            self.still(rig);
+            self.kept = Some(key);
+            self.kept_depth.clone_from(&self.depth);
+            self.kept_id.clone_from(&self.id);
+            self.kept_ink.clone_from(&self.ink);
+        }
 
+        for (i, p) in look.places.iter().enumerate().filter(|(_, p)| p.on) {
+            let id = self.hit(p.slot);
+            let turn = look.turns.get(i).copied().unwrap_or(0.0);
+            let sel = look.lit.get(i).copied().unwrap_or(false);
+            self.fan(p.pos, p.dir, p.size, turn, id, sel);
+        }
+
+        if look.plus {
+            for p in look.places.iter().filter(|p| !p.on) {
+                self.free_slot(p, look.hover == Some(p.slot));
+                let at = self.on_screen(p.pos);
+                self.marks.push((p.slot, at));
+            }
+        }
+        let [l, h, w] = dims.map(|v| v / 2.0);
+        self.cube([-l, -h, -w], [l, h, w], 0, true, |_, _, _, _, _| false);
+
+        for trail in look.air {
+            self.trail(trail.0, trail.1);
+        }
+
+        // Arrows and the + go over everything, so they are drawn last. Each arrow is only shown for the fans it marks.
+        for (i, p) in look.places.iter().enumerate() {
+            if p.on && look.arrows.get(i) == Some(&true) {
+                self.arrow(p);
+            }
+        }
+        if look.plus {
+            for k in 0..self.marks.len() {
+                let (slot, at) = self.marks[k];
+                self.badge(at, look.hover == Some(slot));
+            }
+        }
+
+        let (w, sw) = (c.w as usize, self.stage.w as usize);
+        for (y, row) in self.ink.chunks(sw).enumerate() {
+            let at = (self.stage.y as usize + y) * w + self.stage.x as usize;
+            for (dst, &black) in c.px[at..at + sw].iter_mut().zip(row) {
+                *dst = black as u8;
+            }
+        }
+        if rig.airflow {
+            // Says what it is, so that nobody reads it as a measurement.
+            c.draw_str(
+                self.stage.x + 8,
+                self.stage.y + 5,
+                "Airflow is a sketch, not a measurement",
+                Ink::Grey,
+                Some(self.stage),
+            );
+        }
+    }
+
+    /// The PC without its fans and its edges.
+    fn still(&mut self, rig: &Rig) {
+        let n = (self.stage.w * self.stage.h) as usize;
+        self.depth.clear();
+        self.depth.resize(n, f32::MIN);
+        self.id.clear();
+        self.id.resize(n, 0);
+        self.ink.clear();
+        self.ink.resize(n, false);
+
+        let dims = rig.case.dims();
         let [l, h, w] = dims.map(|v| v / 2.0);
         let parts = rig.parts();
         let top = h - 14.0;
@@ -263,69 +342,16 @@ impl Scene {
         let [cool_lo, cool_hi] = parts.cooler;
         let (kx, ky) = ((cool_lo[0] + cool_hi[0]) / 2.0, (cool_lo[1] + cool_hi[1]) / 2.0);
         self.cube([kx - 15.0, ky - 15.0, -w + 10.0], [kx + 15.0, ky + 15.0, cool_lo[2]], 0, false, white);
-        let cpu = self.hit(Slot::new(Side::Cooler, 0));
-        self.cube(cool_lo, cool_hi, cpu, false, |f, u, v, _, _| match f {
+        self.cube(cool_lo, cool_hi, 1, false, |f, u, v, _, _| match f {
             0 => stripe(v),
             1 => stripe(u),
             _ => false,
         });
 
         if let Some([lo, hi]) = parts.card {
-            let gpu = self.hit(Slot::new(Side::Card, 0));
-            self.cube(lo, hi, gpu, false, |_, u, v, x, y| {
+            self.cube(lo, hi, 2, false, |_, u, v, x, y| {
                 u > 0.05 && u < 0.95 && v > 0.3 && v < 0.7 && lit(Ink::Grey, x, y)
             });
-        }
-
-        for (i, p) in look.places.iter().enumerate().filter(|(_, p)| p.on) {
-            let id = self.hit(p.slot);
-            let turn = look.turns.get(i).copied().unwrap_or(0.0);
-            let sel = look.lit.get(i).copied().unwrap_or(false);
-            self.fan(p.pos, p.dir, p.size, turn, id, sel);
-        }
-
-        if look.plus {
-            for p in look.places.iter().filter(|p| !p.on) {
-                self.free_slot(p, look.hover == Some(p.slot));
-                let at = self.on_screen(p.pos);
-                self.marks.push((p.slot, at));
-            }
-        }
-        self.cube([-l, -h, -w], [l, h, w], 0, true, white);
-
-        for trail in look.air {
-            self.trail(trail.0, trail.1);
-        }
-
-        // Arrows and the + go over everything, so they are drawn last. Each arrow is only shown for the fans it marks.
-        for (i, p) in look.places.iter().enumerate() {
-            if p.on && look.arrows.get(i) == Some(&true) {
-                self.arrow(p);
-            }
-        }
-        if look.plus {
-            for k in 0..self.marks.len() {
-                let (slot, at) = self.marks[k];
-                self.badge(at, look.hover == Some(slot));
-            }
-        }
-
-        let (w, sw) = (c.w as usize, self.stage.w as usize);
-        for (y, row) in self.ink.chunks(sw).enumerate() {
-            let at = (self.stage.y as usize + y) * w + self.stage.x as usize;
-            for (dst, &black) in c.px[at..at + sw].iter_mut().zip(row) {
-                *dst = black as u8;
-            }
-        }
-        if rig.airflow {
-            // Says what it is, so that nobody reads it as a measurement.
-            c.draw_str(
-                self.stage.x + 8,
-                self.stage.y + 5,
-                "Airflow is a sketch, not a measurement",
-                Ink::Grey,
-                Some(self.stage),
-            );
         }
     }
 
@@ -898,6 +924,26 @@ mod tests {
                 let (x, y) = s.on_screen(outside);
                 assert_eq!(s.pick(x, y), Some(p.slot), "yaw {yaw}");
             }
+        }
+    }
+
+    /// The part that is kept between draws must not show after something changed.
+    #[test]
+    fn a_used_scene_draws_like_a_new_one() {
+        let area = Rect::new(1, 144, 510, 300);
+        let mut used = Scene::new();
+        let pics =
+            [(Case::Atx, 2, 0.0), (Case::Atx, 2, 0.0), (Case::Atx, 0, 0.0), (Case::Itx, 1, 0.0), (Case::Itx, 1, 0.4)];
+        for (case, card, yaw) in pics {
+            let pic = Pic::new(rig(case, 1, 1, card));
+            let mut new = Scene::new();
+            used.turn(yaw, 0.0);
+            let (y, p) = used.angles();
+            new.turn(y - new.angles().0, p - new.angles().1);
+            let (mut a, mut b) = (Canvas::new(512, 472), Canvas::new(512, 472));
+            draw(&mut used, &mut a, area, &pic);
+            draw(&mut new, &mut b, area, &pic);
+            assert!(a.px == b.px && used.id == new.id, "{case:?} {card} {yaw}");
         }
     }
 

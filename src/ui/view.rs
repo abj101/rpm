@@ -4205,6 +4205,28 @@ mod tests {
         assert_eq!(click(&mut v, SET_OK.x + 5, SET_OK.y + 5), []);
     }
 
+    /// One picture of the animation, by tab. `cargo test --release frame_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measures"]
+    fn frame_time() {
+        let mut v = rig_view(linked());
+        for panel in [Panel::Curve, Panel::Rig] {
+            v.panel = panel;
+            let mut best = [std::time::Duration::MAX; 2];
+            for i in 0..1500 {
+                let t = std::time::Instant::now();
+                v.spin(0.033);
+                let a = t.elapsed();
+                std::hint::black_box(v.draw());
+                let b = t.elapsed() - a;
+                if i > 300 {
+                    best = [best[0].min(a), best[1].min(b)];
+                }
+            }
+            println!("{panel:?}: move {:?}, draw {:?}, {} pieces of air", best[0], best[1], v.air.lines().len());
+        }
+    }
+
     #[test]
     fn pictures_for_review() {
         let mut v = calibrated();
