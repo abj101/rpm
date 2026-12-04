@@ -78,7 +78,7 @@ impl Side {
             Self::Rear => "Rear",
             Self::Bottom => "Bottom",
             Self::Cooler => "CPU cooler",
-            Self::Card => "Graphics card",
+            Self::Card => "GPU",
         }
     }
 
@@ -366,6 +366,30 @@ impl Rig {
         }
     }
 
+    /// What the fans on this plug are called: their places. `None` if it has none. No two plugs get the same name.
+    pub fn name_of(&self, fan: &str) -> Option<String> {
+        let mut names = Vec::new();
+        let plugs = &self.cooler.plugs[..usize::from(self.cooler.fans.min(2))];
+        if let Some(i) = plugs.iter().position(|p| p == fan) {
+            let shared = plugs.iter().all(|p| p == fan);
+            names.push(if shared { "CPU cooler".into() } else { format!("CPU cooler {}", i + 1) });
+        }
+        for side in Side::WALLS {
+            let on: Vec<Slot> =
+                self.slots.iter().filter(|(k, f)| k.side == side && f.fan == fan).map(|s| *s.0).collect();
+            match on.as_slice() {
+                [] => {}
+                [k] => names.push(k.name()),
+                // "Front 1-3", or "Front 1+3" with another one in between.
+                [a, .., b] => {
+                    let to = if usize::from(b.i - a.i) + 1 == on.len() { '-' } else { '+' };
+                    names.push(format!("{}{to}{}", a.name(), b.i + 1));
+                }
+            }
+        }
+        (!fan.is_empty() && !names.is_empty()).then(|| names.join(", "))
+    }
+
     /// No slot is tied to a plug any more.
     pub fn unlink_all(&mut self) {
         self.cooler.plugs = Default::default();
@@ -480,6 +504,30 @@ impl Rig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fans_are_named_after_their_places() {
+        let mut r = Rig::default();
+        r.set_count(Side::Front, 3);
+        r.set_count(Side::Cooler, 2);
+        assert_eq!((r.name_of("a"), r.name_of("")), (None, None));
+        let front = |i| Slot::new(Side::Front, i);
+        r.link(front(0), "a");
+        assert_eq!(r.name_of("a").unwrap(), "Front 1");
+        r.link(front(2), "a");
+        assert_eq!(r.name_of("a").unwrap(), "Front 1+3");
+        r.link(front(1), "a");
+        assert_eq!(r.name_of("a").unwrap(), "Front 1-3");
+        r.link(Slot::new(Side::Rear, 0), "a");
+        assert_eq!(r.name_of("a").unwrap(), "Front 1-3, Rear");
+        r.link(Slot::new(Side::Cooler, 0), "b");
+        assert_eq!(r.name_of("b").unwrap(), "CPU cooler");
+        r.link(Slot::new(Side::Cooler, 1), "c");
+        assert_eq!((r.name_of("b").unwrap(), r.name_of("c").unwrap()), ("CPU cooler 1".into(), "CPU cooler 2".into()));
+        // Its second plug does not count once it has one fan.
+        r.set_count(Side::Cooler, 1);
+        assert_eq!(r.name_of("c"), None);
+    }
 
     #[test]
     fn everything_is_inside_every_case() {

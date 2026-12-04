@@ -32,7 +32,6 @@ pub(super) enum Ctl {
     /// The PC itself: arrow keys turn it.
     Stage,
     Close,
-    Name,
     /// The number of fans of a cooler or the card.
     Count,
     /// A plug: the cooler's first or second, or the one of a case fan.
@@ -138,9 +137,9 @@ impl View {
         if p.slot.side == Side::Cooler { self.rig.cooler.plugs[usize::from(plug)].clone() } else { p.fan.clone() }
     }
 
-    fn plug_name(&self, p: &Place, plug: u8) -> String {
-        let id = self.plug_id(p, plug);
-        self.row_of_fan(&id).map_or("None".into(), |r| self.name_of(r.key()))
+    /// What the board calls the plug: the fans are named after their places, so this is its only other name.
+    pub(super) fn plug_name(&self, id: &str) -> String {
+        self.hw_names.get(id).cloned().unwrap_or_else(|| self.name_of(id))
     }
 
     fn size_of(&self, p: &Place) -> u16 {
@@ -178,17 +177,17 @@ impl View {
         self.slot_row().is_some() && !self.idle && !self.busy()
     }
 
-    /// Rows of the popup of a slot, under its title. The name comes first.
+    /// Rows of the popup of a slot, under its title.
     fn popup_rows(&self, p: &Place) -> Vec<Ctl> {
         match p.slot.side {
-            Side::Card => vec![Ctl::Name, Ctl::Count],
+            Side::Card => vec![Ctl::Count],
             Side::Cooler => {
-                let mut rows = vec![Ctl::Name, Ctl::Count];
+                let mut rows = vec![Ctl::Count];
                 rows.extend((0..self.rig.cooler.fans).map(Ctl::Plug));
                 rows.extend([Ctl::Size, Ctl::Blows]);
                 rows
             }
-            _ => vec![Ctl::Name, Ctl::Plug(0), Ctl::Size, Ctl::Blows],
+            _ => vec![Ctl::Plug(0), Ctl::Size, Ctl::Blows],
         }
     }
 
@@ -281,7 +280,6 @@ impl View {
         self.rig = rig;
         self.air.clear();
         self.slot = None;
-        self.name_edit = None;
         self.hover = None;
     }
 
@@ -310,7 +308,6 @@ impl View {
             }
         }
         self.slot = slot.map(group);
-        self.name_edit = None;
     }
 
     /// A press in My Rig that is not on a control of the window: a control of My Rig, a turn, or the buttons.
@@ -408,12 +405,6 @@ impl View {
                 self.choose_in_rig(None, None);
                 vec![]
             }
-            Ctl::Name => {
-                if let Some(row) = self.slot_row() {
-                    self.name_edit = Some(self.name_of(row.key()));
-                }
-                vec![]
-            }
             Ctl::Find => self.find(),
             Ctl::Limits => self.limits(),
             Ctl::Remove => self.remove_slot(),
@@ -496,30 +487,22 @@ impl View {
         self.store_rig()
     }
 
-    /// Writes the name of the selected fan, for all its ids. Unsaved curve edits stay unsaved.
-    pub(super) fn commit_name(&mut self) -> Vec<Action> {
-        let Some(text) = self.name_edit.take() else { return vec![] };
-        let name = text.trim().to_string();
-        let Some(row) = self.slot_row() else { return vec![] };
-        if name.is_empty() || name == self.name_of(row.key()) {
+    /// Writes the names that the fans have from their places into the settings, where the alerts and the report read
+    /// them. Unsaved curve edits stay unsaved. Not while something runs: new settings would end it.
+    pub(super) fn sync_names(&mut self) -> Vec<Action> {
+        if self.setup.is_some() || self.finding.is_some() || self.busy() {
             return vec![];
         }
-        for f in self.cfg.fans.iter_mut().filter(|f| row.ids.contains(&f.id)) {
-            f.name = name.clone();
+        let names: BTreeMap<String, String> =
+            self.cfg.fans.iter().map(|f| (f.id.clone(), self.name_of(&f.id))).collect();
+        let mut changed = false;
+        for f in self.cfg.fans.iter_mut().chain(&mut self.stored.fans) {
+            if let Some(n) = names.get(&f.id).filter(|n| **n != f.name) {
+                f.name.clone_from(n);
+                changed = true;
+            }
         }
-        for f in self.stored.fans.iter_mut().filter(|f| row.ids.contains(&f.id)) {
-            f.name = name.clone();
-        }
-        vec![self.apply(), Action::Save(Box::new(self.stored.clone()))]
-    }
-
-    /// A typed character of the name. The field has the same length limit as the dialogs.
-    pub(super) fn type_name(&mut self, c: char) {
-        if let Some(s) = &mut self.name_edit
-            && s.chars().count() < MAX_TEXT
-        {
-            s.push(c);
-        }
+        if changed { vec![self.apply(), Action::Save(Box::new(self.stored.clone()))] } else { vec![] }
     }
 
     /// Opens the menu of a dropdown or of a popup row, under the control.
@@ -544,7 +527,7 @@ impl View {
                     .filter(|r| !r.card())
                     .map(|r| {
                         let on = r.key() == cur;
-                        (self.name_of(r.key()), Pick::Rig(RigPick::Link(slot, r.key().into())), on)
+                        (self.plug_name(r.key()), Pick::Rig(RigPick::Link(slot, r.key().into())), on)
                     })
                     .collect();
                 items.push(("None".into(), Pick::Rig(RigPick::Link(slot, String::new())), cur.is_empty()));
@@ -694,7 +677,6 @@ impl View {
         for (i, ctl) in rows.iter().enumerate() {
             let y = w.y + 26 + ROW_STEP * i as i32;
             let label = match ctl {
-                Ctl::Name => "Name",
                 Ctl::Count => "Fans",
                 Ctl::Plug(_) if p.slot.side == Side::Cooler && self.rig.cooler.fans > 1 => {
                     if *ctl == Ctl::Plug(0) {
@@ -710,13 +692,12 @@ impl View {
             c.text_in(Rect::new(w.x + 8, y, 54, 20), label, Align::Left);
             let r = Rect::new(w.x + 62, y, 110, 21);
             match *ctl {
-                Ctl::Name => match (&self.name_edit, &row) {
-                    (Some(text), _) => c.field(r, text, Some(text.chars().count())),
-                    (None, Some(row)) => c.field(r, &self.name_of(row.key()), None),
-                    (None, None) => c.text_in(r, "not linked", Align::Left),
-                },
                 Ctl::Count => c.popup(r, &count_text(self.rig.count(p.slot.side)), focus(*ctl)),
-                Ctl::Plug(i) => c.popup(r, &self.plug_name(p, i), focus(*ctl)),
+                Ctl::Plug(i) => {
+                    let id = self.plug_id(p, i);
+                    let name = if id.is_empty() { "None".into() } else { self.plug_name(&id) };
+                    c.popup(r, &name, focus(*ctl));
+                }
                 Ctl::Size => c.popup(r, &format!("{} mm", self.size_of(p)), focus(*ctl)),
                 _ => {
                     let text = match (p.slot.side == Side::Cooler, self.blows_on(p)) {
@@ -727,9 +708,6 @@ impl View {
                     };
                     c.popup(r, text, focus(*ctl));
                 }
-            }
-            if focus(*ctl) && *ctl == Ctl::Name {
-                c.dotted(r.inset(-2), Ink::Black);
             }
         }
         let y = w.y + 26 + ROW_STEP * rows.len() as i32;

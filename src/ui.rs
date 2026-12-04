@@ -683,6 +683,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             LRESULT(0)
         }
+        // Windows gives the arrows of the edges only to windows with a frame of its own.
+        WM_SETCURSOR if (HTLEFT..=HTBOTTOMRIGHT).contains(&(lp.0 as u32 & 0xffff)) => {
+            let arrows = match lp.0 as u32 & 0xffff {
+                HTLEFT | HTRIGHT => IDC_SIZEWE,
+                HTTOP | HTBOTTOM => IDC_SIZENS,
+                HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
+                _ => IDC_SIZENESW,
+            };
+            unsafe { SetCursor(LoadCursorW(None, arrows).ok()) };
+            LRESULT(1)
+        }
         WM_NCHITTEST => {
             let mut r = RECT::default();
             let _ = unsafe { GetWindowRect(hwnd, &mut r) };

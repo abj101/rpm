@@ -193,13 +193,12 @@ const PLOT_PAD: i32 = 8;
 /// Footer: a line, then the status on the left and the version on the right.
 const STATUS: Rect = Rect::new(10, 452, 440, 16);
 /// Rows of the Edit fan window. Limits has only the last four.
-const FAN_FIELDS: [(Focus, &str, &str); 6] = [
-    (Focus::Name, "Name", ""),
-    (Focus::Role, "Role", ""),
-    (Focus::Min, "Min", "Slowest it may turn"),
-    (Focus::Max, "Max", "Fastest, unless the PC is hot"),
-    (Focus::Start, "Start", "Enough to start turning"),
-    (Focus::Stop, "Stop", "Below this it stands still"),
+const FAN_FIELDS: [(Focus, &str); 5] = [
+    (Focus::Role, "Role"),
+    (Focus::Min, "Slowest"),
+    (Focus::Max, "Fastest"),
+    (Focus::Start, "Starts at"),
+    (Focus::Stop, "Stops below"),
 ];
 const PROFILE_DLG: Rect = Rect::new(40, 24, 432, 352);
 /// Taller than before: the first-start steps are reached from here.
@@ -402,7 +401,6 @@ enum Dialog {
         /// Only the four numbers, for My Rig, where name and role are beside it.
         limits: bool,
         ids: Vec<String>,
-        name: String,
         role: Role,
         min: String,
         max: String,
@@ -562,8 +560,6 @@ pub struct View {
     slot: Option<Slot>,
     /// The free slot under the pointer.
     hover: Option<Slot>,
-    /// The name being typed, while the name field of a fan is open.
-    name_edit: Option<String>,
     /// Find it is on for this fan. `spin_seen`: its spin has begun.
     finding: Option<String>,
     spin_seen: bool,
@@ -571,7 +567,7 @@ pub struct View {
     listed: bool,
     /// The setup, while it is on. Its drafts live in it until its end.
     setup: Option<setup::Wizard>,
-    /// What the hardware calls each fan, by id: a name the user has not changed is replaced by a place's name.
+    /// What the board calls each plug, by id. A fan without a place has this name too.
     hw_names: BTreeMap<String, String>,
 }
 
@@ -614,7 +610,6 @@ impl View {
             air: Air::default(),
             slot: None,
             hover: None,
-            name_edit: None,
             finding: None,
             spin_seen: false,
             listed: false,
@@ -716,6 +711,7 @@ impl View {
         let mut acts = self.cal_update(seen);
         acts.extend(self.setup_update(&s.setup));
         acts.extend(self.find_update(&s.setup));
+        acts.extend(self.sync_names());
         self.compare_profiles();
         acts
     }
@@ -767,7 +763,7 @@ impl View {
         if self.cal_active() {
             return self.cal_input(i);
         }
-        self.main_input(i)
+        self.main_dispatch(i)
     }
 
     /// The whole window, always `WIDTH` x `HEIGHT`.
@@ -912,11 +908,12 @@ impl View {
         self.cfg.profiles[self.active()].fans.get(id).cloned().unwrap_or(Drive::Firmware)
     }
 
+    /// The one name of a fan: its place in My Rig.
     fn name_of(&self, id: &str) -> String {
-        if let Some(n) = self.setup.as_ref().and_then(|w| w.named.get(id)) {
-            return n.name.clone();
-        }
-        self.cfg.fans.iter().find(|f| f.id == id).map_or(id.to_string(), |f| f.name.clone())
+        // The card is "GPU" there too.
+        let plug = || self.hw_names.get(id).cloned();
+        let old = || self.cfg.fans.iter().find(|f| f.id == id).map_or(id.to_string(), |f| f.name.clone());
+        self.rig.name_of(id).or_else(plug).unwrap_or_else(old)
     }
 
     fn role_of(&self, id: &str) -> Role {
@@ -1097,41 +1094,6 @@ impl View {
     }
 
     // ----- main window input ---------------------------------------------------------------
-
-    fn main_input(&mut self, i: Input) -> Vec<Action> {
-        if self.name_edit.is_some() {
-            // While a name is typed, keys go to it. Any other press leaves the field, and that stores the name.
-            match i {
-                Input::Char(c) if !c.is_control() => {
-                    self.type_name(c);
-                    return vec![];
-                }
-                Input::Key(Key::Space) => {
-                    self.type_name(' ');
-                    return vec![];
-                }
-                Input::Key(Key::Backspace) => {
-                    if let Some(s) = &mut self.name_edit {
-                        s.pop();
-                    }
-                    return vec![];
-                }
-                Input::Key(Key::Escape) => {
-                    self.name_edit = None;
-                    return vec![];
-                }
-                Input::Key(Key::Enter) => return self.commit_name(),
-                // The release of the click that opened the field is not a leave.
-                Input::Move(..) | Input::Up(..) => {}
-                _ => {
-                    let mut acts = self.commit_name();
-                    acts.extend(self.main_dispatch(i));
-                    return acts;
-                }
-            }
-        }
-        self.main_dispatch(i)
-    }
 
     fn main_dispatch(&mut self, i: Input) -> Vec<Action> {
         match i {
@@ -1823,7 +1785,6 @@ impl View {
         self.dialog = Some(Dialog::Fan {
             limits,
             ids: row.ids.clone(),
-            name: c.name,
             role: c.role,
             min: c.min.to_string(),
             max: c.max.to_string(),
@@ -1831,7 +1792,7 @@ impl View {
             stop: c.stop.to_string(),
             msg: String::new(),
         });
-        self.focus = if limits { Focus::Min } else { Focus::Name };
+        self.focus = if limits { Focus::Min } else { Focus::Role };
         vec![]
     }
 
@@ -2007,8 +1968,7 @@ impl View {
 
     fn text_mut(&mut self, f: Focus) -> Option<&mut String> {
         match self.dialog.as_mut()? {
-            Dialog::Fan { name, min, max, start, stop, .. } => match f {
-                Focus::Name => Some(name),
+            Dialog::Fan { min, max, start, stop, .. } => match f {
                 Focus::Min => Some(min),
                 Focus::Max => Some(max),
                 Focus::Start => Some(start),
@@ -2046,27 +2006,19 @@ impl View {
                 }
                 acts
             }
-            Dialog::Fan { ids, name, role, min, max, start, stop, .. } => {
-                match fan_form(&name, &min, &max, &start, &stop) {
+            Dialog::Fan { ids, role, min, max, start, stop, .. } => {
+                match fan_form(&min, &max, &start, &stop) {
                     Err(e) => self.set_message_in_dialog(e),
                     Ok([min, max, start, stop]) => {
                         for id in &ids {
+                            let name = self.name_of(id);
                             let f = match self.cfg.fans.iter().position(|f| f.id == *id) {
                                 Some(i) => &mut self.cfg.fans[i],
                                 None => {
-                                    self.cfg.fans.push(FanCfg {
-                                        id: id.clone(),
-                                        name: String::new(),
-                                        role,
-                                        min,
-                                        max,
-                                        start,
-                                        stop,
-                                    });
+                                    self.cfg.fans.push(FanCfg { id: id.clone(), name, role, min, max, start, stop });
                                     self.cfg.fans.last_mut().unwrap()
                                 }
                             };
-                            f.name = name.trim().to_string();
                             f.role = role;
                             (f.min, f.max, f.start, f.stop) = (min, max, start, stop);
                         }
@@ -2795,26 +2747,22 @@ impl View {
         let label = |c: &mut Canvas, y: i32, s: &str| c.text_in(Rect::new(60, y, 104, 22), s, Align::Left);
         let caret = |on: bool, s: &str| on.then(|| s.chars().count());
         match d {
-            Dialog::Fan { limits, name, role, min, max, start, stop, msg, .. } => {
+            Dialog::Fan { limits, role, min, max, start, stop, msg, .. } => {
                 let controls = dialog_controls(d);
-                for (&(focus, text, hint), (_, rc)) in fan_fields(*limits).iter().zip(&controls) {
-                    c.text_in(Rect::new(r.x + 16, rc.y, 54, 22), text, Align::Left);
+                for (&(focus, text), (_, rc)) in fan_fields(*limits).iter().zip(&controls) {
+                    c.text_in(Rect::new(r.x + 16, rc.y, 90, 22), text, Align::Left);
                     let value = match focus {
                         Focus::Role => {
                             c.popup(*rc, role_name(*role), f == focus);
                             continue;
                         }
-                        Focus::Name => name,
                         Focus::Min => min,
                         Focus::Max => max,
                         Focus::Start => start,
                         _ => stop,
                     };
                     c.field(*rc, value, caret(f == focus, value));
-                    if focus != Focus::Name {
-                        c.text(rc.x + rc.w + 5, rc.y + 3, "%");
-                        c.text(rc.x + rc.w + 26, rc.y + 3, hint);
-                    }
+                    c.text(rc.x + rc.w + 5, rc.y + 3, "%");
                 }
                 c.text_in(Rect::new(r.x + 16, r.y + r.h - 62, r.w - 32, 16), msg, Align::Left);
                 for (focus, rc) in controls {
@@ -3265,15 +3213,15 @@ fn dialog_rect(d: &Dialog) -> Rect {
     match d {
         Dialog::Fan { limits, .. } => {
             let h = 102 + 28 * fan_fields(*limits).len() as i32;
-            Rect::new(76, (HEIGHT - h) / 2, 360, h)
+            Rect::new(126, (HEIGHT - h) / 2, 260, h)
         }
         Dialog::Profile { .. } => PROFILE_DLG,
         Dialog::Settings { .. } => SETTINGS_DLG,
     }
 }
 
-fn fan_fields(limits: bool) -> &'static [(Focus, &'static str, &'static str)] {
-    &FAN_FIELDS[if limits { 2 } else { 0 }..]
+fn fan_fields(limits: bool) -> &'static [(Focus, &'static str)] {
+    &FAN_FIELDS[if limits { 1 } else { 0 }..]
 }
 
 /// Focusable controls of the open dialog, with their rects.
@@ -3282,16 +3230,12 @@ fn dialog_controls(d: &Dialog) -> Vec<(Focus, Rect)> {
         Dialog::Fan { limits, .. } => {
             let r = dialog_rect(d);
             let fields = fan_fields(*limits).iter().enumerate().map(|(i, f)| {
-                let w = match f.0 {
-                    Focus::Name => 240,
-                    Focus::Role => 150,
-                    _ => 56,
-                };
-                (f.0, Rect::new(r.x + 72, r.y + 34 + 28 * i as i32, w, 22))
+                let w = if f.0 == Focus::Role { 136 } else { 56 };
+                (f.0, Rect::new(r.x + 108, r.y + 34 + 28 * i as i32, w, 22))
             });
             let y = r.y + r.h - 38;
             fields
-                .chain([(Focus::Ok, Rect::new(r.x + 264, y, 80, 24)), (Focus::Cancel, Rect::new(r.x + 172, y, 80, 24))])
+                .chain([(Focus::Ok, Rect::new(r.x + 164, y, 80, 24)), (Focus::Cancel, Rect::new(r.x + 72, y, 80, 24))])
                 .collect()
         }
         Dialog::Profile { .. } => vec![
@@ -3327,16 +3271,13 @@ fn num(s: &str, lo: f32, hi: f32, what: &str, unit: &str) -> Result<f32, String>
 }
 
 /// Checks the four numbers of a fan with the rules of `Config::load`. Returns min, max, start, stop.
-fn fan_form(name: &str, min: &str, max: &str, start: &str, stop: &str) -> Result<[f32; 4], String> {
-    if name.trim().is_empty() {
-        return Err("Name must not be empty.".into());
-    }
-    let min_v = num(min, 0.0, 100.0, "Min", "%")?;
-    let max_v = num(max, 0.0, 100.0, "Max", "%")?;
+fn fan_form(min: &str, max: &str, start: &str, stop: &str) -> Result<[f32; 4], String> {
+    let min_v = num(min, 0.0, 100.0, "Slowest", "%")?;
+    let max_v = num(max, 0.0, 100.0, "Fastest", "%")?;
     if min_v > max_v {
-        return Err("Min must not be above Max.".into());
+        return Err("Slowest is above Fastest.".into());
     }
-    Ok([min_v, max_v, num(start, 0.0, 100.0, "Start", "%")?, num(stop, 0.0, 100.0, "Stop", "%")?])
+    Ok([min_v, max_v, num(start, 0.0, 100.0, "Starts at", "%")?, num(stop, 0.0, 100.0, "Stops below", "%")?])
 }
 
 /// Checks a profile with the rules of `Config::load`. `others` are the names of the other profiles.
@@ -3524,7 +3465,7 @@ mod tests {
         cfg.check()
     }
 
-    fn config_of(actions: &[Action]) -> Option<Config> {
+    pub(super) fn config_of(actions: &[Action]) -> Option<Config> {
         actions.iter().rev().find_map(|a| match a {
             Action::Apply(c) | Action::Save(c) => Some((**c).clone()),
             _ => None,
@@ -3823,20 +3764,18 @@ mod tests {
         v.focus = Focus::Ok;
         assert!(key(&mut v, Key::Enter).is_empty());
         assert!(v.dialog.is_some());
-        // Valid: rename and OK.
-        v.focus = Focus::Name;
-        *v.text_mut(Focus::Name).unwrap() = "Top".into();
+        // Valid.
         *v.text_mut(Focus::Min).unwrap() = "10".into();
         *v.text_mut(Focus::Max).unwrap() = "100".into();
         v.focus = Focus::Ok;
         let acts = key(&mut v, Key::Enter);
         assert!(v.dialog.is_none());
-        assert_eq!(config_of(&acts).unwrap().fans.iter().find(|f| f.id == "ite/1").unwrap().name, "Top");
+        assert_eq!(config_of(&acts).unwrap().fans.iter().find(|f| f.id == "ite/1").unwrap().min, 10.0);
         // Cancel changes nothing.
         let before = v.cfg.clone();
         v.focus = Focus::Info;
         key(&mut v, Key::Enter);
-        v.text_mut(Focus::Name).unwrap().push('X');
+        v.text_mut(Focus::Min).unwrap().push('1');
         key(&mut v, Key::Escape);
         assert!(v.dialog.is_none());
         assert_eq!(v.cfg, before);
@@ -4762,7 +4701,14 @@ mod tests {
         assert!(level_end < temps_start, "level ends at {level_end}, temperatures start at {temps_start}");
         const { assert!(TEMPS.x + TEMPS.w <= COG.x - 2) };
         // The columns of the fan list, as in `draw_list`.
-        for (text, w) in [("System Fan 4", 96), ("8888 rpm", 76), ("BIOS", 38), ("100%", 38)] {
+        for (text, w) in [
+            ("System Fan 4", 96),
+            ("CPU cooler 2", 96),
+            ("Bottom 1-3", 96),
+            ("8888 rpm", 76),
+            ("BIOS", 38),
+            ("100%", 38),
+        ] {
             assert!(text_width(text) <= w, "{text} needs {}", text_width(text));
         }
     }
@@ -4882,6 +4828,8 @@ mod tests {
     fn rig_view(r: Rig) -> View {
         let mut v = view();
         v.set_rig(r);
+        // It stores the names that the fans have from it.
+        v.update(&pc());
         v.show_panel(Panel::Rig);
         v
     }
@@ -5067,34 +5015,22 @@ mod tests {
     }
 
     #[test]
-    fn a_rename_keeps_an_unsaved_curve_edit_unsaved_and_stores_the_name() {
-        let mut v = rig_view(linked());
+    fn a_fan_has_one_name_and_the_settings_get_it() {
+        let mut v = rig_view(Rig::default());
+        v.set_rig(linked());
         v.set_drive(&["ite/0".to_string()], Drive::Manual(60.0));
-        assert!(v.dirty());
-        let (x, y) = at_slot(&v, Slot::new(Side::Front, 0));
-        click(&mut v, x, y);
-        let (x, y) = at_ctl(&v, Ctl::Name);
-        click(&mut v, x, y);
-        for _ in 0..12 {
-            key(&mut v, Key::Backspace);
-        }
-        for c in "Hall".chars() {
-            v.input(Input::Char(c));
-        }
-        let acts = key(&mut v, Key::Enter);
-        let c = config_of(&acts).expect("a save");
         let name = |c: &Config| c.fans.iter().find(|f| f.id == "ite/1").unwrap().name.clone();
-        assert_eq!(name(&v.cfg), "Hall");
-        assert_eq!(name(&c), "Hall");
+        assert_eq!(v.name_of("ite/1"), "Front 1-2");
+        let c = config_of(&v.update(&pc())).expect("a save");
+        assert_eq!((name(&v.cfg), name(&c)), ("Front 1-2".into(), "Front 1-2".into()));
         assert_eq!(c.profiles, v.stored.profiles, "the curve edit is not saved");
         assert!(v.dirty(), "the curve edit is still unsaved");
-        // Escape gives the name back, and an empty name is not stored.
-        let (x, y) = at_ctl(&v, Ctl::Name);
-        click(&mut v, x, y);
-        key(&mut v, Key::Backspace);
-        key(&mut v, Key::Escape);
-        assert_eq!(name(&v.cfg), "Hall");
-        assert!(v.name_edit.is_none());
+        assert_eq!(v.update(&pc()), [], "once");
+        // Without a place it has the name of its plug.
+        v.rig.unlink_all();
+        assert_eq!(v.name_of("ite/1"), v.hw_names["ite/1"]);
+        assert!(config_of(&v.update(&pc())).is_some());
+        assert_eq!(v.name_of("nvml0/0"), "GPU");
     }
 
     #[test]
