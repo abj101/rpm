@@ -1,4 +1,4 @@
-//! One-bit drawing in the System 6 style (docs/PLAN.md section 8). Pure code: no window, no GDI.
+//! One-bit drawing in the System 6 style. Pure code: no window, no GDI.
 #![allow(dead_code)] // until the main window uses it
 
 use super::font::{self, HEIGHT};
@@ -662,7 +662,7 @@ mod tests {
         let mut c = Canvas::new(1100, 640);
         c.fill(Rect::new(0, 0, 1100, 640), Ink::White);
 
-        // Mock main window, PLAN section 8, at (8, 8).
+        // Mock main window, at (8, 8).
         let (ox, oy) = (8, 8);
         let win = Rect::new(ox, oy, 512, 400);
         c.title_bar(Rect::new(ox, oy, 512, 22), "rpm", true);

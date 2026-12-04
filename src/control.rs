@@ -1,4 +1,4 @@
-//! The 1 Hz control loop and every safety limit (docs/PLAN.md sections 5.8 and 7).
+//! The 1 Hz control loop and every safety limit.
 #![allow(dead_code)] // until the app uses it
 
 use crate::{

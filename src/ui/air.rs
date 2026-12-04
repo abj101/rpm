@@ -1,5 +1,5 @@
-//! The airflow sketch of the My Rig tab (docs/MY-RIG.md). Not physics: the speeds are guesses, and nothing here reaches
-//! the model or the curves. Ported from the approved mockup, `docs/mockups/my-rig.html`.
+//! The airflow sketch of the My Rig tab. Not physics: the speeds are guesses, and nothing here reaches
+//! the model or the curves.
 
 use crate::rig::{Place, Rig, Side, V3};
 use std::f32::consts::TAU;
@@ -301,7 +301,7 @@ fn wind(p: V3, fans: &[(&Place, f32)], card: Option<[V3; 2]>) -> V3 {
             v = axpy(v, r, -q * 150.0 * (radius / l).powi(2).min(1.0) / l);
         }
     }
-    // Where the fans do little, the air still drifts up and back a bit, as in the mockup.
+    // Where the fans do little, the air still drifts up and back a bit.
     if len(v) < 14.0 {
         v[0] -= 6.0;
         v[1] += 10.0;

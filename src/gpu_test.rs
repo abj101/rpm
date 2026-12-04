@@ -1,4 +1,4 @@
-//! Spike S3 (docs/PLAN.md section 9): can NVML set each GPU fan and hand it back to the card, and
+//! Spike S3: can NVML set each GPU fan and hand it back to the card, and
 //! what happens when the program is killed? Never goes below 40%.
 //! Delete this file once T9 has its own hardware checks.
 

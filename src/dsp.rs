@@ -1,4 +1,4 @@
-//! From samples to noise figures (docs/PLAN.md section 5.3). Pure functions, no I/O. Input is 48 kHz mono.
+//! From samples to noise figures. Pure functions, no I/O. Input is 48 kHz mono.
 #![allow(dead_code)] // until calibration uses it
 
 use realfft::RealFftPlanner;

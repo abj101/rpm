@@ -1,4 +1,4 @@
-//! Steady heat for the cooling runs (docs/PLAN.md section 5.4). It must never outlive its supervisor.
+//! Steady heat for the cooling runs. It must never outlive its supervisor.
 #![allow(dead_code)] // until calibration uses it
 
 use crate::hw::Res;

@@ -1,4 +1,4 @@
-//! Fan maps, noise law and cooling model, and how to fit them (docs/PLAN.md sections 5.3 and 5.5).
+//! Fan maps, noise law and cooling model, and how to fit them.
 
 use crate::config::Role;
 use serde::{Deserialize, Serialize};
@@ -227,7 +227,7 @@ impl Thermal {
     }
 
     /// Regularised least squares on the logarithms of the parameters. `sigma` is the expected error of a settled
-    /// temperature in °C. Priors are those of docs/research/calibration_sim.py. Returns the RMS error too.
+    /// temperature in °C. Returns the RMS error too.
     pub fn fit(runs: &[Run], roles: &[Role], sigma: f32) -> Result<(Self, f32), String> {
         if runs.is_empty() {
             return Err("no cooling runs".into());
@@ -310,7 +310,7 @@ impl Thermal {
         Ok((th, rms as f32))
     }
 
-    /// Like `fit`, but from everything that happened, so nothing needs to settle (docs/AUDIT.md F1). Each part is one
+    /// Like `fit`, but from everything that happened, so nothing needs to settle. Each part is one
     /// stretch without gaps. The coolers and the case air follow `eq55` with their own delays: heat capacities in J/K, and
     /// seconds for the air. `room` is a sensor that reads the room. Without it, the test's constant heat cannot tell a
     /// warm room from a chip with a high resistance. Returns the RMS error of the CPU and of the GPU too.

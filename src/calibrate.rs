@@ -1,4 +1,4 @@
-//! One-click calibration: what to do in which order (docs/PLAN.md section 5.4).
+//! One-click calibration: what to do in which order.
 
 use crate::{
     audio::Capture,
@@ -1287,7 +1287,7 @@ fn heat_of(runs: &[Run], idle: [f32; 2], limit: [f32; 2]) -> optimize::Heat {
 
 /// Where the temperatures of the check are heading, from the check alone. Fitting it together with the cooling runs does
 /// not work, as they outvote it, and neither does one exponential: both were up to 2 °C off in real recordings, this
-/// 0.5 °C (docs/CALIBRATION-V2.md).
+/// 0.5 °C.
 fn heading(line: &[Sample], run: &Run, roles: &[Role]) -> Result<[f32; 2], String> {
     // The load and its readings need a moment to start.
     let line: Vec<Sample> = line.iter().filter(|s| s.t >= 3.0).cloned().collect();

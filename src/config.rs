@@ -52,7 +52,7 @@ pub struct Profile {
     pub name: String,
     pub cpu_ceiling: f32,
     pub gpu_ceiling: f32,
-    /// How fast the temperature budget rises with load, PLAN.md section 5.7.
+    /// How fast the temperature budget rises with load.
     pub gamma: f32,
     pub stop_case: bool,
     pub stop_gpu: bool,

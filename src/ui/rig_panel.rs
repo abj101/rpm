@@ -1,6 +1,6 @@
 //! My Rig: what the PC, the popup of a selected slot and the dropdowns do, and how they are drawn. The state is
-//! `View`'s (`rig`, `slot`, `sel`). The layout follows docs/mockups/my-rig.html. Only a picture: nothing here reaches
-//! the model or the curves (docs/MY-RIG.md).
+//! `View`'s (`rig`, `slot`, `sel`). Only a picture: nothing here reaches
+//! the model or the curves.
 
 use super::*;
 use crate::rig::{COOLER_SIZES, Case, Place, SIZES, Side, Slot};

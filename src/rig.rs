@@ -1,4 +1,4 @@
-//! What the user's PC looks like, for the My Rig tab (docs/MY-RIG.md). Only a picture: nothing here reaches the model
+//! What the user's PC looks like, for the My Rig tab. Only a picture: nothing here reaches the model
 //! or the curves. Kept in its own file, because older versions refuse a config with fields they do not know.
 
 use serde::{Deserialize, Serialize};

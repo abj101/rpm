@@ -1,4 +1,4 @@
-//! Second process that gives the fans back when the app dies or hangs (docs/PLAN.md section 7).
+//! Second process that gives the fans back when the app dies or hangs.
 //!
 //! The app holds one end of a pipe. It names each fan before taking it and sends an empty line every
 //! second. A closed pipe means the app is gone; silence means it hangs. A normal quit takes the same

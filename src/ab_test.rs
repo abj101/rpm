@@ -1,4 +1,4 @@
-//! Old calibration against new (docs/CALIBRATION-V2.md), to see whether the gains are real. Delete when that is settled.
+//! Old calibration against new, to see whether the gains are real. Delete when that is settled.
 //! `--ab-make <baseline> <dir>` fits the new model to the recording that made the old curves, solves the same profiles
 //! with the same solver, and writes `<dir>/old`, `<dir>/new` and `<dir>/forecast.txt`. It touches no hardware.
 //! `--ab <dir> [profile]` runs both sets of curves on the real fans under the same full load: old, new, new, old.

@@ -1,4 +1,4 @@
-//! Spike S2 (docs/PLAN.md section 9): can we set and restore one case fan, and what happens when
+//! Spike S2: can we set and restore one case fan, and what happens when
 //! the program is killed or the PC sleeps? Only ever writes to the front fan of the dev PC.
 //! Delete this file once T9 has its own hardware checks.
 

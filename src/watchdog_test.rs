@@ -1,4 +1,4 @@
-//! Hardware check of the watchdog (docs/PLAN.md section 7, invariants 1 and 2). A victim process takes
+//! Hardware check of the watchdog. A victim process takes
 //! the front fan and both GPU fans, then dies in four different ways. This process only watches, and
 //! gives the fans back itself if the watchdog failed.
 

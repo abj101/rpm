@@ -1,4 +1,4 @@
-//! From the calibrated model to quiet fan curves (docs/PLAN.md section 5.7). Pure computation.
+//! From the calibrated model to quiet fan curves. Pure computation.
 #![allow(dead_code)] // until calibration uses it
 
 use crate::{
@@ -730,7 +730,7 @@ mod tests {
         Config::default().profiles.swap_remove(i)
     }
 
-    /// A simulated PC like docs/research/calibration_sim.py: a CPU fan, case fans and a GPU fan.
+    /// A simulated PC: a CPU fan, case fans and a GPU fan.
     fn random_model(rng: &mut Rng, fans: usize) -> Model {
         let mut list = Vec::new();
         for i in 0..fans {

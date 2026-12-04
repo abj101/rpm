@@ -1,4 +1,4 @@
-//! T14 (docs/PLAN.md): the real calibration without the window, for a first run that logs everything.
+//! T14: the real calibration without the window, for a first run that logs everything.
 //! Run as administrator. A file called `stop` in the folder stops it. After a good run it waits for a file
 //! called `use` or `discard`; `use` saves the result just like the button. Then rpm starts as usual.
 //! Delete this file once calibration has proved itself on real PCs.

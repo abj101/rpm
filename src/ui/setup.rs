@@ -1,4 +1,4 @@
-//! Set up rpm: the first start, and Settings > Calibrate (docs/MY-RIG.md). Four steps: ask, find the fans, show the PC,
+//! Set up rpm: the first start, and Settings > Calibrate. Four steps: ask, find the fans, show the PC,
 //! then say which fan is which. The rig is a draft until the end, where they are stored at once.
 //! Cancel puts back what was there. The fans get their names and roles from their places. Only the view's state and its drawing live here; `ui.rs` runs the actions.
 

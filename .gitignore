@@ -1,1 +1,12 @@
 /target
+
+# Plans and notes, kept on this PC
+/docs/
+
+# Claude and other AI tools
+.claude/
+.codegraph/
+.mcp.json
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md

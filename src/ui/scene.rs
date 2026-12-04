@@ -1,6 +1,6 @@
-//! The PC of My Rig in 3D, in one bit like the rest of the window. Ported from docs/mockups/my-rig.html, which the user
-//! approved. Orthographic, with a depth and an id buffer, so that a click finds the fan in front. Only a picture:
-//! nothing here reaches the model or the curves (docs/MY-RIG.md).
+//! The PC of My Rig in 3D, in one bit like the rest of the window.
+//! Orthographic, with a depth and an id buffer, so that a click finds the fan in front. Only a picture:
+//! nothing here reaches the model or the curves.
 
 use super::draw::{Canvas, Ink, Rect, lit};
 use crate::rig::{HALF, Place, Rig, Side, Slot, V3};
@@ -160,7 +160,7 @@ impl Scene {
         }
     }
 
-    /// Turns the view by a drag, within the limits of docs/MY-RIG.md: 69 degrees to each side, 54 up and down.
+    /// Turns the view by a drag, within limits: 69 degrees to each side, 54 up and down.
     pub fn turn(&mut self, yaw: f32, pitch: f32) {
         self.yaw = (self.yaw + yaw).clamp(-1.2, 1.2);
         self.pitch = (self.pitch + pitch).clamp(-0.95, 0.95);

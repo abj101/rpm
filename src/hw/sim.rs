@@ -33,7 +33,7 @@ const SENSORS: [(&str, &str); 8] = [
     ("ite/temp5", "SoC VRM"),
 ];
 
-/// One fan. `curve` is `[duty, rpm]` from PLAN section 2 at 20/50/100 %, extended down to the stop point.
+/// One fan. `curve` is `[duty, rpm]` as measured on the dev PC at 20/50/100 %, extended down to the stop point.
 struct Spec {
     id: &'static str,
     name: &'static str,
@@ -180,7 +180,7 @@ impl Rng {
     }
 }
 
-/// Hidden parameters of PLAN 5.5, drawn around the priors of docs/research/calibration_sim.py.
+/// Hidden parameters of the cooling model, drawn around its priors.
 #[derive(Clone, Debug)]
 struct Truth {
     room: f32,
@@ -245,7 +245,7 @@ pub struct Sim {
 }
 
 impl Sim {
-    /// The dev PC of PLAN.md section 2, idle, at thermal equilibrium. `seed` varies the hidden truth a little.
+    /// The dev PC, idle, at thermal equilibrium. `seed` varies the hidden truth a little.
     pub fn new(seed: u64) -> Self {
         let mut rng = Rng(seed);
         let t = Truth::draw(&mut rng);
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn rpm_follows_the_table() {
-        // PLAN section 2 at 20, 50 and 100 %.
+        // As measured on the dev PC at 20, 50 and 100 %.
         let table = [
             ("nvml0/0", [1000.0, 1657.0, 3291.0]),
             ("nvml0/1", [1000.0, 1657.0, 3291.0]),
