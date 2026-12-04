@@ -11,6 +11,8 @@ const YAW_MAX: f32 = 1.2;
 const PITCH_MAX: f32 = 0.95;
 /// Arrow keys turn by this much.
 const KEY_TURN: f32 = 0.1;
+/// Find it spins a fan for this many seconds.
+const FIND_S: f32 = 3.0;
 /// A press that moves further than this many pixels turns the PC. Otherwise it is a click.
 const CLICK_PX: i32 = 3;
 /// A fan at this many rpm pushes air at full strength (`Air::step`).
@@ -80,7 +82,7 @@ fn count_text(n: u8) -> String {
 
 impl View {
     /// The PC's part of the window.
-    fn rig_stage(&self) -> Rect {
+    pub(super) fn rig_stage(&self) -> Rect {
         let s = self.stage();
         Rect::new(s.x, s.y, STAGE_W, s.h)
     }
@@ -148,12 +150,17 @@ impl View {
     }
 
     /// A free slot of a wall: a + is drawn there, and a click puts a fan in.
-    fn is_free(&self, k: Slot) -> bool {
+    pub(super) fn is_free(&self, k: Slot) -> bool {
         !k.side.is_group() && !self.rig.slots.contains_key(&k)
     }
 
     fn is_linked(&self, id: &str) -> bool {
         self.places().iter().any(|p| p.fan == id)
+    }
+
+    /// The changes of My Rig are stored at once, except during the setup: its drafts are stored at its end.
+    fn store_rig(&self) -> Vec<Action> {
+        if self.setup.is_some() { vec![] } else { vec![Action::SaveRig(Box::new(self.rig.clone()))] }
     }
 
     /// Enter on Find it, and Find it itself: possible for a linked fan that is not paused, not calibrating and not
@@ -202,7 +209,7 @@ impl View {
     }
 
     /// The dropdowns, shown when no slot is selected: case, the four walls, cooler, card.
-    fn dropdown_controls(&self) -> Vec<(Ctl, Rect)> {
+    pub(super) fn dropdown_controls(&self) -> Vec<(Ctl, Rect)> {
         let stage = self.rig_stage();
         let y = stage.y + ((stage.h - 188) / 2).max(4);
         [
@@ -230,9 +237,13 @@ impl View {
         let mut v = vec![(Ctl::Stage, self.rig_stage())];
         match self.slot_place() {
             Some(p) => v.extend(self.popup_controls(&p)),
-            None => v.extend(self.dropdown_controls()),
+            None if self.dropdowns_on() => v.extend(self.dropdown_controls()),
+            None => {}
         }
-        v.push((Ctl::Flow, self.flow_rect()));
+        // The setup has no airflow switch.
+        if self.setup.is_none() {
+            v.push((Ctl::Flow, self.flow_rect()));
+        }
         v
     }
 
@@ -264,10 +275,13 @@ impl View {
     }
 
     pub(super) fn rig_status(&self) -> String {
+        let linked = self.places().iter().any(|p| p.on && !p.fan.is_empty() && p.slot.side != Side::Card);
         if self.slot_place().is_some() {
             "Pick where its air goes. Changes here are kept at once.".into()
         } else if self.sel_row().is_some_and(|r| self.slot_of_row(r.key()).is_none()) {
             "Not placed yet. Click a + where this fan is.".into()
+        } else if !linked {
+            "Fans are not placed yet. Settings > Calibrate does it, or click a +.".into()
         } else {
             "Drag to turn. Click a fan to edit it, or a + to add one.".into()
         }
@@ -348,7 +362,7 @@ impl View {
         let spare = self.sel_row().filter(|r| !r.card() && !self.is_linked(r.key())).map(|r| r.key().to_string());
         self.rig.add(k, spare.as_deref().unwrap_or(""));
         self.choose_in_rig(spare, Some(k));
-        vec![Action::SaveRig(Box::new(self.rig.clone()))]
+        self.store_rig()
     }
 
     /// The free slot under the pointer shows its +, lit.
@@ -393,7 +407,7 @@ impl View {
             Ctl::Flow => {
                 self.rig.airflow = !self.rig.airflow;
                 self.air.clear();
-                vec![Action::SaveRig(Box::new(self.rig.clone()))]
+                self.store_rig()
             }
             _ => {
                 self.open_rig_menu(ctl);
@@ -406,7 +420,7 @@ impl View {
         let Some(row) = self.slot_row().filter(|_| self.find_on()) else { return vec![] };
         self.finding = true;
         self.spin_seen = false;
-        vec![Action::Find(row.key().into())]
+        vec![Action::Spin(row.key().into(), FIND_S)]
     }
 
     fn limits(&mut self) -> Vec<Action> {
@@ -422,7 +436,7 @@ impl View {
         }
         self.rig.slots.remove(&p.slot);
         self.choose_in_rig(None, None);
-        vec![Action::SaveRig(Box::new(self.rig.clone()))]
+        self.store_rig()
     }
 
     /// Writes the name of the selected fan, for all its ids. Unsaved curve edits stay unsaved.
@@ -533,12 +547,16 @@ impl View {
                 self.air.clear();
             }
         }
-        vec![Action::SaveRig(Box::new(self.rig.clone()))]
+        self.store_rig()
     }
 
     /// The whole of My Rig: the PC, then the popup or the dropdowns, then the airflow switch.
     /// Lit: the selected slot's group, and every slot with the selected row's fan (a splitter).
     pub(super) fn lit(&self, places: &[Place]) -> Vec<bool> {
+        // The setup lights the places of the fan it asks about.
+        if let Some(id) = self.asked() {
+            return places.iter().map(|p| p.on && p.fan == id).collect();
+        }
         let sel = self.sel.as_deref();
         places
             .iter()
@@ -561,9 +579,17 @@ impl View {
             })
             .collect();
         let turns: Vec<f32> = places.iter().map(|p| self.spin_of(&p.fan).1).collect();
-        let air = if self.rig.airflow { self.air.lines() } else { Vec::new() };
+        let air = if self.rig.airflow && self.setup.is_none() { self.air.lines() } else { Vec::new() };
+        // The setup has no airflow: the scene's caption about it goes with the lines.
+        let no_flow;
+        let rig = if self.setup.is_some() {
+            no_flow = Rig { airflow: false, ..self.rig.clone() };
+            &no_flow
+        } else {
+            &self.rig
+        };
         let look = Look {
-            rig: &self.rig,
+            rig,
             places: &places,
             turns: &turns,
             lit: &lit,
@@ -577,7 +603,7 @@ impl View {
             c.dotted(stage.inset(2), Ink::Black);
         }
         match self.slot_place() {
-            Some(p) => {
+            Some(p) if self.setup.is_none() => {
                 // The line from the part to the popup, and a dot on the part.
                 let w = self.popup_rect(&p);
                 let (ax, ay) = self.pc.borrow().on_screen(p.pos);
@@ -594,10 +620,13 @@ impl View {
                 }
                 self.draw_popup(c, &p);
             }
-            None => self.draw_dropdowns(c),
+            None if self.dropdowns_on() => self.draw_dropdowns(c),
+            _ => {}
         }
-        let flow = self.flow_rect();
-        c.check(flow, "Show airflow", self.rig.airflow, self.focus == Focus::Rig(Ctl::Flow));
+        if self.setup.is_none() {
+            let flow = self.flow_rect();
+            c.check(flow, "Show airflow", self.rig.airflow, self.focus == Focus::Rig(Ctl::Flow));
+        }
     }
 
     fn draw_popup(&self, c: &mut Canvas, p: &Place) {

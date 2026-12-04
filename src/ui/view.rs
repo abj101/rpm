@@ -28,6 +28,12 @@ use std::{
 mod rig_panel;
 use rig_panel::{Ctl, RigPick};
 
+/// Setup: the first start and Settings > Calibrate. See setup.rs.
+#[path = "setup.rs"]
+mod setup;
+use setup::SetupCtl;
+pub use setup::first_start;
+
 /// Window content in unscaled pixels.
 pub const WIDTH: i32 = 512;
 pub const HEIGHT: i32 = 472;
@@ -83,16 +89,17 @@ pub enum Action {
     DismissCalibration,
     /// The user wants the settings: answer with `View::open_settings`.
     Settings,
-    /// Settings > Calibrate: the first-start steps. The settings were closed without storing them.
-    Setup,
     /// Start with Windows like this from now on.
     Startup(Startup),
     /// Close the window. rpm goes on in the tray, unless `View::quits`.
     Close,
     /// Drag the window by its title bar from here on.
     MoveWindow,
-    /// Spin this fan for three seconds (Find it). The result comes as `Setup`.
-    Find(String),
+    /// Spin this fan at full speed for this many seconds after the last change (Find it, and the setup).
+    /// The result comes as `Setup`.
+    Spin(String, f32),
+    /// Check every fan (the setup's first step). The result comes as `Setup`.
+    CheckFans,
     /// Store the rig, at once. Not part of Save and Revert.
     SaveRig(Box<Rig>),
 }
@@ -263,6 +270,8 @@ enum Focus {
     Panel(Panel),
     /// A control of My Rig.
     Rig(Ctl),
+    /// A control of the setup.
+    Wizard(SetupCtl),
     TurnOn,
     /// Index into `SCENES`.
     Scene(usize),
@@ -363,6 +372,8 @@ enum Pick {
     /// Index into the usable microphones, `None` for "No microphone".
     Mic(Option<usize>),
     Rig(RigPick),
+    /// A place of the setup's "Where" popup.
+    Where(Slot),
 }
 
 #[derive(Clone, Debug)]
@@ -549,6 +560,10 @@ pub struct View {
     spin_seen: bool,
     /// The list has selected a row once. Until then, the first row is selected.
     listed: bool,
+    /// The setup, while it is on. Its drafts live in it until its end.
+    setup: Option<setup::Wizard>,
+    /// What the hardware calls each fan, by id: a name the user has not changed is replaced by a place's name.
+    hw_names: BTreeMap<String, String>,
 }
 
 impl View {
@@ -596,6 +611,8 @@ impl View {
             finding: false,
             spin_seen: false,
             listed: false,
+            setup: None,
+            hw_names: BTreeMap::new(),
         }
     }
 
@@ -653,6 +670,7 @@ impl View {
         self.guard = false;
         let snap = &s.status.snapshot;
         for f in &snap.fans {
+            self.hw_names.insert(f.id.clone(), guess(f).name);
             if !self.cfg.fans.iter().any(|c| c.id == f.id) {
                 let c = guess(f);
                 self.cfg.fans.push(c.clone());
@@ -667,7 +685,8 @@ impl View {
         self.rows = build_rows(&snap.fans);
         let keep = self.sel.as_ref().is_some_and(|k| self.rows.iter().any(|r| r.key() == k));
         // No selection is kept when the user made it: My Rig clears it for a slot without a fan.
-        if !keep && (self.sel.is_some() || !self.listed) {
+        // During the setup the list has no selection.
+        if self.setup.is_none() && !keep && (self.sel.is_some() || !self.listed) {
             self.sel = None;
             if let Some(k) = self.rows.first().map(|r| r.key().to_string()) {
                 self.select(k);
@@ -703,6 +722,7 @@ impl View {
             Some(c) => Some(c.clone()),
         };
         let mut acts = self.cal_update(seen);
+        acts.extend(self.setup_update(&s.setup));
         if let Some(e) = failed {
             // The spin failed: its reason once, then the window forgets it.
             self.finding = false;
@@ -745,6 +765,9 @@ impl View {
                 Input::Double(x, y) => Input::Down(x, y),
                 i => i,
             });
+        }
+        if self.setup.is_some() {
+            return self.setup_input(i);
         }
         if self.cal_active() {
             return self.cal_input(i);
@@ -805,9 +828,9 @@ impl View {
         self.model.as_ref()
     }
 
-    /// Calibration is on screen. The tray menu must not interfere.
+    /// Calibration is on screen. The tray menu must not interfere. The setup does not count: its Pause still works.
     pub fn busy(&self) -> bool {
-        self.cal_active()
+        !matches!(self.cal, Cal::Off)
     }
 
     pub fn idle(&self) -> bool {
@@ -829,7 +852,7 @@ impl View {
         !self.cfg.still_fans
     }
 
-    /// Answer to `Action::Settings`.
+    /// Answer to `Action::Settings`. Its Calibrate button starts the setup.
     pub fn open_settings(&mut self, start: Startup) {
         self.dialog = Some(Dialog::Settings {
             start,
@@ -845,7 +868,7 @@ impl View {
 
     /// The fan list is short on My Rig. A calibration panel always has the long list.
     fn short(&self) -> bool {
-        self.panel == Panel::Rig && !self.cal_active()
+        self.setup.is_some() || (self.panel == Panel::Rig && !self.cal_active())
     }
 
     fn list_frame(&self) -> Rect {
@@ -890,13 +913,17 @@ impl View {
 
     /// The content under the tab row, down to the footer. Its rect for My Rig, and the same for the other tabs.
     fn stage(&self) -> Rect {
-        let y = self.tab_line() + 1;
+        // The setup has no tabs: its content starts right under the line of the short list.
+        let y = if self.setup.is_some() { self.tabs_y() + 1 } else { self.tab_line() + 1 };
         Rect::new(1, y, WIDTH - 2, CONTENT_END - y)
     }
 
     /// Every control of the main window in its current state, in Tab order: top row, list, tabs, then the
     /// content. Drawing and clicks use the same rects. The tests check that none overlaps another.
     fn controls(&self) -> Vec<(Focus, Rect)> {
+        if self.setup.is_some() {
+            return self.setup_controls();
+        }
         let mut v = vec![
             (Focus::Profile, PROFILE),
             (Focus::Optimize, OPTIMIZE),
@@ -941,6 +968,9 @@ impl View {
     }
 
     fn name_of(&self, id: &str) -> String {
+        if let Some(n) = self.setup.as_ref().and_then(|w| w.named.get(id)) {
+            return n.name.clone();
+        }
         self.cfg.fans.iter().find(|f| f.id == id).map_or(id.to_string(), |f| f.name.clone())
     }
 
@@ -1422,6 +1452,8 @@ impl View {
             Some(Drag::Turn { at, moved, .. }) => {
                 if moved {
                     vec![]
+                } else if self.setup.is_some() {
+                    self.setup_click(at)
                 } else {
                     self.rig_click(at)
                 }
@@ -1759,6 +1791,7 @@ impl View {
             }
             Pick::Mode(c) => self.set_mode(c),
             Pick::Rig(p) => self.rig_pick(p),
+            Pick::Where(k) => self.link_at(k),
             Pick::Delay(s) => {
                 if let Some(Dialog::Settings { start, .. }) = &mut self.dialog {
                     start.delay = s;
@@ -2030,11 +2063,12 @@ impl View {
         }
     }
 
-    /// Settings > Calibrate: the dialog closes without storing its changes. The steps start in `ui.rs`.
+    /// Settings > Calibrate: the dialog closes without storing its changes, and the setup starts.
     fn open_setup(&mut self) -> Vec<Action> {
         self.dialog = None;
         self.focus = Focus::Settings;
-        vec![Action::Setup]
+        self.begin_setup(false);
+        vec![]
     }
 
     fn text_mut(&mut self, f: Focus) -> Option<&mut String> {
@@ -2160,7 +2194,7 @@ impl View {
     // ----- calibration ---------------------------------------------------------------------
 
     fn cal_active(&self) -> bool {
-        !matches!(self.cal, Cal::Off)
+        !matches!(self.cal, Cal::Off) || self.setup.is_some()
     }
 
     /// Changes the panel by itself (`Shared` or the start timeout) or by a press. Focus goes to the default
@@ -2451,6 +2485,9 @@ impl View {
             c.dotted(COG.inset(2), Ink::Black);
         }
         self.draw_list(c);
+        if self.setup.is_some() {
+            return self.draw_setup(c);
+        }
         if self.cal_active() {
             c.fill(Rect::new(1, 232, WIDTH - 2, 1), Ink::Black);
             // The panel's buttons are where the footer would be, so the footer is left out.
@@ -3455,7 +3492,7 @@ mod tests {
     use crate::{control::Status, hw::Snapshot};
 
     /// Writes an uncompressed 24-bit BMP, pixels doubled by `scale`. Same as the kit's sheet test.
-    fn write_bmp(path: &str, c: &Canvas, scale: usize) {
+    pub(super) fn write_bmp(path: &str, c: &Canvas, scale: usize) {
         let (w, h) = (c.w as usize * scale, c.h as usize * scale);
         let row = (w * 3 + 3) & !3;
         let size = 54 + row * h;
@@ -3489,7 +3526,7 @@ mod tests {
     }
 
     /// A PC with the fans of the dev machine: CPU fan, two case fans, a hidden channel, and two GPU fans.
-    fn pc() -> Shared {
+    pub(super) fn pc() -> Shared {
         let fans = vec![
             fan("ite/0", "CPU Fan", Some(850.0), Mode::Software, Some(50.0)),
             fan("ite/1", "Front", Some(616.0), Mode::Software, Some(30.0)),
@@ -3512,7 +3549,7 @@ mod tests {
     }
 
     /// A view with `pc` read once and the defaults stored.
-    fn view() -> View {
+    pub(super) fn view() -> View {
         let mut cfg = Config::default();
         cfg.profiles[1].fans.insert("ite/0".into(), Drive::Curve { cpu: CPU_CURVE.to_vec(), gpu: vec![] });
         let mut v = View::new(cfg, None);
@@ -3529,13 +3566,13 @@ mod tests {
         v.select(k);
     }
 
-    fn click(v: &mut View, x: i32, y: i32) -> Vec<Action> {
+    pub(super) fn click(v: &mut View, x: i32, y: i32) -> Vec<Action> {
         let mut out = v.input(Input::Down(x, y));
         out.extend(v.input(Input::Up(x, y)));
         out
     }
 
-    fn key(v: &mut View, k: Key) -> Vec<Action> {
+    pub(super) fn key(v: &mut View, k: Key) -> Vec<Action> {
         v.input(Input::Key(k))
     }
 
@@ -4794,13 +4831,18 @@ mod tests {
         v.open_settings(Startup::default());
         click(&mut v, SET_BOOT.x + 5, SET_BOOT.y + 5);
         let acts = click(&mut v, SET_CALIBRATE.x + 5, SET_CALIBRATE.y + 5);
-        assert_eq!(acts, [Action::Setup]);
+        assert_eq!(acts, []);
         assert!(v.dialog.is_none());
-        assert!(!v.dirty() && !v.cal_active());
+        assert!(v.setup.is_some() && v.cal_active());
+        assert!(!v.dirty());
         // Also from the keyboard.
+        v.end_setup();
         v.open_settings(Startup::default());
         v.focus = Focus::Setup;
-        assert_eq!(key(&mut v, Key::Enter), [Action::Setup]);
+        // The guard drops keys until the app has answered once.
+        v.update(&pc());
+        assert_eq!(key(&mut v, Key::Enter), []);
+        assert!(v.setup.is_some());
     }
 
     #[test]
@@ -5161,7 +5203,7 @@ mod tests {
         let mut v = rig_view(linked());
         v.slot = Some(Slot::new(Side::Front, 0));
         v.focus = Focus::Rig(Ctl::Find);
-        assert_eq!(key(&mut v, Key::Enter), vec![Action::Find("ite/1".into())]);
+        assert_eq!(key(&mut v, Key::Enter), vec![Action::Spin("ite/1".into(), 3.0)]);
         v.focus = Focus::Rig(Ctl::Flow);
         let acts = key(&mut v, Key::Space);
         assert!(!v.rig.airflow && saved_rig(&acts).is_some());
@@ -5206,14 +5248,14 @@ mod tests {
             let (x, y) = at_ctl(v, Ctl::Find);
             click(v, x, y)
         };
-        assert_eq!(find(&mut v), vec![Action::Find("ite/1".into())]);
+        assert_eq!(find(&mut v), vec![Action::Spin("ite/1".into(), 3.0)]);
         v.idle = true;
         assert!(find(&mut v).is_empty());
         v.idle = false;
         v.spinning = Some("ite/1".into());
         assert!(find(&mut v).is_empty());
         v.spinning = None;
-        assert_eq!(find(&mut v), vec![Action::Find("ite/1".into())]);
+        assert_eq!(find(&mut v), vec![Action::Spin("ite/1".into(), 3.0)]);
     }
 
     #[test]

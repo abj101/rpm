@@ -121,6 +121,9 @@ pub fn run(sim: bool, hidden: bool) {
     if let Some(r) = rig {
         view.set_rig(r);
     }
+    if dir.as_ref().is_some_and(|d| view::first_start(d)) {
+        view.begin_setup(true);
+    }
     if let Some(n) = cfg_note.or(model_note).or(rig_note) {
         view.message(&n);
     }
@@ -337,7 +340,6 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
                 let s = if u.dir.is_some() { shell::startup() } else { shell::Startup::default() };
                 u.view.open_settings(s);
             }
-            Action::Setup => {}
             Action::Startup(s) => {
                 let u = &mut *st.borrow_mut();
                 if let Some(d) = &u.dir
@@ -383,7 +385,8 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
                 st.borrow_mut().mic = on.then(monitor::start);
                 animate(hwnd);
             }
-            Action::Find(fan) => with_app(st, |a| a.spin(&fan, 3.0)),
+            Action::CheckFans => with_app(st, App::check_fans),
+            Action::Spin(fan, secs) => with_app(st, |a| a.spin(&fan, secs)),
             Action::SaveRig(rig) => {
                 let u = &mut *st.borrow_mut();
                 // Only the file: My Rig never touches Save and Revert.
@@ -400,6 +403,9 @@ fn run_actions(hwnd: HWND, acts: Vec<Action>) {
                     u.view.deaf();
                     u.shown = None;
                 }
+                // Closing during the setup ends it, and gives the fans back.
+                let more = st.borrow_mut().view.end_setup();
+                run_actions(hwnd, more);
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
