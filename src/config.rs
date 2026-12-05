@@ -56,6 +56,9 @@ pub struct Profile {
     pub gamma: f32,
     pub stop_case: bool,
     pub stop_gpu: bool,
+    /// One quiet speed for every load, see `optimize::flat`. Not written when off, like `still_fans`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flat: bool,
     /// Executable names that switch to this profile.
     #[serde(default)]
     pub apps: Vec<String>,
@@ -91,6 +94,7 @@ impl Default for Config {
             gamma,
             stop_case,
             stop_gpu,
+            flat: false,
             apps: vec![],
             fans: BTreeMap::new(),
         };
@@ -107,6 +111,23 @@ impl Default for Config {
                 p("Gaming", 78.0, 68.0, 1.0, false, false),
                 p("Max Cooling", 70.0, 60.0, 1.0, false, false),
             ],
+        }
+    }
+}
+
+impl Profile {
+    /// The profile that calibration adds: as quiet as any load allows, and steady.
+    pub fn one_curve() -> Self {
+        Self {
+            name: "One Curve".into(),
+            cpu_ceiling: 85.0,
+            gpu_ceiling: 78.0,
+            gamma: 1.0,
+            stop_case: false,
+            stop_gpu: true,
+            flat: true,
+            apps: vec![],
+            fans: BTreeMap::new(),
         }
     }
 }

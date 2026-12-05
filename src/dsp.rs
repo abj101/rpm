@@ -1,5 +1,4 @@
 //! From samples to noise figures. Pure functions, no I/O. Input is 48 kHz mono.
-#![allow(dead_code)] // until calibration uses it
 
 use realfft::RealFftPlanner;
 use std::f64::consts::TAU;
@@ -18,13 +17,6 @@ const SECOND: usize = RATE as usize;
 /// Power per bin, `FFT / 2 + 1` bins, scaled so that the bins of a full-scale sine sum to 0.5 (its mean square).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spectrum(pub Vec<f32>);
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Tone {
-    pub hz: f32,
-    /// dB above the noise in the surrounding critical band.
-    pub prominence: f32,
-}
 
 impl Spectrum {
     /// Hann, 50% overlap, median per bin with the correction from median to mean. Needs at least one frame.
@@ -81,11 +73,6 @@ impl Spectrum {
         Spectrum(bins)
     }
 
-    /// Without the room. Never negative.
-    pub fn minus(&self, room: &Spectrum) -> Self {
-        Spectrum(self.0.iter().zip(&room.0).map(|(f, r)| (f - r).max(0.0)).collect())
-    }
-
     /// A-weighted level in dB, 20 Hz to 20 kHz. Relative to full scale, so usually negative. Silence gives -200.
     pub fn level(&self) -> f32 {
         let sum: f64 = self
@@ -99,126 +86,17 @@ impl Spectrum {
         (10.0 * sum.max(1e-20).log10()) as f32
     }
 
-    /// Peaks between 40 Hz and 10 kHz that stand out by 6 dB or more, strongest first.
-    pub fn tones(&self) -> Vec<Tone> {
-        let p: Vec<f64> = self.0.iter().map(|&v| v as f64).collect();
-        let last = p.len() - 1;
-        let lo = (40.0 / BIN_HZ).ceil() as usize;
-        let hi = ((10_000.0 / BIN_HZ) as usize).min(last - 2);
-        let mut out = Vec::new();
-        for k in lo.max(2)..=hi {
-            // Maximum over +-2 bins (the Hann main lobe). Ties go to the lower bin: one entry per peak.
-            let is_peak = (k - 2..=k + 2).all(|j| j == k || if j < k { p[j] < p[k] } else { p[j] <= p[k] });
-            if !is_peak {
-                continue;
-            }
+    /// A-weighted power in 24 bands from 100 Hz to 6 kHz, where fans are heard, for `unmix`.
+    pub fn bands(&self) -> Vec<f64> {
+        let mut out = vec![0.0; 24];
+        for (k, &p) in self.0.iter().enumerate() {
             let f = k as f64 * BIN_HZ;
-            let half = (critical_bw(f) / 2.0 / BIN_HZ).round() as usize;
-            // Band bins around the peak, minus the peak's own five bins.
-            let (lo_b, hi_b) = (k.saturating_sub(half), (k + half).min(last));
-            let tone: f64 = p[k - 2..=k + 2].iter().sum();
-            let band_sum: f64 = p[lo_b..=hi_b].iter().sum::<f64>() - tone;
-            let band = band_sum / ((hi_b - lo_b + 1) - 5) as f64;
-            // Compare the 5 peak bins with what the band's noise would put in those 5 bins.
-            let prominence = 10.0 * (tone / (5.0 * band)).log10();
-            if prominence.is_nan() || prominence < 6.0 {
-                continue; // NaN comes from silence
+            if (100.0..6000.0).contains(&f) {
+                out[(24.0 * (f / 100.0).ln() / 60f64.ln()) as usize] += f64::from(p) * 10f64.powf(a_weight(f) / 10.0);
             }
-            // Parabola through the three dB values around the peak gives the sub-bin frequency.
-            let db = |v: f64| 10.0 * v.max(1e-30).log10();
-            let (a, b, c) = (db(p[k - 1]), db(p[k]), db(p[k + 1]));
-            let d = 0.5 * (a - c) / (a - 2.0 * b + c);
-            let d = if d.is_finite() { d.clamp(-0.5, 0.5) } else { 0.0 };
-            out.push(Tone { hz: ((k as f64 + d) * BIN_HZ) as f32, prominence: prominence as f32 });
         }
-        out.sort_by(|a, b| b.prominence.total_cmp(&a.prominence));
         out
     }
-
-    /// The tones that are not the room's: at least 6 dB above it. Where a fan is no louder than the room,
-    /// subtracting the room leaves only random spikes, so `minus` is no use here.
-    pub fn tones_above(&self, room: &Spectrum) -> Vec<Tone> {
-        let around = |s: &Spectrum, t: &Tone| {
-            let k = (f64::from(t.hz) / BIN_HZ).round() as usize;
-            s.0[k - 2..=(k + 2).min(s.0.len() - 1)].iter().sum::<f32>()
-        };
-        self.tones().into_iter().filter(|t| around(self, t) >= 4.0 * around(room, t)).collect()
-    }
-}
-
-/// Blades (3-13) that best explain the tones of one fan at several RPMs. `None` if nothing fits clearly.
-///
-/// Each candidate is scored by coverage (share of the detected tones that are some harmonic of it) times
-/// precision (share of its predicted harmonics, up to the fan's highest tone, that are present). A multiple
-/// covers only part of the tones, a divisor predicts harmonics that are absent, so the true count scores highest.
-pub fn blades(at: &[(f32, Vec<Tone>)]) -> Option<u8> {
-    if at.len() < 2 {
-        return None;
-    }
-    let tones: Vec<&Vec<Tone>> = at.iter().map(|(_, t)| t).collect();
-    let total: usize = tones.iter().map(|t| t.len()).sum();
-    if total == 0 {
-        return None;
-    }
-    let mut scores: Vec<(u8, f64)> = Vec::new();
-    for n in 3..=13u8 {
-        let mut covered = 0usize;
-        let (mut hits, mut predicted) = (0usize, 0usize);
-        for (rpm, ts) in at {
-            let rpm = *rpm as f64;
-            covered += ts.iter().filter(|t| is_harmonic(t.hz as f64, n, rpm)).count();
-            let Some(top) = ts.iter().map(|t| t.hz as f64).reduce(f64::max) else {
-                continue;
-            };
-            for m in 1.. {
-                let f = m as f64 * n as f64 * rpm / 60.0;
-                if f > top + tol(f) {
-                    break;
-                }
-                predicted += 1;
-                if ts.iter().any(|t| (t.hz as f64 - f).abs() <= tol(f)) {
-                    hits += 1;
-                }
-            }
-        }
-        let precision = if predicted == 0 { 0.0 } else { hits as f64 / predicted as f64 };
-        scores.push((n, covered as f64 / total as f64 * precision));
-    }
-    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let (best, second) = (scores[0], scores[1]);
-    (best.1 >= 0.6 && best.1 - second.1 >= 0.2).then_some(best.0)
-}
-
-/// Frequencies that peak at one place while the RPM changes: the case resonates there.
-pub fn resonances(at: &[(f32, Vec<Tone>)]) -> Vec<f32> {
-    let tones: Vec<&Vec<Tone>> = at.iter().map(|(_, t)| t).collect();
-    let mut out: Vec<f64> = Vec::new();
-    for &ts in &tones {
-        for t in ts {
-            let f = t.hz as f64;
-            let width = (0.015 * f).max(2.0 * BIN_HZ);
-            let seen: Vec<usize> =
-                (0..at.len()).filter(|&j| tones[j].iter().any(|u| (u.hz as f64 - f).abs() <= width)).collect();
-            if seen.len() < 2 || 2 * seen.len() < at.len() {
-                continue;
-            }
-            let rpms: Vec<f64> = seen.iter().map(|&j| at[j].0 as f64).collect();
-            let lo = rpms.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = rpms.iter().copied().fold(0.0, f64::max);
-            if hi <= 1.1 * lo {
-                continue;
-            }
-            // A blade-pass harmonic that fits every matched speed explains it (coincident harmonics).
-            if (3..=13u8).any(|n| rpms.iter().all(|&r| is_harmonic(f, n, r))) {
-                continue;
-            }
-            if out.iter().any(|&o| (o - f).abs() <= width) {
-                continue;
-            }
-            out.push(f);
-        }
-    }
-    out.into_iter().map(|f| f as f32).collect()
 }
 
 /// Throbbing: modulation frequency (0.5-10 Hz) and depth (0-1) of the loudness envelope. `None` below 5% depth.
@@ -285,11 +163,6 @@ fn a_weight(f: f64) -> f64 {
     20.0 * ra.log10() + 2.0
 }
 
-/// Critical band width in Hz around `f` (Zwicker-style).
-fn critical_bw(f: f64) -> f64 {
-    25.0 + 75.0 * (1.0 + 1.4 * (f / 1000.0).powi(2)).powf(0.69)
-}
-
 /// Expected median of `n` exponential powers, in units of their mean (scipy's Welch median bias).
 fn median_bias(n: usize) -> f64 {
     (1..=(n - 1) / 2).fold(1.0, |b, i| b + 1.0 / (2 * i + 1) as f64 - 1.0 / (2 * i) as f64)
@@ -299,18 +172,6 @@ fn median(v: &mut [f64]) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
     let n = v.len();
     if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
-}
-
-/// Tolerance for a predicted frequency: the measured RPM can be 2% off, plus two bins.
-fn tol(f: f64) -> f64 {
-    0.02 * f + 2.0 * BIN_HZ
-}
-
-/// Is `f` a blade-pass harmonic of `n` blades at `rpm` (within the RPM error)?
-fn is_harmonic(f: f64, n: u8, rpm: f64) -> bool {
-    let bpf = n as f64 * rpm / 60.0;
-    let m = (f / bpf).round().max(1.0);
-    (f - m * bpf).abs() <= tol(f)
 }
 
 /// Zero everything outside [lo, hi] Hz with one FFT over the whole capture.
@@ -377,13 +238,6 @@ mod tests {
         a.iter().zip(b).map(|(x, y)| x + y).collect()
     }
 
-    /// Fan of `blades` blades at `rpm` in noise: four harmonics, amplitude 0.02 / m.
-    fn fan(seed: u64, blades: u8, rpm: f64) -> Vec<f32> {
-        let bpf = blades as f64 * rpm / 60.0;
-        let parts: Vec<_> = (1..=4).map(|m| (m as f64 * bpf, 0.02 / m as f64, 0.0)).collect();
-        add(&noise(seed, 0.05), &sines(&parts))
-    }
-
     /// Expected A-weighted level of white noise with RMS `sigma`, summed over the same bins as `level`.
     fn expected_white_db(sigma: f64) -> f64 {
         let sum: f64 = (0..=FFT / 2)
@@ -432,78 +286,6 @@ mod tests {
     }
 
     #[test]
-    fn minus_recovers_fan_above_room() {
-        for seed in 1..=3 {
-            let room = noise(seed, 0.05);
-            let fan_only = noise(seed + 50, 0.05 * 2f64.sqrt()); // 3 dB above the room
-            let total = add(&room, &fan_only);
-            let got = Spectrum::of(&total).minus(&Spectrum::of(&room)).level() as f64;
-            let want = Spectrum::of(&fan_only).level() as f64;
-            assert!((got - want).abs() <= 1.0, "seed {seed}: got {got:.2}, want {want:.2}");
-        }
-    }
-
-    #[test]
-    fn room_tones_and_leftovers_are_not_the_fans() {
-        let hum = |seed: u64, loud: f64| add(&noise(seed, 0.05), &sines(&[(741.0, 0.02 * loud, 0.0)]));
-        let room = Spectrum::of(&hum(1, 1.0));
-        for seed in 2..6 {
-            // A fan that nobody can hear in this room.
-            let raw = Spectrum::of(&hum(seed, 1.0));
-            assert!(!raw.minus(&room).tones().is_empty(), "the trap this test is about");
-            assert_eq!(raw.tones_above(&room), [], "seed {seed}");
-            let found = Spectrum::of(&hum(seed, 4.0)).tones_above(&room);
-            assert!(found.len() == 1 && (found[0].hz - 741.0).abs() < 2.0, "{found:?}");
-        }
-    }
-
-    #[test]
-    fn finds_blade_count_in_noise() {
-        let rpms = [600.0, 800.0, 1000.0, 1200.0];
-        for seed in 1..=2 {
-            for n in [5u8, 7, 9, 11] {
-                let spectra: Vec<Spectrum> = rpms.iter().map(|&r| Spectrum::of(&fan(seed, n, r))).collect();
-                let at: Vec<_> = rpms.iter().map(|&r| r as f32).zip(spectra.iter().map(Spectrum::tones)).collect();
-                assert_eq!(blades(&at), Some(n), "seed {seed}, {n} blades");
-            }
-        }
-    }
-
-    #[test]
-    fn no_blades_in_pure_noise() {
-        let rpms = [600.0, 800.0, 1000.0, 1200.0];
-        let spectra: Vec<Spectrum> = (0..4).map(|i| Spectrum::of(&noise(i + 7, 0.05))).collect();
-        let at: Vec<_> = rpms.iter().map(|&r| r as f32).zip(spectra.iter().map(Spectrum::tones)).collect();
-        assert_eq!(blades(&at), None);
-    }
-
-    #[test]
-    fn fixed_resonance_found_blades_not() {
-        let rpms = [600.0, 800.0, 1000.0, 1200.0];
-        let spectra: Vec<Spectrum> = rpms
-            .iter()
-            .enumerate()
-            .map(|(i, &r)| {
-                let bpf = 9.0 * r / 60.0;
-                let mut parts: Vec<_> = (1..=4).map(|m| (m as f64 * bpf, 0.02 / m as f64, 0.0)).collect();
-                parts.push((430.0, 0.02, i as f64)); // case resonance, same frequency at every speed
-                Spectrum::of(&add(&noise(3, 0.05), &sines(&parts)))
-            })
-            .collect();
-        let at: Vec<_> = rpms.iter().map(|&r| r as f32).zip(spectra.iter().map(Spectrum::tones)).collect();
-        let found = resonances(&at);
-        assert!(found.iter().any(|&f| (f - 430.0).abs() <= 430.0 * 0.015), "found {found:?}");
-        for &f in &found {
-            for &r in &rpms {
-                for m in 1..=20 {
-                    let blade = m as f64 * 9.0 * r / 60.0;
-                    assert!((f as f64 - blade).abs() > 0.02 * blade, "blade tone {blade:.1} Hz reported as resonance");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn finds_beat_in_tones() {
         for seed in 1..=3 {
             let sig = add(&sines(&[(150.0, 0.1, seed as f64), (154.0, 0.1, 0.0)]), &noise(seed, 0.01));
@@ -523,44 +305,13 @@ mod tests {
     /// The simulator was written independently, so its sounds are a fair test of the thresholds here.
     #[test]
     fn measures_the_simulated_pc() {
-        use crate::{
-            hw::{Hw, sim::Sim},
-            model::NoiseLaw,
-        };
+        use crate::hw::{Hw, sim::Sim};
         let case = ["ite/1", "ite/2", "ite/3", "ite/4"];
         for seed in 1..=3 {
             let mut pc = Sim::new(seed);
             pc.set("ite/0", 20.0).unwrap();
             case.iter().for_each(|f| pc.set(f, 0.0).unwrap());
             pc.advance(30.0);
-            let room = Spectrum::of(&pc.record(6.0));
-            for (fan, want) in [("ite/1", 7), ("ite/2", 7), ("ite/3", 9), ("ite/4", 7)] {
-                let sweep: Vec<(f32, f32, Vec<Tone>)> = [100.0, 75.0, 50.0, 42.0]
-                    .iter()
-                    .map(|&duty| {
-                        pc.set(fan, duty).unwrap();
-                        pc.advance(15.0);
-                        let rpm = pc.read().fans.iter().find(|f| f.id == fan).unwrap().rpm.unwrap();
-                        let raw = Spectrum::of(&pc.record(6.0));
-                        (rpm, raw.minus(&room).level(), raw.tones_above(&room))
-                    })
-                    .collect();
-                pc.set(fan, 0.0).unwrap();
-                pc.advance(30.0);
-                let points: Vec<[f32; 2]> = sweep.iter().map(|(r, level, _)| [*r, *level]).collect();
-                let at: Vec<(f32, Vec<Tone>)> = sweep.into_iter().map(|(r, _, t)| (r, t)).collect();
-                let law = NoiseLaw::fit(&points).unwrap();
-                println!(
-                    "seed {seed} {fan}: blades {:?}, k {:.1}, resonances {:?}",
-                    blades(&at),
-                    law.k,
-                    resonances(&at)
-                );
-                assert_eq!(blades(&at), Some(want), "seed {seed} {fan}");
-                // The truth is 50 for unweighted noise. A-weighting also lifts the tone as it rises in pitch.
-                assert!((45.0..=62.0).contains(&law.k), "seed {seed} {fan}: k {}", law.k);
-                assert_eq!(resonances(&at), [], "seed {seed} {fan}");
-            }
             // 7 blades at 1000 and 1031 RPM: 3.6 Hz.
             pc.set("ite/2", 50.0).unwrap();
             pc.set("ite/4", 50.0).unwrap();

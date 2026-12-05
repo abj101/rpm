@@ -465,7 +465,6 @@ mod tests {
                 spec.level(),
                 dsp::clipped(&s)
             );
-            println!("  tones {:.1?}", spec.tones());
             assert!(peak > 0.0, "only digital silence");
         }
     }

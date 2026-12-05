@@ -41,9 +41,10 @@ fn find(rows: &[Row], name: &str) -> Option<f32> {
     models.filter(|(m, _)| name.contains(&format!(" {} ", m.to_uppercase()))).max_by_key(|(m, _)| m.len()).map(|m| m.1)
 }
 
-/// rpm's limit for the CPU with this name.
-pub fn cpu(name: &str) -> f32 {
-    (find(&table().cpu, name).unwrap_or(UNKNOWN_CPU) - MARGIN).min(CPU)
+/// rpm's limit for the CPU with this name. `own` is the maximum that the CPU reports for itself (Intel's TjMax).
+pub fn cpu(name: &str, own: Option<f32>) -> f32 {
+    let own = own.filter(|t| (70.0..=115.0).contains(t));
+    (find(&table().cpu, name).or(own).unwrap_or(UNKNOWN_CPU) - MARGIN).min(CPU)
 }
 
 /// rpm's limit for the card with this name. `own` is the highest temperature that the card reports for itself.
@@ -89,7 +90,10 @@ mod tests {
             ("AMD Ryzen 5 1234 6-Core Processor", 84.0),
             ("", 84.0),
         ] {
-            assert_eq!(cpu(name), limit, "{name}");
+            assert_eq!(cpu(name, None), limit, "{name}");
+        }
+        for (own, limit) in [(Some(100.0), 90.0), (Some(85.0), 80.0), (Some(0.0), 84.0)] {
+            assert_eq!(cpu("13th Gen Intel(R) Core(TM) i5-13400F", own), limit);
         }
         for (name, own, limit) in [
             ("NVIDIA GeForce RTX 4060", Some(83.0), 83.0),

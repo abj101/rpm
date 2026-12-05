@@ -1,6 +1,7 @@
 //! Hardware contract shared by the real PC and the simulator.
 
 mod amd;
+mod intel;
 pub mod ite;
 pub mod nvml;
 mod pawnio;
@@ -83,9 +84,15 @@ pub trait Hw {
     fn beat(&mut self) -> Res<()>;
 }
 
+/// Ryzen through the AMD Family 17h module (Zen 1 to 5), Core through Intel's MSRs.
+enum Cpu {
+    Amd(amd::Cpu),
+    Intel(intel::Cpu),
+}
+
 pub struct Real {
     pub ite: Option<ite::Ite>,
-    cpu: Option<amd::Cpu>,
+    cpu: Option<Cpu>,
     pub gpu: Option<nvml::Nvml>,
     dog: Option<Watchdog>,
     taken: BTreeMap<String, Taken>,
@@ -103,7 +110,10 @@ impl Real {
         let mut problems = Vec::new();
         let mut keep = |what: &str, e: String| problems.push(format!("{what}: {e}"));
         let ite = ite::Ite::open().map_err(|e| keep("Motherboard", e)).ok();
-        let cpu = amd::Cpu::open().map_err(|e| keep("CPU", e)).ok();
+        let cpu = match amd::Cpu::open() {
+            Ok(c) => Some(Cpu::Amd(c)),
+            Err(amd) => intel::Cpu::open().map(Cpu::Intel).map_err(|e| keep("CPU", format!("{amd}; {e}"))).ok(),
+        };
         let gpu = nvml::Nvml::open().map_err(|e| keep("NVIDIA GPU", e)).ok();
         Self { ite, cpu, gpu, dog: None, taken: BTreeMap::new(), note: None, stale: false, problems }
     }
@@ -197,8 +207,10 @@ impl Real {
 impl Hw for Real {
     fn read(&mut self) -> Snapshot {
         let mut s = Snapshot::default();
-        if let Some(c) = &mut self.cpu {
-            c.read(&mut s);
+        match &mut self.cpu {
+            Some(Cpu::Amd(c)) => c.read(&mut s),
+            Some(Cpu::Intel(c)) => c.read(&mut s),
+            None => {}
         }
         if let Some(g) = &self.gpu {
             g.read(&mut s);

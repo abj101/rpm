@@ -27,7 +27,7 @@ impl Cpu {
             bus: BusLock::new(PCI)?,
             joules_per_tick: 0.5f64.powi((unit >> 8 & 0x1F) as i32),
             last: None,
-            limit: limits::cpu(&name()),
+            limit: limits::cpu(&name(), None),
         })
     }
 
@@ -43,8 +43,8 @@ impl Cpu {
     }
 }
 
-/// For example "AMD Ryzen 5 7600 6-Core Processor". Every Zen CPU has these three CPUID leaves.
-fn name() -> String {
+/// For example "AMD Ryzen 5 7600 6-Core Processor". Every x86-64 CPU has these three CPUID leaves.
+pub(super) fn name() -> String {
     let regs = (0x8000_0002..=0x8000_0004).map(__cpuid).flat_map(|r| [r.eax, r.ebx, r.ecx, r.edx]);
     let bytes: Vec<u8> = regs.flat_map(u32::to_le_bytes).take_while(|b| *b != 0).collect();
     String::from_utf8_lossy(&bytes).trim().to_string()
@@ -63,7 +63,7 @@ fn tctl(raw: u32) -> Option<f32> {
 }
 
 /// The counter is 32 bits wide and wraps.
-fn watts(e0: u32, e1: u32, secs: f64, unit: f64) -> Option<f32> {
+pub(super) fn watts(e0: u32, e1: u32, secs: f64, unit: f64) -> Option<f32> {
     let w = e1.wrapping_sub(e0) as f64 * unit / secs;
     (w > 0.0 && w < 1000.0).then_some(w as f32)
 }
@@ -75,7 +75,7 @@ mod tests {
     /// `cargo test names_this_cpu -- --nocapture` shows the limit for this PC.
     #[test]
     fn names_this_cpu() {
-        println!("{:?}: {} C", name(), limits::cpu(&name()));
+        println!("{:?}: {} C", name(), limits::cpu(&name(), None));
         assert!(!name().is_empty());
     }
 

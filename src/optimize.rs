@@ -36,7 +36,7 @@ pub struct Point {
 pub struct Solution {
     /// A `Drive::Curve` for every fan of the model, by fan id. 0% means stopped; for a GPU fan, handed to the card.
     pub drives: BTreeMap<String, Drive>,
-    /// CPU-only, GPU-only and combined loads from idle to full.
+    /// CPU-only, GPU-only and combined loads from idle to full. For a flat profile only the hardest ones.
     pub points: Vec<Point>,
 }
 
@@ -53,6 +53,17 @@ const MIN_PCT: f32 = 20.0;
 const MIN_GPU_PCT: f32 = 30.0;
 /// Steepest curve slope allowed, percent per °C.
 const MAX_SLOPE: f32 = 4.0;
+/// The bend of a flat profile starts this far below the ceiling, and ends this far above the limit. Case fans hardly
+/// cool more when they turn faster, so they go up only part of the way.
+const BEND_FROM_C: f32 = 4.0;
+const BEND_TO_C: f32 = 2.0;
+const BEND_CASE: f32 = 0.6;
+/// All its fans together may be this much over the quiet room when the PC has little to do. Where full load needs more,
+/// the speeds get there over this many °C.
+const QUIET_DB: f32 = 3.0;
+const RISE_C: f32 = 20.0;
+/// Its GPU fan is off below the first and at its speed from the second on.
+const GPU_OFF_C: [f32; 2] = [48.0, 52.0];
 /// Load levels per family, idle to full in steps of 0.2.
 const LEVELS: usize = 6;
 /// Up to this many fans the search is exact; above it, coordinate descent.
@@ -65,6 +76,9 @@ const W_BEAT: f64 = 2.0;
 /// `stop_case` and `stop_gpu` of the profile are used.
 pub fn solve(m: &Model, p: &Profile, heat: Heat) -> Result<Solution, String> {
     check_model(m)?;
+    if p.flat {
+        return flat(m, p, heat);
+    }
     let sets = sets_of(m, p)?;
     let (idle, cap) = idle_and_cap(m, p, heat, &sets);
 
@@ -112,6 +126,54 @@ pub fn solve(m: &Model, p: &Profile, heat: Heat) -> Result<Solution, String> {
         pt.ok &= fit;
     }
     Ok(Solution { drives, points })
+}
+
+/// One speed per fan for every load: the quietest that keeps the ceilings under full load. So nothing ramps in normal use.
+/// Near the limits, in a hot room or when few cores do all the work, the fans go up in a smooth bend. A PC that
+/// is hard to cool would be loud all the time, so there the speeds start at what can hardly be heard and rise with the heat.
+fn flat(m: &Model, p: &Profile, heat: Heat) -> Result<Solution, String> {
+    let mut sets = sets_of(m, &Profile { stop_case: false, stop_gpu: false, ..p.clone() })?;
+    for (s, f) in sets.iter_mut().zip(&m.fans) {
+        // `stop` is where it still turned once. In `control` too, a case fan stays 1 % above.
+        if f.role == Role::Case {
+            s.opts[0] = opt(f, (s.lo + 1.0).min(100.0));
+        }
+    }
+    let (pc, pg) = (heat.cpu[1], heat.gpu[1]);
+    let cap = [p.cpu_ceiling - MARGIN, p.gpu_ceiling - MARGIN].map(f64::from);
+    // Far limits, so that wear counts nothing: this profile is as quiet as the ceilings allow.
+    let (opts, over) = optimise(m, &sets, [f64::from(pc), f64::from(pg)], cap, [1e3; 2]);
+    let base: Vec<f32> = opts.iter().map(|o| o.pct.ceil().min(100.0)).collect();
+    let points = vec![point(m, pc, pg, &opts, over == 0.0)];
+    // From the lowest speeds (0) to those that full load needs (1), as far as it stays quiet.
+    let part = |x: f32| -> Vec<f32> { sets.iter().zip(&base).map(|(s, b)| s.opts[0].pct + (b - s.opts[0].pct) * x).collect() };
+    let share = (0..=20).rev().map(|i| i as f32 / 20.0);
+    let quiet = part(share.into_iter().find(|&x| m.level(&part(x)) - m.room_db <= QUIET_DB).unwrap_or(0.0));
+    let bend = |low: f32, base: f32, ceiling: f32, limit: f32, share: f32| -> Vec<[f32; 2]> {
+        let (from, to) = ((ceiling - BEND_FROM_C).max(GPU_OFF_C[1] + 2.0), limit + BEND_TO_C);
+        let start = (from - RISE_C).max(GPU_OFF_C[1] + 1.0);
+        let rise = [0.0, 0.5].map(|x| [start + (from - start) * x, low + (base - low) * x * x]);
+        let up = (0..=5).map(|i| i as f32 / 5.0);
+        let up = up.map(|x| [from + (to - from) * x, base + (100.0 - base) * share * x * x]);
+        rise.into_iter().chain(up).collect()
+    };
+    let drives = m.fans.iter().zip(quiet.iter().zip(&base)).map(|(f, (&q, &b))| {
+        let share = if f.role == Role::Case { BEND_CASE } else { 1.0 };
+        let cpu = bend(q.min(b), b, p.cpu_ceiling, heat.limit[0], share);
+        let mut gpu = bend(q.min(b), b, p.gpu_ceiling, heat.limit[1], share);
+        let d = match f.role {
+            Role::Case | Role::Unknown => Drive::Curve { cpu, gpu },
+            Role::Cpu | Role::Pump => Drive::Curve { cpu, gpu: vec![] },
+            Role::Gpu => {
+                if p.stop_gpu {
+                    gpu.splice(..0, [[GPU_OFF_C[0], 0.0], [GPU_OFF_C[1], q.min(b)]]);
+                }
+                Drive::Curve { cpu: vec![], gpu }
+            }
+        };
+        (f.id.clone(), d)
+    });
+    Ok(Solution { drives: drives.collect(), points })
 }
 
 /// Settles every level with the curves and raises the upper halves while a ceiling is exceeded. Returns, per level,
@@ -241,7 +303,7 @@ pub fn forecast(m: &Model, drives: &BTreeMap<String, Drive>, load: [f32; 2]) -> 
 }
 
 /// Rejects models the search cannot use, so that no index or division goes wrong.
-fn check_model(m: &Model) -> Result<(), String> {
+pub fn check_model(m: &Model) -> Result<(), String> {
     let n = m.fans.len();
     let t = &m.thermal;
     if n == 0 || t.c.len() != n || t.cpu_fan >= n || t.gpu_fan >= n {
@@ -339,12 +401,9 @@ pub fn interp(c: &[[f32; 2]], t: f32) -> f32 {
     })
 }
 
-/// Upper edge of the avoid band that `rpm` lies in. Stopped fans are never in a band.
+/// Upper edge of the avoid band that `rpm` lies in.
 fn band_top(f: &FanModel, rpm: f32) -> Option<f32> {
-    if rpm <= 0.0 {
-        return None;
-    }
-    f.avoid.iter().find(|b| (b[0]..=b[1]).contains(&rpm)).map(|b| b[1])
+    f.band(rpm).map(|b| b[1])
 }
 
 /// Same interpolation as `model::cost` uses for tones: 0 outside the table and for a stopped fan.
@@ -1011,6 +1070,36 @@ mod tests {
     }
 
     /// Balanced lets the GPU fan stop. An idle GPU must really get that, and case fans must not stop.
+    #[test]
+    fn one_curve_is_steady_and_holds_every_load() {
+        let mut rng = Rng(11);
+        let mut quiet = 0;
+        for _ in 0..40 {
+            let m = random_model(&mut rng, 6);
+            let p = Profile::one_curve();
+            let sol = solve(&m, &p, HEAT).unwrap();
+            let (c, g, full) = settle(&m, &sol.drives, HEAT.cpu[1], HEAT.gpu[1]).unwrap();
+            let (_, _, idle) = settle(&m, &sol.drives, HEAT.cpu[0], HEAT.gpu[0]).unwrap();
+            if !sol.points.iter().all(|p| p.ok) {
+                continue;
+            }
+            quiet += 1;
+            assert!(c <= p.cpu_ceiling && g <= p.gpu_ceiling, "{c} {g}");
+            // Quiet at idle, and where full load is quiet too, only the bend may add a little.
+            let over = |p: &[f32]| m.level(p) - m.room_db;
+            let low: Vec<f32> = m.fans.iter().map(|f| lowest(f) + 1.0).collect();
+            assert!(over(&idle) <= QUIET_DB.max(over(&low)) + 0.5, "{} dB at idle", over(&idle));
+            for ((f, a), b) in m.fans.iter().zip(&full).zip(&idle) {
+                assert!(*b >= lowest(f) || f.role == Role::Gpu && *b == 0.0, "{b}");
+                assert!(over(&full) > QUIET_DB || *b == 0.0 || a - b < 12.0, "{:?}: {b} idle, {a} full", f.role);
+            }
+            let mut cfg = Config { profiles: vec![Profile { fans: sol.drives, ..p }], ..Config::default() };
+            cfg.active = cfg.profiles[0].name.clone();
+            cfg.check().unwrap();
+        }
+        assert!(quiet > 20, "{quiet}");
+    }
+
     #[test]
     fn idle_gpu_fan_stays_stopped_in_balanced() {
         let mut rng = Rng(77);

@@ -4,7 +4,7 @@
 // Copyright (C) LibreHardwareMonitor and Contributors.
 // Partial Copyright (C) Michael Möller <mmoeller@openhardwaremonitor.org> and Contributors.
 
-//! ITE IT8689E Super I/O.
+//! ITE Super I/O chips with 8-bit duty registers, found on most Gigabyte and many ASRock and Biostar boards.
 
 use super::{Fan, Mode, Res, Snapshot, Temp, pawnio::*};
 
@@ -18,6 +18,22 @@ const TACH_ENABLE: [u8; 6] = [0, 0, 0, 1 << 4, 1 << 5, 1 << 2];
 // ponytail: labels are for the B650 GAMING X AX; add a per-board table with the second board.
 const FANS: [&str; 6] = ["CPU Fan", "System Fan 1", "System Fan 2", "System Fan 3", "System Fan 4", "CPU Optional"];
 const TEMPS: [&str; 6] = ["System", "Chipset", "CPU socket", "PCIe x16", "VRM", "SoC VRM"];
+
+/// Chips at port 0x2E that share the register map above: chip id, fans that can be controlled, temperatures.
+/// From LibreHardwareMonitor (IT87XX.cs). Fans past the controls have no duty register and are left out.
+const CHIPS: [(u16, usize, usize); 10] = [
+    (0x8613, 4, 4),
+    (0x8620, 5, 3),
+    (0x8628, 6, 6),
+    (0x8686, 5, 6),
+    (0x8688, 5, 6),
+    (0x8689, 6, 6),
+    (0x8696, 6, 6),
+    (0x8721, 3, 3),
+    (0x8728, 3, 3),
+    (0x8772, 3, 3),
+];
+const IT8689E: u16 = 0x8689;
 
 /// Bit per channel 0-2: output is enabled for software control.
 const MAIN: u8 = 0x13;
@@ -61,8 +77,8 @@ pub fn duty_byte(percent: f32) -> u8 {
     (percent * 2.55).round() as u8
 }
 
-fn save(chip: &impl Regs, channel: usize) -> Res<Saved> {
-    bank0(chip)?;
+fn save(chip: &impl Regs, channel: usize, banked: bool) -> Res<Saved> {
+    bank0(chip, banked)?;
     let get = |r| chip.get(r).ok_or("fan chip did not answer");
     let s = Saved { channel, control: get(CONTROL[channel])?, duty: get(DUTY[channel])?, main: get(MAIN)? };
     if s.control & 0x80 == 0 {
@@ -71,25 +87,27 @@ fn save(chip: &impl Regs, channel: usize) -> Res<Saved> {
     Ok(s)
 }
 
-fn set(chip: &impl Regs, channel: usize, percent: f32) -> Res<()> {
+/// The IT8689E takes the fixed value `MANUAL`; the others keep their low control bits and clear bit 7.
+fn set(chip: &impl Regs, channel: usize, percent: f32, it8689e: bool) -> Res<()> {
     if !(0.0..=100.0).contains(&percent) {
         return Err(format!("bad duty {percent}"));
     }
-    bank0(chip)?;
+    bank0(chip, it8689e)?;
     let duty = duty_byte(percent);
     let write = || {
+        let manual = if it8689e { MANUAL } else { chip.get(CONTROL[channel])? & 0x7F };
         if channel < 3 {
             chip.put(MAIN, chip.get(MAIN)? | 1 << channel)?;
         }
-        chip.put(CONTROL[channel], MANUAL)?;
+        chip.put(CONTROL[channel], manual)?;
         chip.put(DUTY[channel], duty)?;
-        (chip.get(CONTROL[channel])? == MANUAL && chip.get(DUTY[channel])? == duty).then_some(())
+        (chip.get(CONTROL[channel])? == manual && chip.get(DUTY[channel])? == duty).then_some(())
     };
     write().ok_or_else(|| "fan chip did not accept the new duty".into())
 }
 
-fn restore(chip: &impl Regs, s: &Saved) -> Res<()> {
-    bank0(chip)?;
+fn restore(chip: &impl Regs, s: &Saved, banked: bool) -> Res<()> {
+    bank0(chip, banked)?;
     let write = || {
         chip.put(CONTROL[s.channel], s.control)?;
         if s.channel < 3 {
@@ -103,8 +121,11 @@ fn restore(chip: &impl Regs, s: &Saved) -> Res<()> {
     write().ok_or_else(|| "fan chip did not accept the restore".into())
 }
 
-/// The registers mean something else in the other banks.
-fn bank0(chip: &impl Regs) -> Res<()> {
+/// The registers mean something else in the other banks. Only the IT8689E here has banks.
+fn bank0(chip: &impl Regs, banked: bool) -> Res<()> {
+    if !banked {
+        return chip.get(0x00).map(drop).ok_or_else(|| "fan chip did not answer".into());
+    }
     match chip.get(BANK) {
         Some(b) if b & 0x60 == 0 => Ok(()),
         _ => Err("fan chip is busy or in an unexpected state".into()),
@@ -115,6 +136,9 @@ pub struct Ite {
     io: Module,
     bus: BusLock,
     base: u16,
+    id: u16,
+    fans: usize,
+    temps: usize,
 }
 
 impl Ite {
@@ -131,11 +155,12 @@ impl Ite {
             outb(&io, 0x2F, 0x02)?;
             found?
         };
-        let ite = Self { io, bus, base };
+        let (id, fans, temps) = base.1;
+        let ite = Self { io, bus, base: base.0, id, fans, temps };
         {
             let _g = ite.bus.lock()?;
             if !matches!(ite.get(0x58), Some(0x90 | 0x7F)) || ite.get(0x00).is_none_or(|c| c & 0x10 == 0) {
-                return Err("IT8689E does not answer as expected".into());
+                return Err(format!("IT{id:04X} does not answer as expected"));
             }
         }
         Ok(ite)
@@ -148,40 +173,44 @@ impl Ite {
 
     pub fn save(&self, channel: usize) -> Res<Saved> {
         let _g = self.bus.lock()?;
-        save(self, channel)
+        save(self, self.check(channel)?, self.id == IT8689E)
+    }
+
+    fn check(&self, channel: usize) -> Res<usize> {
+        if channel < self.fans { Ok(channel) } else { Err(format!("this chip has no fan {channel}")) }
     }
 
     pub fn set(&self, channel: usize, percent: f32) -> Res<()> {
         let _g = self.bus.lock()?;
-        set(self, channel, percent)
+        set(self, self.check(channel)?, percent, self.id == IT8689E)
     }
 
     pub fn restore(&self, s: &Saved) -> Res<()> {
         let _g = self.bus.lock()?;
-        restore(self, s)
+        restore(self, s, self.id == IT8689E)
     }
 
     /// Raw control and duty registers, to see whether someone else changed them.
     pub fn raw(&self, channel: usize) -> Option<(u8, u8)> {
         let _g = self.bus.lock().ok()?;
-        bank0(self).ok()?;
+        bank0(self, self.id == IT8689E).ok()?;
         Some((self.get(CONTROL[channel])?, self.get(DUTY[channel])?))
     }
 
     pub fn read(&self, s: &mut Snapshot) {
         let guard = self.bus.lock();
-        let ok = guard.is_ok() && bank0(self).is_ok();
+        let ok = guard.is_ok() && bank0(self, self.id == IT8689E).is_ok();
         let reg = |r| if ok { self.get(r) } else { None };
 
-        for (i, name) in TEMPS.iter().enumerate() {
+        for i in 0..self.temps {
             s.temps.push(Temp {
                 id: format!("ite/temp{i}"),
-                name: name.to_string(),
+                name: if self.id == IT8689E { TEMPS[i].into() } else { format!("Board {}", i + 1) },
                 celsius: reg(0x29 + i as u8).and_then(temp),
             });
         }
         let enabled = reg(0x0C);
-        for i in 0..6 {
+        for i in 0..self.fans {
             let tach_on = enabled.is_some_and(|e| e & TACH_ENABLE[i] == TACH_ENABLE[i]);
             let count = || Some(u16::from_le_bytes([reg(TACH_LOW[i])?, reg(TACH_HIGH[i])?]));
             let mode = match reg(CONTROL[i]) {
@@ -220,12 +249,11 @@ impl Regs for Ite {
     }
 }
 
-fn find_base(io: &Module) -> Res<u16> {
+/// The sensor base address, and the chip's id, fans and temperatures.
+fn find_base(io: &Module) -> Res<(u16, (u16, usize, usize))> {
     let word = |r: u64| io.call::<1>("ioctl_superio_inw", &[r]).map(|v| v[0] as u16);
     let id = word(0x20)?;
-    if id != 0x8689 {
-        return Err(format!("unsupported Super I/O chip {id:04X}"));
-    }
+    let chip = CHIPS.into_iter().find(|c| c.0 == id).ok_or_else(|| format!("unsupported Super I/O chip {id:04X}"))?;
     // Also tells the module which ports it may touch from now on.
     io.call::<0>("ioctl_find_bars", &[])?;
     io.call::<0>("ioctl_superio_outb", &[0x07, 0x04])?;
@@ -233,7 +261,7 @@ fn find_base(io: &Module) -> Res<u16> {
     if a != b || a < 0x100 || a & 0xF007 != 0 {
         return Err(format!("bad sensor base address {a:04X}/{b:04X}"));
     }
-    Ok(a)
+    Ok((a, chip))
 }
 
 fn inb(io: &Module, port: u16) -> Res<u8> {
@@ -286,8 +314,8 @@ mod tests {
         for ch in 0..6 {
             let chip = fake();
             let before = *chip.0.borrow();
-            let saved = save(&chip, ch).unwrap();
-            set(&chip, ch, 40.0).unwrap();
+            let saved = save(&chip, ch, true).unwrap();
+            set(&chip, ch, 40.0, true).unwrap();
             let mut want = before;
             want[CONTROL[ch] as usize] = MANUAL;
             want[DUTY[ch] as usize] = 102;
@@ -295,25 +323,36 @@ mod tests {
                 want[MAIN as usize] |= 1 << ch;
             }
             assert_eq!(*chip.0.borrow(), want);
-            restore(&chip, &Saved::parse(&saved.to_text()).unwrap()).unwrap();
+            restore(&chip, &Saved::parse(&saved.to_text()).unwrap(), true).unwrap();
             assert_eq!(*chip.0.borrow(), before);
         }
     }
 
     #[test]
+    fn other_chips_keep_their_low_control_bits() {
+        let chip = fake();
+        let before = *chip.0.borrow();
+        let saved = save(&chip, 4, false).unwrap();
+        set(&chip, 4, 100.0, false).unwrap();
+        assert_eq!((chip.get(CONTROL[4]), chip.get(DUTY[4])), (Some(0x02), Some(255)));
+        restore(&chip, &saved, false).unwrap();
+        assert_eq!(*chip.0.borrow(), before);
+    }
+
+    #[test]
     fn refuses_unsafe_states() {
         let chip = fake();
-        set(&chip, 3, 50.0).unwrap();
-        assert!(save(&chip, 3).is_err(), "manual mode must never be saved as the firmware setting");
+        set(&chip, 3, 50.0, true).unwrap();
+        assert!(save(&chip, 3, true).is_err(), "manual mode must never be saved as the firmware setting");
         assert_eq!(Saved::parse("3 127 80 0"), None);
         assert_eq!(Saved::parse("6 130 80 0"), None);
         assert_eq!(Saved::parse("3 130"), None);
         for bad in [-1.0, 100.5, f32::NAN] {
-            assert!(set(&chip, 3, bad).is_err());
+            assert!(set(&chip, 3, bad, true).is_err());
         }
         let before = *chip.0.borrow();
         chip.put(BANK, 0x20);
-        assert!(set(&chip, 3, 60.0).is_err());
+        assert!(set(&chip, 3, 60.0, true).is_err());
         chip.put(BANK, 0);
         assert_eq!(*chip.0.borrow(), before);
     }

@@ -47,16 +47,17 @@ pub struct Load {
 }
 
 impl Load {
-    /// `cpu_threads` 0 means no CPU load. Starts with one second on the clock, see `extend`.
-    pub fn start(cpu_threads: usize, gpu: bool) -> Res<Self> {
+    /// `cpu_threads` 0 means no CPU load. `gpu` is the share of the time that the GPU works, 0-1, so also roughly its share
+    /// of the heat. The real watts are in `Snapshot`. Starts with one second on the clock, see `extend`.
+    pub fn start(cpu_threads: usize, gpu: f32) -> Res<Self> {
         let gate = Arc::new(Mutex::new(Gate { until: Instant::now() + ONE_SECOND, stopped: None }));
         // Built before the threads start, so an early return from `?` below still joins them in Drop.
         let mut load = Load { gate: Arc::clone(&gate), workers: Vec::new() };
         // The GPU goes first: its setup is slow and must not use up the first second.
-        if gpu {
+        if gpu > 0.0 {
             let (ready, up) = mpsc::channel();
             let gate = Arc::clone(&gate);
-            load.workers.push(thread::spawn(move || gpu_worker(&gate, ready)));
+            load.workers.push(thread::spawn(move || gpu_worker(&gate, ready, gpu)));
             up.recv().map_err(|_| "GPU thread ended during setup".to_string())??;
         }
         for _ in 0..cpu_threads {
@@ -322,7 +323,7 @@ impl Gpu {
     }
 }
 
-fn gpu_worker(gate: &Mutex<Gate>, ready: Sender<Res<()>>) {
+fn gpu_worker(gate: &Mutex<Gate>, ready: Sender<Res<()>>, share: f32) {
     below_normal();
     let gpu = match Gpu::new() {
         Ok(gpu) => {
@@ -335,14 +336,19 @@ fn gpu_worker(gate: &Mutex<Gate>, ready: Sender<Res<()>>) {
             return;
         }
     };
-    if let Err(e) = gpu_loop(&gpu, gate) {
+    if let Err(e) = gpu_loop(&gpu, gate, share) {
         stop(gate, e);
     }
 }
 
+/// The pause after `busy` that makes it this share of the time. Short enough to notice the deadline.
+fn rest(busy: Duration, share: f32) -> Duration {
+    busy.mul_f32(1.0 / share.clamp(0.05, 1.0) - 1.0).min(Duration::from_millis(200))
+}
+
 /// Doubles the work until one dispatch takes about 5 ms, then keeps that count for the rest of the run.
 /// Returns the count and how many dispatches ran after that.
-fn gpu_loop(gpu: &Gpu, gate: &Mutex<Gate>) -> Res<(u32, u32)> {
+fn gpu_loop(gpu: &Gpu, gate: &Mutex<Gate>, share: f32) -> Res<(u32, u32)> {
     let mut iters = 1024;
     // The first dispatch pays for driver warm-up, so its time is not used.
     gpu.submit(0, iters);
@@ -357,6 +363,17 @@ fn gpu_loop(gpu: &Gpu, gate: &Mutex<Gate>) -> Res<(u32, u32)> {
             break;
         }
         iters *= 2;
+    }
+    if share < 1.0 {
+        // Work and rest in turns of some milliseconds, far too fast for the chip to cool in between.
+        for n in 0.. {
+            let start = Instant::now();
+            gpu.submit(0, iters);
+            if !gpu.wait(0, gate)? {
+                return Ok((iters, n));
+            }
+            sleep(rest(start.elapsed(), share));
+        }
     }
     // Two in flight, so the GPU never idles between them. Otherwise the heat would depend on `iters`.
     gpu.submit(0, iters);
@@ -380,13 +397,22 @@ mod tests {
     }
 
     #[test]
+    fn rest_makes_the_share() {
+        let ms = Duration::from_millis;
+        assert_eq!(rest(ms(10), 1.0), ms(0));
+        assert_eq!(rest(ms(10), 0.5), ms(10));
+        assert!(rest(ms(10), 0.4).abs_diff(ms(15)) < ms(1));
+        assert_eq!(rest(ms(500), 0.1), ms(200));
+    }
+
+    #[test]
     fn no_load_is_fine() {
-        Load::start(0, false).unwrap().extend().unwrap();
+        Load::start(0, 0.0).unwrap().extend().unwrap();
     }
 
     #[test]
     fn drop_stops_quickly() {
-        let load = Load::start(2, false).unwrap();
+        let load = Load::start(2, 0.0).unwrap();
         let t = Instant::now();
         drop(load);
         assert!(t.elapsed() < Duration::from_millis(200));
@@ -396,7 +422,7 @@ mod tests {
     /// and `extend` fails once it has stopped.
     #[test]
     fn stops_without_extend_and_survives_extend() {
-        let load = Load::start(1, false).unwrap();
+        let load = Load::start(1, 0.0).unwrap();
         sleep(Duration::from_millis(500));
         load.extend().unwrap(); // deadline moves to 1.5 s
         sleep(Duration::from_millis(600)); // 1.1 s: past the first second
@@ -412,7 +438,7 @@ mod tests {
     fn gpu_dispatch_time() {
         let gpu = Gpu::new().unwrap();
         let gate = Mutex::new(Gate { until: Instant::now() + ONE_SECOND, stopped: None });
-        let (iters, n) = gpu_loop(&gpu, &gate).unwrap();
+        let (iters, n) = gpu_loop(&gpu, &gate, 1.0).unwrap();
         println!("GPU: {iters} steps per thread, {n} dispatches");
         assert!(n > 20);
     }

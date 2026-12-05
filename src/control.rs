@@ -24,6 +24,8 @@ const FROZEN_TICKS: u32 = 30;
 const NEEDED_READINGS: u32 = 3;
 const RISE_TAU_S: f32 = 4.0;
 const FALL_TAU_S: f32 = 20.0;
+/// The same for a flat profile. A chip jumps 20 °C in 3 s and no fan can stop that, so only lasting heat counts.
+const FLAT_TAU_S: [f32; 2] = [30.0, 90.0];
 const HYSTERESIS_C: f32 = 3.0;
 /// Fans that depend on a lost sensor run at least this.
 const LOST_PERCENT: f32 = 70.0;
@@ -31,6 +33,9 @@ const LOST_PERCENT: f32 = 70.0;
 // Abort and override (sections 5.4 and 5.8).
 /// The abort holds until the temperatures are this far below their limits.
 const ABORT_MARGIN_C: f32 = 5.0;
+/// It starts after this long at a limit, or at once this far above it. That is still below the maker's maximum.
+const ABORT_AFTER_S: f32 = 5.0;
+const ABORT_NOW_C: f32 = 3.0;
 /// A profile ceiling plus this margin skips the filter and the slew for the fans that follow it.
 const OVERRIDE_MARGIN_C: f32 = 5.0;
 
@@ -45,6 +50,7 @@ const GPU_START_C: f32 = 50.0;
 const GPU_MIN_PCT: f32 = 30.0;
 /// A board fan starts at its start percent for this long.
 const START_KICK_S: f32 = 2.0;
+const START_KICK_PCT: f32 = 60.0;
 /// For board fans whose stop and start percent were never measured.
 const UNKNOWN_STOP_PCT: f32 = 20.0;
 const UNKNOWN_START_PCT: f32 = 30.0;
@@ -111,6 +117,8 @@ pub struct Control {
     fans: BTreeMap<String, FanState>,
     /// Fan ids of the last snapshot, so `release` can give back all of them.
     ids: BTreeSet<String>,
+    /// Seconds at a limit without a break.
+    over_s: f32,
     /// Set while an abort limit holds.
     latched: bool,
     /// Set while the watchdog reports an error.
@@ -129,6 +137,7 @@ impl Control {
             vrm: Sensor::default(),
             fans: BTreeMap::new(),
             ids: BTreeSet::new(),
+            over_s: 0.0,
             latched: false,
             beat_err: None,
         }
@@ -156,9 +165,11 @@ impl Control {
         let read = |id: &str| snap.temps.iter().find(|t| t.id == id).and_then(|t| t.celsius);
         let gpu_present = snap.temps.iter().any(|t| t.id == GPU_ID);
         let vrm_present = snap.temps.iter().any(|t| t.id == VRM_ID);
-        let cpu = self.cpu.observe(read(CPU_ID), true, dt);
-        let gpu = self.gpu.observe(read(GPU_ID), false, dt);
-        let vrm = self.vrm.observe(read(VRM_ID), false, dt);
+        let flat = self.cfg.profiles.iter().any(|p| p.name == self.cfg.active && p.flat);
+        let tau = if flat { FLAT_TAU_S } else { [RISE_TAU_S, FALL_TAU_S] };
+        let cpu = self.cpu.observe(read(CPU_ID), true, tau, dt);
+        let gpu = self.gpu.observe(read(GPU_ID), false, tau, dt);
+        let vrm = self.vrm.observe(read(VRM_ID), false, tau, dt);
 
         if cpu.lost {
             let why = if cpu.frozen { "frozen" } else { "lost" };
@@ -170,9 +181,13 @@ impl Control {
 
         // Abort latch: trips on a valid raw reading, clears only when every limit is 5 °C lower.
         let [max_cpu, max_gpu, max_vrm] = [CPU_ID, GPU_ID, VRM_ID].map(|id| snap.limit(id));
-        let trip = cpu.raw.is_some_and(|t| t >= max_cpu)
-            || gpu.raw.is_some_and(|t| t >= max_gpu)
-            || vrm.raw.is_some_and(|t| t >= max_vrm);
+        let above = |by: f32| {
+            [(cpu.raw, max_cpu), (gpu.raw, max_gpu), (vrm.raw, max_vrm)]
+                .iter()
+                .any(|(t, max)| t.is_some_and(|t| t >= max + by))
+        };
+        self.over_s = if above(0.0) { self.over_s + dt } else { 0.0 };
+        let trip = self.over_s >= ABORT_AFTER_S || above(ABORT_NOW_C);
         let cool = cpu.raw.is_some_and(|t| t < max_cpu - ABORT_MARGIN_C)
             && (!gpu_present || gpu.raw.is_some_and(|t| t < max_gpu - ABORT_MARGIN_C))
             && (!vrm_present || vrm.raw.is_some_and(|t| t < max_vrm - ABORT_MARGIN_C));
@@ -360,12 +375,8 @@ impl Control {
         let mut want = req.pct;
         if let Some(m) = model_fan {
             let rpm = m.rpm(want);
-            for band in &m.avoid {
-                let [lo, hi] = *band;
-                if rpm > lo && rpm < hi {
-                    want = m.percent(if rpm - lo <= hi - rpm { lo } else { hi });
-                    break;
-                }
+            if let Some([lo, hi]) = m.band(rpm) {
+                want = m.percent(if rpm - lo <= hi - rpm { lo } else { hi });
             }
         }
         if let Some(c) = &cfg {
@@ -426,7 +437,8 @@ impl Control {
         // Slew, the start kick, or no slew at all when the safety override is on.
         let d = if st.kick_s > 0.0 {
             st.kick_s -= ctx.dt;
-            st.cur
+            // The duty that started it in the calibration does not always start it again.
+            st.cur.max(START_KICK_PCT.min(cfg.as_ref().map_or(100.0, |c| c.max)))
         } else if req.hot && !started {
             st.cur = want;
             want
@@ -495,6 +507,8 @@ fn floor_of(c: Option<&FanCfg>) -> f32 {
         None => FLOOR_PUMP_PCT,
         Some(c) => {
             let role = match c.role {
+                // Measured: it keeps turning just above `stop`.
+                Role::Case if c.stop > 0.0 => (c.stop + 1.0).min(FLOOR_CPU_CASE_PCT),
                 Role::Cpu | Role::Case => FLOOR_CPU_CASE_PCT,
                 Role::Gpu => GPU_MIN_PCT,
                 Role::Pump | Role::Unknown => FLOOR_PUMP_PCT,
@@ -695,7 +709,7 @@ struct Seen {
 
 impl Sensor {
     /// Applies the validity rules to one reading. `freeze` is for the CPU only.
-    fn observe(&mut self, raw: Option<f32>, freeze: bool, dt: f32) -> Seen {
+    fn observe(&mut self, raw: Option<f32>, freeze: bool, [rise, fall]: [f32; 2], dt: f32) -> Seen {
         let raw = raw.filter(|t| t.is_finite() && (TEMP_MIN_C..=TEMP_MAX_C).contains(t));
         if let Some(t) = raw {
             self.repeats = if self.last_bits == Some(t.to_bits()) { self.repeats.saturating_add(1) } else { 0 };
@@ -714,7 +728,7 @@ impl Sensor {
             let f = match self.filtered {
                 None => t,
                 Some(f) => {
-                    let tau = if t > f { RISE_TAU_S } else { FALL_TAU_S };
+                    let tau = if t > f { rise } else { fall };
                     f + (t - f) * (1.0 - (-dt / tau).exp())
                 }
             };
@@ -906,6 +920,7 @@ mod tests {
                 gamma: 0.8,
                 stop_case,
                 stop_gpu: true,
+                flat: false,
                 apps: vec![],
                 fans: drives,
             }],
@@ -1338,6 +1353,7 @@ mod tests {
             let mut rig = Rig::new(&c, Some(&m), Sim::new(seed));
             let mut rng = seed;
             let mut clear_at = 0;
+            let mut over_s = 0.0;
             for sec in 0..(3 * 3600) {
                 if sec % 120 == 0 {
                     let load = |r: &mut u64| -> f32 {
@@ -1357,10 +1373,13 @@ mod tests {
                 }
                 rig.step();
                 let t = rig.last().clone();
-                let hot = temp(&t, CPU_ID).is_some_and(|c| c >= crate::limits::CPU)
-                    || temp(&t, GPU_ID).is_some_and(|c| c >= crate::limits::GPU)
-                    || temp(&t, VRM_ID).is_some_and(|c| c >= crate::limits::VRM);
-                if hot {
+                let over = |by: f32| {
+                    temp(&t, CPU_ID).is_some_and(|c| c >= crate::limits::CPU + by)
+                        || temp(&t, GPU_ID).is_some_and(|c| c >= crate::limits::GPU + by)
+                        || temp(&t, VRM_ID).is_some_and(|c| c >= crate::limits::VRM + by)
+                };
+                over_s = if over(0.0) { over_s + 1.0 } else { 0.0 };
+                if over_s >= ABORT_AFTER_S || over(ABORT_NOW_C) {
                     for (id, p) in &t.status.target {
                         assert_eq!(*p, 100.0, "seed {seed} t {sec}: {id} at {p} during an abort");
                     }
@@ -1453,6 +1472,25 @@ mod tests {
         rig.run(300);
         assert_eq!(rig.last().status.target["ite/3"], 0.0);
         assert_eq!(rig.last().status.alerts, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_band_at_the_top_does_not_take_full_speed_away() {
+        let mut m = model();
+        m.fans.iter_mut().find(|f| f.id == "ite/4").unwrap().avoid = vec![[1575.0, 1741.0]];
+        let mut cfg = Config::default();
+        for (hand, want) in [(100.0, 100.0), (99.0, 100.0), (94.0, 93.4)] {
+            cfg.profiles[1].fans.insert("ite/4".into(), Drive::Manual(hand));
+            let mut sim = Sim::new(5);
+            let mut c = Control::new(&cfg, Some(&m));
+            let mut s = Status::default();
+            for _ in 0..120 {
+                s = c.tick(&mut sim, 1.0);
+                sim.advance(1.0);
+            }
+            let got = s.target["ite/4"];
+            assert!((got - want).abs() < 0.6, "{hand}% by hand gives {got}%");
+        }
     }
 
     #[test]

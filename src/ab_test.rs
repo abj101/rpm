@@ -1,7 +1,7 @@
 //! Old calibration against new, to see whether the gains are real. Delete when that is settled.
 //! `--ab-make <baseline> <dir>` fits the new model to the recording that made the old curves, solves the same profiles
 //! with the same solver, and writes `<dir>/old`, `<dir>/new` and `<dir>/forecast.txt`. It touches no hardware.
-//! `--ab <dir> [profile]` runs both sets of curves on the real fans under the same full load: old, new, new, old.
+//! `--ab <dir> [profile]` runs both sets of curves on the real fans through the same changing loads, old then new.
 //! Run as administrator. A file called `stop` in the folder stops it. Then rpm starts as usual, with its own curves.
 
 use crate::{
@@ -70,6 +70,7 @@ fn recording(log: &str, m: &Model) -> Res<(Vec<Vec<Sample>>, f32)> {
             watts: [cpu_w, gpu_w],
             speeds: m.fans.iter().map(speed).collect::<Res<_>>()?,
             temps: [get("cpu=")?, get("nvml0=")?],
+            share: 1.0,
         });
     }
     let room = room.iter().sum::<f32>() / room.len().max(1) as f32;
@@ -191,8 +192,9 @@ solving the old model again, against the saved curves, at full load:"
     Ok(o)
 }
 
-/// Warm-up before the first phase, length of a phase, and the part at its end that counts. Seconds.
-const TIMES: [u64; 3] = [240, 420, 120];
+/// The loads: name, share of the CPU's threads, share of the GPU, seconds, and the seconds at its end that count.
+const STEPS: [(&str, f32, f32, u64, u64); 4] =
+    [("idle", 0.0, 0.0, 90, 40), ("game", 0.25, 1.0, 150, 60), ("full", 1.0, 1.0, 150, 60), ("CPU", 1.0, 0.0, 90, 40)];
 /// The load ends this far below the limits at which rpm itself puts all fans to 100%.
 const CUT: f32 = 1.0;
 /// Readings that do not change at all for this long are old ones.
@@ -222,16 +224,20 @@ pub fn run(dir: &str, profile: &str, sim: bool) -> i32 {
     i32::from(result.is_err())
 }
 
-/// Level of 4 s of sound, again and again, until the receiver is dropped.
+/// Level of 4 s of sound, again and again, until the receiver is dropped. After an error the microphone is opened again.
 fn ear(id: String) -> Receiver<Res<f32>> {
     let (tx, rx) = channel();
     spawn(move || {
-        let mut cap = audio::Capture::open(&id);
+        let mut cap = None;
         loop {
-            let r =
-                cap.as_mut().map_err(|e| e.clone()).and_then(|c| c.record(4.0)).map(|s| dsp::Spectrum::of(&s).level());
-            let end = r.is_err();
-            if tx.send(r).is_err() || end {
+            let r = match cap.take().map_or_else(|| audio::Capture::open(&id), Ok) {
+                Ok(mut c) => c.record(4.0).map(|s| dsp::Spectrum::of(&s).level()).inspect(|_| cap = Some(c)),
+                Err(e) => Err(e),
+            };
+            if r.is_err() {
+                sleep(Duration::from_secs(1));
+            }
+            if tx.send(r).is_err() {
                 break;
             }
         }
@@ -260,12 +266,8 @@ fn session(dir: &Path, profile: &str, sim: bool, log: &mut File) -> Res<String> 
     if !sets[0].0.profiles.iter().any(|p| p.name == profile) {
         return Err(format!("no profile called {profile}"));
     }
-    let [warm, phase, count] = if sim { [4, 6, 4] } else { TIMES };
-    let sound = if sim {
-        None
-    } else {
-        audio::list().unwrap_or_default().into_iter().find(|m| m.refuse.is_none()).map(|m| ear(m.id))
-    };
+    // Also in the simulation, to try the microphone.
+    let sound = audio::list().unwrap_or_default().into_iter().find(|m| m.refuse.is_none()).map(|m| ear(m.id));
     let app = App::start(
         sets[0].0.clone(),
         Some(sets[0].1.clone()),
@@ -273,15 +275,19 @@ fn session(dir: &Path, profile: &str, sim: bool, log: &mut File) -> Res<String> 
     );
     sleep(Duration::from_secs(4));
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let heat = if sim { None } else { Some(Load::start(threads, true)?) };
     let t0 = Instant::now();
     let (mut fresh, mut seen) = (Instant::now(), None);
-    // [cpu, gpu, cpu watts, gpu watts, room sensor, dB] of each phase.
+    // [cpu, gpu, cpu watts, gpu watts, room sensor, dB] of each step.
     let mut found = vec![];
-    for (k, which) in [0, 1, 1, 0].into_iter().enumerate() {
+    for (which, (step, cpu, gpu, secs, count)) in [0, 1].into_iter().flat_map(|w| STEPS.map(|s| (w, s))) {
         app.configure(&sets[which].0, Some(&sets[which].1));
-        let name = ["old", "new"][which];
-        let secs = phase + if k == 0 { warm } else { 0 };
+        let name = format!("{} {step}", ["old", "new"][which]);
+        let (secs, count) = if sim { (6, 4) } else { (secs, count) };
+        let heat = match (threads as f32 * cpu) as usize {
+            _ if sim => None,
+            0 if gpu == 0.0 => None,
+            n => Some(Load::start(n, gpu)?),
+        };
         let start = Instant::now();
         let (mut rows, mut heard, mut next) = (vec![], vec![], 1);
         while start.elapsed().as_secs() < secs {
@@ -312,8 +318,9 @@ fn session(dir: &Path, profile: &str, sim: bool, log: &mut File) -> Res<String> 
                 h.extend()?;
             }
             let counts = start.elapsed().as_secs() >= secs - count;
-            while let Some(Ok(l)) = sound.as_ref().and_then(|r| r.try_recv().ok()) {
-                if counts {
+            while let Some(l) = sound.as_ref().and_then(|r| r.try_recv().ok()) {
+                let _ = writeln!(log, "{}	{name}	sound {l:.2?}", t0.elapsed().as_secs());
+                if let (true, Ok(l)) = (counts, l) {
                     heard.push(l);
                 }
             }
@@ -331,46 +338,15 @@ fn session(dir: &Path, profile: &str, sim: bool, log: &mut File) -> Res<String> 
         heard.sort_by(f32::total_cmp);
         let mean = |i: usize| rows.iter().map(|r| r[i]).sum::<f32>() / rows.len().max(1) as f32;
         let db = heard.get(heard.len() / 2).copied().unwrap_or(f32::NAN);
-        found.push((which, [mean(0), mean(1), mean(2), mean(3), mean(4), db]));
-        let _ = writeln!(log, "PHASE {} {name}: {:?}", k + 1, found[k].1);
+        let v = [mean(0), mean(1), mean(2), mean(3), mean(4), db];
+        let _ = writeln!(log, "STEP {name}: {v:?}");
+        found.push((name, v));
     }
-    drop(heat);
     drop(app);
-    let mut o = format!("{profile}, full load, last {count} s of each {phase} s phase\n\n");
-    let _ = writeln!(o, "phase     CPU    GPU   CPU W  GPU W  room    sound dB");
-    for (k, (which, v)) in found.iter().enumerate() {
-        let name = ["old", "new"][*which];
-        let _ = writeln!(
-            o,
-            "{} {name}   {:5.1}  {:5.1}  {:5.0}  {:5.0}  {:5.1}  {:6.1}",
-            k + 1,
-            v[0],
-            v[1],
-            v[2],
-            v[3],
-            v[4],
-            v[5]
-        );
-    }
-    let p = sets[0].0.profiles.iter().find(|p| p.name == profile).ok_or("no profile")?;
-    let _ = writeln!(o, "\nceilings {:.0} / {:.0}", p.cpu_ceiling, p.gpu_ceiling);
-    for (which, name) in ["old", "new"].into_iter().enumerate() {
-        let of: Vec<_> = found.iter().filter(|f| f.0 == which).map(|f| f.1).collect();
-        let m: Vec<f32> = (0..6).map(|i| of.iter().map(|v| v[i]).sum::<f32>() / of.len() as f32).collect();
-        let (c, model) = &sets[which];
-        let drives = &c.profiles.iter().find(|p| p.name == profile).ok_or("no profile")?.fans;
-        let said = optimize::settle(model, drives, m[2], m[3]).map_or((f32::NAN, f32::NAN), |s| (s.0, s.1));
-        let _ = writeln!(
-            o,
-            "{name}: forecast {:.1} / {:.1}, measured {:.1} / {:.1}, off by {:+.1} / {:+.1}, sound {:.1} dB",
-            said.0,
-            said.1,
-            m[0],
-            m[1],
-            said.0 - m[0],
-            said.1 - m[1],
-            m[5]
-        );
+    let mut o = format!("{:18}  CPU    GPU  CPU W  GPU W   room  sound dB
+", profile);
+    for (name, [cpu, gpu, cw, gw, room, db]) in &found {
+        let _ = writeln!(o, "{name:16}{cpu:7.1}{gpu:7.1}{cw:7.0}{gw:7.0}{room:7.1}{db:10.1}");
     }
     Ok(o)
 }

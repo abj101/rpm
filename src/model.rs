@@ -78,7 +78,17 @@ pub struct Sample {
     pub watts: [f32; 2],
     pub speeds: Vec<f32>,
     pub temps: [f32; 2],
+    /// Share of the CPU's threads that have work.
+    pub share: f32,
 }
+
+/// Shares of the threads whose heat sits in few cores, and what that usually adds in °C per watt. 0: an idle PC. Only for
+/// the fit: a real CPU holds itself at some temperature then, so nothing can be told about other fan speeds.
+const FEW: [(f32, f64); 3] = [(0.5, 0.08), (0.25, 0.12), (0.0, 0.05)];
+/// How far from 24 °C a room may be, as a logarithm: some 4 °C.
+const ROOM_SPREAD: f64 = 0.15;
+/// How fast the chip itself follows its heat, in seconds.
+const DIE_TAU_S: f64 = 3.0;
 
 /// Expected error of one reading every 3 s, CPU and GPU. Far above the sensors' own, as neighbouring errors are alike.
 const LINE_SIGMA: [f64; 2] = [3.0, 1.6];
@@ -128,6 +138,16 @@ impl FanModel {
         }
         p.max(self.stop)
     }
+    /// The avoid band that `rpm` lies in, cut off at full speed. Never for a stopped fan, and never at full speed:
+    /// no noise is worth less than all the cooling there is.
+    pub fn band(&self, rpm: f32) -> Option<[f32; 2]> {
+        // By the same sum as the speeds asked about, so rounding cannot put 100% just below it.
+        let full = self.rpm(100.0);
+        if rpm <= 0.0 || rpm >= full {
+            return None;
+        }
+        self.avoid.iter().find(|b| (b[0]..=b[1]).contains(&rpm)).map(|b| [b[0], b[1].min(full)])
+    }
     /// dB at this RPM; `None` when stopped.
     pub fn db(&self, rpm: f32) -> Option<f32> {
         (rpm > 0.0).then(|| self.noise.a + self.noise.k * rpm.log10())
@@ -171,7 +191,7 @@ impl NoiseLaw {
     }
 }
 
-/// Section 5.5 in f64, shared by `Thermal::temps` and `Thermal::fit`.
+/// Section 5.5 in f64, for `Thermal::temps`.
 #[derive(Clone, Copy)]
 struct Coef {
     c0: f64,
@@ -219,98 +239,8 @@ impl Thermal {
         (cpu as f32, gpu as f32)
     }
 
-    /// Makes the model right where the PC was measured: `miss` is measured less predicted, in °C, at these watts. It goes
-    /// to the parts in proportion to their heat, so an idle PC is hardly corrected.
-    pub fn correct(&mut self, watts: [f32; 2], miss: [f32; 2]) {
-        self.a_cpu = (self.a_cpu + miss[0] / watts[0].max(1.0)).max(0.01);
-        self.a_gpu = (self.a_gpu + miss[1] / watts[1].max(1.0)).max(0.01);
-    }
-
-    /// Regularised least squares on the logarithms of the parameters. `sigma` is the expected error of a settled
-    /// temperature in °C. Returns the RMS error too.
-    pub fn fit(runs: &[Run], roles: &[Role], sigma: f32) -> Result<(Self, f32), String> {
-        if runs.is_empty() {
-            return Err("no cooling runs".into());
-        }
-        let cpu_fan = roles.iter().position(|r| *r == Role::Cpu).ok_or("no CPU fan")?;
-        let gpu_fan = roles.iter().position(|r| *r == Role::Gpu).ok_or("no GPU fan")?;
-        if !(sigma.is_finite() && sigma > 0.0) {
-            return Err("sigma must be positive".into());
-        }
-        for r in runs {
-            if r.speeds.len() != roles.len() {
-                return Err(format!("run has {} speeds for {} fans", r.speeds.len(), roles.len()));
-            }
-            if ![r.p_cpu, r.p_gpu, r.cpu, r.gpu].iter().chain(&r.speeds).all(|v| v.is_finite()) {
-                return Err("non-finite run data".into());
-            }
-        }
-        // Only case fans move air. CPU, pump and GPU fans sit on their own cooler and carry none.
-        let case: Vec<usize> = (0..roles.len()).filter(|&i| matches!(roles[i], Role::Case | Role::Unknown)).collect();
-        let m = case.len();
-        // Parameters: c0, one per case fan, a_cpu, b_cpu, a_gpu, b_gpu, w_gpu, room.
-        let mut prior = vec![6.0];
-        prior.extend(case.iter().map(|_| 7.0));
-        prior.extend([0.35, 0.16, 0.12, 0.11, 1.0, 24.0]);
-        let n = prior.len();
-        let s = f64::from(sigma);
-
-        let coef = |p: &[f64]| Coef {
-            c0: p[0],
-            a_cpu: p[m + 1],
-            b_cpu: p[m + 2],
-            a_gpu: p[m + 3],
-            b_gpu: p[m + 4],
-            w_gpu: p[m + 5],
-            room: p[m + 6],
-        };
-        // Residuals for log-parameters q: temperatures scaled by sigma, then the prior pull q / 0.5.
-        let resid = |q: &[f64]| -> Vec<f64> {
-            let p: Vec<f64> = prior.iter().zip(q).map(|(pr, x)| pr * x.exp()).collect();
-            let k = coef(&p);
-            let mut out = Vec::with_capacity(2 * runs.len() + n);
-            for r in runs {
-                let flow: f64 = case.iter().enumerate().map(|(j, &i)| p[1 + j] * f64::from(r.speeds[i])).sum();
-                let (t_cpu, t_gpu) = eq55(
-                    k,
-                    flow,
-                    f64::from(r.p_cpu),
-                    f64::from(r.p_gpu),
-                    f64::from(r.speeds[cpu_fan]),
-                    f64::from(r.speeds[gpu_fan]),
-                );
-                out.push((t_cpu - f64::from(r.cpu)) / s);
-                out.push((t_gpu - f64::from(r.gpu)) / s);
-            }
-            out.extend(q.iter().map(|x| x / 0.5));
-            out
-        };
-
-        let (q, r) = least_squares(vec![0.0; n], resid);
-        let p: Vec<f64> = prior.iter().zip(&q).map(|(pr, x)| pr * x.exp()).collect();
-        let mut c = vec![0.0; roles.len()];
-        for (j, &i) in case.iter().enumerate() {
-            c[i] = p[1 + j] as f32;
-        }
-        let th = Thermal {
-            room: p[n - 1] as f32,
-            c0: p[0] as f32,
-            c,
-            a_cpu: p[m + 1] as f32,
-            b_cpu: p[m + 2] as f32,
-            a_gpu: p[m + 3] as f32,
-            b_gpu: p[m + 4] as f32,
-            w_gpu: p[m + 5] as f32,
-            cpu_fan,
-            gpu_fan,
-        };
-        // RMS over the temperatures only: the first rows of the residual vector, scaled back to degC.
-        let temps = 2 * runs.len();
-        let rms = (r[..temps].iter().map(|v| v * v).sum::<f64>() / temps as f64).sqrt() * s;
-        Ok((th, rms as f32))
-    }
-
-    /// Like `fit`, but from everything that happened, so nothing needs to settle. Each part is one
+    /// Regularised least squares on the logarithms of the parameters, from everything that happened, so nothing needs to
+    /// settle. Each part is one
     /// stretch without gaps. The coolers and the case air follow `eq55` with their own delays: heat capacities in J/K, and
     /// seconds for the air. `room` is a sensor that reads the room. Without it, the test's constant heat cannot tell a
     /// warm room from a chip with a high resistance. Returns the RMS error of the CPU and of the GPU too.
@@ -330,16 +260,15 @@ impl Thermal {
         }
         let case: Vec<usize> = (0..roles.len()).filter(|&i| matches!(roles[i], Role::Case | Role::Unknown)).collect();
         let m = case.len();
-        // As in `fit`, then the heat capacities of the CPU and GPU cooler and the delay of the air.
+        // c0, one per case fan, a_cpu, b_cpu, a_gpu, b_gpu, w_gpu, room, then the heat capacities of the CPU and GPU cooler and the delay of the air.
         let mut prior = vec![6.0];
         prior.extend(case.iter().map(|_| 7.0));
         prior.extend([0.35, 0.16, 0.12, 0.11, 1.0, f64::from(room.unwrap_or(24.0)), 150.0, 300.0, 90.0]);
+        prior.extend(FEW.map(|f| f.1));
         let n = prior.len();
-        let mut spread = vec![0.5; n - 3];
-        spread.extend([1.0; 3]);
-        if room.is_some() {
-            spread[m + 6] = 0.05;
-        }
+        let mut spread = vec![0.5; n - 6];
+        spread.extend([1.0; 6]);
+        spread[m + 6] = if room.is_some() { 0.05 } else { ROOM_SPREAD };
         let params = |q: &[f64]| -> Vec<f64> { prior.iter().zip(q).map(|(p, x)| p * x.exp()).collect() };
         // Temperature errors in degC. After the parameters, `q` has the warmth of air and coolers at each part's start.
         let errors = |q: &[f64]| -> Vec<[f64; 2]> {
@@ -347,6 +276,7 @@ impl Thermal {
             let mut out = Vec::with_capacity(count);
             for (part, start) in parts.iter().zip(q[n..].chunks(3)) {
                 let mut x = [start[0], start[1], start[2]];
+                let mut die = None;
                 let mut last = part[0].t;
                 for s in part {
                     let [pc, pg] = s.watts.map(f64::from);
@@ -360,8 +290,12 @@ impl Thermal {
                     for ((x, goal), tau) in x.iter_mut().zip(goal).zip(tau) {
                         *x -= (goal - *x) * (-dt / tau).exp_m1();
                     }
+                    let few = FEW.iter().position(|f| f.0 == s.share).map_or(0.0, |i| p[m + 10 + i]);
+                    let goal = pc * (p[m + 1] + few);
+                    let d = die.map_or(goal, |d| goal + (d - goal) * (-dt / DIE_TAU_S).exp());
+                    die = Some(d);
                     out.push([
-                        p[m + 6] + x[0] + pc * p[m + 1] + x[1] - f64::from(s.temps[0]),
+                        p[m + 6] + x[0] + d + x[1] - f64::from(s.temps[0]),
                         p[m + 6] + p[m + 5] * x[0] + pg * p[m + 3] + x[2] - f64::from(s.temps[1]),
                     ]);
                 }
@@ -485,78 +419,6 @@ fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     Some(b)
 }
 
-/// Settled temperature of each run from its `[seconds, celsius]` samples: `T(t) = Tinf - A * exp(-t / tau)`,
-/// one `tau` (5-300 s) shared by all runs. Returns `tau` and one `Tinf` per run.
-pub fn settle(runs: &[Vec<[f32; 2]>]) -> Result<(f32, Vec<f32>), String> {
-    if runs.is_empty() {
-        return Err("no cooling runs".into());
-    }
-    for r in runs {
-        if r.len() < 5 {
-            return Err(format!("run has {} samples, need 5", r.len()));
-        }
-        if !r.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
-            return Err("non-finite sample".into());
-        }
-    }
-    // For a fixed tau the model is linear: T = Tinf + C * exp(-t / tau), with A = -C.
-    // Solve each run by centred least squares and return the squared error with its Tinf values.
-    let fit_tau = |tau: f64| -> (f64, Vec<f64>) {
-        let mut sse = 0.0;
-        let mut tinf = Vec::with_capacity(runs.len());
-        for r in runs {
-            let e: Vec<f64> = r.iter().map(|p| (-f64::from(p[0]) / tau).exp()).collect();
-            let y: Vec<f64> = r.iter().map(|p| f64::from(p[1])).collect();
-            let n = r.len() as f64;
-            let (me, my) = (e.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
-            let sxx: f64 = e.iter().map(|v| (v - me).powi(2)).sum();
-            let sxy: f64 = e.iter().zip(&y).map(|(v, w)| (v - me) * (w - my)).sum();
-            // A run with no spread in its times has no shape to fit: take the mean, A = 0.
-            let c = if sxx > 0.0 { sxy / sxx } else { 0.0 };
-            let t0 = my - c * me;
-            sse += e.iter().zip(&y).map(|(v, w)| (w - t0 - c * v).powi(2)).sum::<f64>();
-            tinf.push(t0);
-        }
-        (sse, tinf)
-    };
-    // Coarse log grid over 5-300 s, then golden section between the neighbours of the best grid point.
-    let grid: Vec<f64> = (0..=100).map(|i| 5.0 * 60f64.powf(f64::from(i) / 100.0)).collect();
-    let best = (0..grid.len()).min_by(|&i, &j| fit_tau(grid[i]).0.total_cmp(&fit_tau(grid[j]).0)).unwrap_or(0);
-    let (mut lo, mut hi) = (grid[best.saturating_sub(1)], grid[(best + 1).min(grid.len() - 1)]);
-    let phi = (5f64.sqrt() - 1.0) / 2.0;
-    for _ in 0..60 {
-        let c = hi - phi * (hi - lo);
-        let d = lo + phi * (hi - lo);
-        if fit_tau(c).0 < fit_tau(d).0 {
-            hi = d;
-        } else {
-            lo = c;
-        }
-    }
-    let mut tau = (lo + hi) / 2.0;
-    // Readings that jump about hardly tell one `tau` from another, and a long one then invents temperatures that were
-    // never near. So the shortest that the data cannot tell from the best (2 sigma). Neighbouring errors that are
-    // alike, with correlation `rho`, count as fewer samples.
-    let (best, tinf) = fit_tau(tau);
-    let (mut same, mut all, mut n) = (0.0, 0.0, 0.0);
-    for (r, t0) in runs.iter().zip(&tinf) {
-        let e: Vec<f64> = r.iter().map(|p| (-f64::from(p[0]) / tau).exp()).collect();
-        let d: Vec<f64> = r.iter().map(|p| f64::from(p[1]) - t0).collect();
-        let c = e.iter().zip(&d).map(|(e, d)| e * d).sum::<f64>() / e.iter().map(|e| e * e).sum::<f64>();
-        let res: Vec<f64> = e.iter().zip(&d).map(|(e, d)| d - c * e).collect();
-        same += res.windows(2).map(|w| w[0] * w[1]).sum::<f64>();
-        all += res.iter().map(|v| v * v).sum::<f64>();
-        n += res.len() as f64;
-    }
-    let rho = if all > 0.0 { (same / all).clamp(0.0, 0.99) } else { 0.0 };
-    let enough = best * (1.0 + 4.0 * (1.0 + rho) / (n * (1.0 - rho)));
-    if let Some(&short) = grid.iter().find(|&&t| fit_tau(t).0 <= enough) {
-        tau = tau.min(short);
-    }
-    let (_, tinf) = fit_tau(tau);
-    Ok((tau as f32, tinf.into_iter().map(|v| v as f32).collect()))
-}
-
 /// `[rpm, dB]` interpolated at `rpm`; 0 outside the table and for a stopped fan.
 fn tone_db(tones: &[[f32; 2]], rpm: f32) -> f32 {
     match (tones.first(), tones.last()) {
@@ -641,6 +503,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn full_speed_is_never_in_a_band() {
+        // A real fan whose upper band reaches past full speed.
+        let mut f =
+            fan(Role::Case, vec![[13.0, 315.27322], [40.0, 827.2059], [65.0, 1186.2917], [100.0, 1577.1028]], 13.0);
+        f.avoid = vec![[785.8456, 868.5661], [1498.2477, 1655.9579]];
+        assert_eq!(f.band(f.rpm(100.0)), None);
+        assert_eq!(f.band(0.0), None);
+        assert_eq!(f.band(f.rpm(50.0)), None);
+        assert_eq!(f.band(f.rpm(40.0)), Some([785.8456, 868.5661]));
+        // The way out upwards is full speed, not a speed the fan cannot reach.
+        let [lo, hi] = f.band(f.rpm(98.0)).unwrap();
+        assert!(lo == 1498.2477 && (f.percent(hi) - 100.0).abs() < 0.01);
+    }
+
     fn model(fans: Vec<FanModel>) -> Model {
         let thermal = Thermal {
             room: 24.0,
@@ -676,170 +553,57 @@ mod tests {
         }
     }
 
-    /// The 8 Plackett-Burman runs of calibration_sim.py: 7 cyclic shifts of g, then all low.
-    fn design() -> Vec<Vec<f32>> {
-        let g = [1, 1, 1, 0, 1, 0, 0];
-        let lo = [0.35, 0.4, 0.35, 0.4, 0.4, 0.35];
-        let hi = [0.8, 0.85, 0.7, 0.85, 0.85, 0.75];
-        (0..8).map(|i| (0..6).map(|j| if i < 7 && g[(j + 7 - i) % 7] == 1 { hi[j] } else { lo[j] }).collect()).collect()
-    }
-
+    /// The heat test of a calibration on PCs as slow as a real one: coolers of 550 and 260 J/K, air 150 s.
     #[test]
-    fn monte_carlo_matches_section_5_5() {
-        let mut rng = Rng(1);
-        let roles = [Role::Cpu, Role::Case, Role::Case, Role::Case, Role::Case, Role::Gpu];
-        let lo = [0.35f32, 0.4, 0.35, 0.4, 0.4, 0.35];
-        let hi = [0.8f32, 0.85, 0.7, 0.85, 0.85, 0.75];
-        let runs_speeds = design();
-        // Section 5.5 table: average error on unseen settings, per sensor error.
-        for (sd, table_mae) in [(0.5f64, 0.7f32), (1.0, 0.9), (2.0, 1.1)] {
-            let (mut maes, mut p95s) = (Vec::new(), Vec::new());
-            for _ in 0..60 {
-                let t = truth(&mut rng);
-                let mut runs = Vec::new();
-                for sp in &runs_speeds {
-                    let (cpu, gpu) = t.temps(75.0, 105.0, sp);
-                    runs.push(Run {
-                        p_cpu: 75.0,
-                        p_gpu: 105.0,
-                        speeds: sp.clone(),
-                        cpu: cpu + rng.normal(sd) as f32,
-                        gpu: gpu + rng.normal(sd) as f32,
-                    });
-                }
-                let (fit, _) = Thermal::fit(&runs, &roles, sd as f32).unwrap();
-                let held_out: Vec<Vec<f32>> = (0..300)
-                    .map(|_| (0..6).map(|j| rng.uniform(f64::from(lo[j]), f64::from(hi[j])) as f32).collect())
-                    .collect();
-                let mut errs = Vec::new();
-                for (a, b) in [(75.0, 105.0), (75.0, 15.0), (30.0, 105.0)] {
-                    for sp in &held_out {
-                        let (tc, tg) = t.temps(a, b, sp);
-                        let (fc, fg) = fit.temps(a, b, sp);
-                        errs.push((fc - tc).abs());
-                        errs.push((fg - tg).abs());
-                    }
-                }
-                maes.push(errs.iter().sum::<f32>() / errs.len() as f32);
-                errs.sort_by(|x, y| x.total_cmp(y));
-                p95s.push(errs[errs.len() * 95 / 100]);
-            }
-            let mae = maes.iter().sum::<f32>() / 60.0;
-            let p95 = p95s.iter().sum::<f32>() / 60.0;
-            let worst = p95s.iter().copied().fold(0.0, f32::max);
-            println!("sd {sd} C: MAE {mae:.2} C (table {table_mae}), mean p95 {p95:.2} C, worst p95 {worst:.2} C");
-            assert!(mae <= table_mae * 1.2, "sd {sd}: MAE {mae} is more than 20% above the table {table_mae}");
-        }
-    }
-
-    /// The 8 runs of a real calibration on PCs as slow as a real one: coolers of 550 and 260 J/K, air 150 s.
-    #[test]
-    fn one_timeline_beats_settling_run_by_run() {
+    fn four_minutes_of_heat_tell_the_settled_temperatures() {
         let mut rng = Rng(5);
         let roles = [Role::Cpu, Role::Case, Role::Case, Role::Case, Role::Case, Role::Gpu];
-        let w = [100.0, 115.0f32];
-        let mut sums = [0.0f32; 2];
+        // Seconds, share of the threads, watts, and speeds of the CPU, case and GPU fans.
+        let plan = [
+            (100, 0.0, [45.0, 15.0], [0.6, 0.5, 0.5]),
+            (55, 1.0, [100.0, 115.0f32], [0.85, 0.5, 0.65f32]),
+            (60, 1.0, [100.0, 115.0], [0.5, 0.25, 0.35]),
+            (40, 1.0, [100.0, 115.0], [0.5, 0.6, 0.35]),
+            (45, 0.5, [95.0, 15.0], [0.5, 0.25, 0.35]),
+            (35, 0.25, [80.0, 115.0], [0.85, 0.25, 0.65]),
+            (90, 1.0, [100.0, 115.0], [0.55, 0.25, 0.35]),
+        ];
+        let all = |[c, case, g]: [f32; 3]| vec![c, case, case, case, case, g];
+        let (mut sum, mut count) = (0.0f32, 0.0f32);
         for _ in 0..20 {
             let t = truth(&mut rng);
+            let few = [0.05 + 0.06 * rng.unit() as f32, 0.08 + 0.08 * rng.unit() as f32, 0.05];
+            let extra = |share: f32| FEW.iter().position(|f| f.0 == share).map_or(0.0, |i| few[i]);
             let film = |b: f32, n: f32| f64::from(b / n.max(0.1).powf(0.8));
             let (mut x, mut noise) = ([8.0, 5.0, 2.0f64], [0.0f64; 2]);
-            let (mut line, mut logs, mut runs, mut now) = (vec![], [vec![], vec![]], vec![], 0.0f32);
-            for (k, sp) in design().iter().rev().enumerate() {
-                let secs = if k == 0 { 72 } else { 48 };
-                let mut log = [vec![], vec![]];
-                for s in 1..=secs {
+            let (mut line, mut now) = (vec![], 0.0f32);
+            for (secs, share, w, sp) in plan {
+                let sp = all(sp);
+                for _ in 0..secs {
                     now += 1.0;
-                    let flow: f32 = t.c.iter().zip(sp).map(|(c, n)| c * n).sum();
+                    let flow: f32 = t.c.iter().zip(&sp).map(|(c, n)| c * n).sum();
                     let (rc, rg) = (film(t.b_cpu, sp[0]), film(t.b_gpu, sp[5]));
                     let goal = [f64::from((w[0] + w[1]) / (t.c0 + flow)), f64::from(w[0]) * rc, f64::from(w[1]) * rg];
                     for ((x, g), tau) in x.iter_mut().zip(goal).zip([150.0, 550.0 * rc, 260.0 * rg]) {
                         *x += (g - *x) * (1.0 - (-1.0 / tau).exp());
                     }
                     noise = [0.8 * noise[0] + rng.normal(0.9), 0.8 * noise[1] + rng.normal(0.35)];
-                    let cpu = f64::from(t.room + w[0] * t.a_cpu) + x[0] + x[1] + noise[0];
+                    let cpu = f64::from(t.room + w[0] * (t.a_cpu + extra(share))) + x[0] + x[1] + noise[0];
                     let gpu = f64::from(t.room + w[1] * t.a_gpu) + f64::from(t.w_gpu) * x[0] + x[2] + noise[1];
                     let temps = [cpu.round() as f32, gpu.round() as f32];
-                    line.push(Sample { t: now, watts: w, speeds: sp.clone(), temps });
-                    if s > 12 {
-                        (0..2).for_each(|i| log[i].push([s as f32, temps[i]]));
-                    }
+                    line.push(Sample { t: now, watts: w, speeds: sp.clone(), temps, share });
                 }
-                let [c, g] = log;
-                logs[0].push(c);
-                logs[1].push(g);
-                runs.push(Run { p_cpu: w[0], p_gpu: w[1], speeds: sp.clone(), cpu: 0.0, gpu: 0.0 });
             }
-            let (cpu, gpu) = (settle(&logs[0]).unwrap().1, settle(&logs[1]).unwrap().1);
-            for ((r, c), g) in runs.iter_mut().zip(cpu).zip(gpu) {
-                (r.cpu, r.gpu) = (c, g);
-            }
-            let old = Thermal::fit(&runs, &roles, 1.0).unwrap().0;
-            let new = Thermal::fit_line(&[line], &roles, Some(t.room + rng.normal(0.7) as f32)).unwrap().0;
-            for _ in 0..50 {
-                let sp: Vec<f32> = (0..6).map(|_| rng.uniform(0.35, 0.85) as f32).collect();
-                let want = t.temps(w[0], w[1], &sp);
-                for (sum, th) in sums.iter_mut().zip([&old, &new]) {
-                    let got = th.temps(w[0], w[1], &sp);
-                    *sum += ((got.0 - want.0).abs() + (got.1 - want.1).abs()) / 2000.0;
-                }
+            let (fit, _) = Thermal::fit_line(&[line], &roles, None).unwrap();
+            for (.., w, sp) in plan {
+                let (want, got) = (t.temps(w[0], w[1], &all(sp)), fit.temps(w[0], w[1], &all(sp)));
+                sum += (got.0 - want.0).abs() + (got.1 - want.1).abs();
+                count += 2.0;
             }
         }
-        println!("average error at full load: settle and fit {:.2} C, one timeline {:.2} C", sums[0], sums[1]);
-        assert!(sums[1] < 1.0 && sums[0] > 1.3 * sums[1], "{sums:?}");
+        println!("average error {:.2} C", sum / count);
+        assert!(sum / count < 1.8, "{}", sum / count);
         assert!(Thermal::fit_line(&[vec![]], &roles, None).is_err());
-    }
-
-    #[test]
-    fn a_correction_is_exact_where_measured_and_small_at_idle() {
-        let mut t = truth(&mut Rng(3));
-        let sp = [0.5f32; 6];
-        let (was, idle) = (t.temps(100.0, 115.0, &sp), t.temps(40.0, 15.0, &sp));
-        t.correct([100.0, 115.0], [2.0, -1.5]);
-        let (now, now_idle) = (t.temps(100.0, 115.0, &sp), t.temps(40.0, 15.0, &sp));
-        assert!((now.0 - was.0 - 2.0).abs() < 0.01 && (now.1 - was.1 + 1.5).abs() < 0.01);
-        assert!((now_idle.0 - idle.0 - 0.8).abs() < 0.01 && (now_idle.1 - idle.1).abs() < 0.3);
-        t.correct([100.0, 115.0], [-500.0, -500.0]);
-        assert!(t.a_cpu > 0.0 && t.a_gpu > 0.0);
-    }
-
-    #[test]
-    fn settle_recovers_tinf_from_noisy_runs() {
-        let mut rng = Rng(7);
-        let mut runs = Vec::new();
-        for i in 0..8 {
-            let tinf = 60.0 + 3.0 * f64::from(i);
-            let mut run = Vec::new();
-            for t in 1..=60 {
-                let t = f64::from(t);
-                let y = tinf - (10.0 + f64::from(i)) * (-t / 40.0).exp() + rng.normal(0.3);
-                run.push([t as f32, y as f32]);
-            }
-            runs.push(run);
-        }
-        // A run that hardly changes: A is about 0 and its Tinf is its level.
-        runs.push((1..=60).map(|t| [t as f32, 40.0 + rng.normal(0.1) as f32]).collect());
-        let (tau, tinf) = settle(&runs).unwrap();
-        println!("settle: tau {tau:.1} s, Tinf {tinf:?}");
-        assert!((tau - 40.0).abs() < 5.0);
-        for (i, t) in tinf.iter().take(8).enumerate() {
-            assert!((t - (60.0 + 3.0 * i as f32)).abs() < 0.5, "run {i}: {t}");
-        }
-        assert!((tinf[8] - 40.0).abs() < 0.5);
-        assert!(settle(&[vec![[1.0, 40.0]; 4]]).is_err());
-    }
-
-    #[test]
-    fn settle_does_not_dream_up_temperatures() {
-        // CPU of the dev PC in two cooling runs, every 4 s from second 12. The load was constant.
-        let runs: Vec<Vec<[f32; 2]>> = [
-            [76, 76, 76, 75, 75, 75, 74, 73, 73, 73, 73, 72, 72, 74, 74, 74],
-            [74, 75, 75, 74, 74, 74, 75, 75, 75, 75, 78, 78, 78, 79, 79, 79],
-        ]
-        .iter()
-        .map(|r| r.iter().enumerate().map(|(i, &t)| [12.0 + 4.0 * i as f32, t as f32]).collect())
-        .collect();
-        let (_, tinf) = settle(&runs).unwrap();
-        assert!((70.0..75.0).contains(&tinf[0]) && (76.0..82.0).contains(&tinf[1]), "{tinf:?}");
     }
 
     #[test]
@@ -911,13 +675,6 @@ mod tests {
         let t = truth(&mut Rng(3));
         let (c, g) = t.temps(75.0, 105.0, &[0.0; 6]);
         assert!(c.is_finite() && g.is_finite());
-
-        let run = Run { p_cpu: 75.0, p_gpu: 105.0, speeds: vec![0.5; 6], cpu: 60.0, gpu: 60.0 };
-        let no_cpu = [Role::Case, Role::Case, Role::Case, Role::Case, Role::Case, Role::Gpu];
-        assert!(Thermal::fit(std::slice::from_ref(&run), &no_cpu, 1.0).is_err());
-        assert!(Thermal::fit(&[], &[Role::Cpu, Role::Gpu], 1.0).is_err());
-        let bad = Run { cpu: f32::NAN, ..run };
-        assert!(Thermal::fit(&[bad], &[Role::Cpu, Role::Gpu], 1.0).is_err());
     }
 
     #[test]

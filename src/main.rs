@@ -20,6 +20,7 @@ mod optimize;
 mod rig;
 mod shell;
 mod ui;
+mod unmix;
 mod watchdog;
 mod watchdog_test;
 
@@ -48,6 +49,9 @@ fn main() {
         ["--gpu-hold"] => std::process::exit(gpu_test::hold()),
         ["--gpu-restore", dir] => std::process::exit(gpu_test::restore_only(dir)),
         ["--calibrate", dir] => std::process::exit(cal_test::run(dir)),
+        ["--validate", dir] => std::process::exit(calibrate::validate::run(dir, false)),
+        ["--validate-cpu", dir] => std::process::exit(calibrate::validate::run(dir, true)),
+        ["--log", dir] => std::process::exit(calibrate::validate::log(dir)),
         ["--ab-make", base, dir] => std::process::exit(ab_test::make(base, dir)),
         ["--ab", dir] => std::process::exit(ab_test::run(dir, "Balanced", false)),
         ["--ab", dir, "sim"] => std::process::exit(ab_test::run(dir, "Balanced", true)),
