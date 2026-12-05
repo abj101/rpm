@@ -4,7 +4,7 @@ use crate::{
     audio::Capture,
     config::{Config, Drive, FanCfg, Profile, Role},
     dsp,
-    hw::{Fan, Hw, Mode, Res, Snapshot, sim::Sim},
+    hw::{CPU_FANS, Fan, Hw, Mode, Res, Snapshot, sim::Sim},
     limits,
     load::Load,
     model::{FanModel, Model, NoiseLaw, Run, Sample, Thermal},
@@ -791,7 +791,7 @@ impl Cal<'_, '_> {
                 role: match listed {
                     Some(c) => c.role,
                     None if f.id.starts_with("nvml") => Role::Gpu,
-                    None if f.id == "ite/0" => Role::Cpu,
+                    None if CPU_FANS.contains(&f.id.as_str()) => Role::Cpu,
                     None => Role::Case,
                 },
                 members: vec![f.id.clone()],
@@ -835,7 +835,7 @@ impl Cal<'_, '_> {
             units[a].members.extend(extra.members);
         }
         if !units.iter().any(|u| u.role == Role::Cpu) {
-            return fail("No CPU fan was found (ite/0). Calibration needs it to model the CPU.");
+            return fail("No CPU fan was found (ite/0 or nct/1). Calibration needs it to model the CPU.");
         }
         if !units.iter().any(|u| u.role == Role::Gpu) {
             return fail("No NVIDIA GPU fan was found. Calibration needs the GPU fans to model the GPU.");

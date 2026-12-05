@@ -7,6 +7,7 @@
 use crate::hw::{
     Res,
     ite::{Ite, Saved},
+    nct::{self, Nct},
     nvml::Nvml,
 };
 use std::{
@@ -33,6 +34,7 @@ pub const HUNG: u32 = 70;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Taken {
     Board(Saved),
+    Nct(nct::Saved),
     Gpu { gpu: usize, fan: u32 },
 }
 
@@ -41,6 +43,7 @@ impl Taken {
     pub fn fan(&self) -> String {
         match self {
             Taken::Board(s) => format!("ite/{}", s.channel()),
+            Taken::Nct(s) => format!("nct/{}", s.channel()),
             Taken::Gpu { gpu, fan } => format!("nvml{gpu}/{fan}"),
         }
     }
@@ -48,6 +51,7 @@ impl Taken {
     pub fn to_text(&self) -> String {
         match self {
             Taken::Board(s) => format!("board {}", s.to_text()),
+            Taken::Nct(s) => format!("nct {}", s.to_text()),
             Taken::Gpu { gpu, fan } => format!("gpu {gpu} {fan}"),
         }
     }
@@ -55,6 +59,7 @@ impl Taken {
     pub fn parse(line: &str) -> Option<Self> {
         match line.split_once(' ')? {
             ("board", s) => Saved::parse(s).map(Taken::Board),
+            ("nct", s) => nct::Saved::parse(s).map(Taken::Nct),
             ("gpu", s) => {
                 let (gpu, fan) = s.split_once(' ')?;
                 Some(Taken::Gpu { gpu: gpu.parse().ok()?, fan: fan.parse().ok()? })
@@ -217,12 +222,13 @@ pub fn restore(mut taken: Vec<Taken>) -> Res<()> {
     taken.sort_by_key(|t| matches!(t, Taken::Gpu { .. }));
     let mut last = String::new();
     for _ in 0..100 {
-        let (ite, nvml) = (OnceCell::new(), OnceCell::new());
+        let (ite, nct, nvml) = (OnceCell::new(), OnceCell::new(), OnceCell::new());
         taken.retain(|t| {
             let r = match t {
                 Taken::Board(s) => {
                     ite.get_or_init(Ite::open).as_ref().map_err(String::clone).and_then(|i| i.restore(s))
                 }
+                Taken::Nct(s) => nct.get_or_init(Nct::open).as_ref().map_err(String::clone).and_then(|n| n.restore(s)),
                 Taken::Gpu { gpu, fan } => {
                     nvml.get_or_init(Nvml::open).as_ref().map_err(String::clone).and_then(|n| n.auto(*gpu, *fan))
                 }

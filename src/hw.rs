@@ -3,6 +3,7 @@
 mod amd;
 mod intel;
 pub mod ite;
+pub mod nct;
 pub mod nvml;
 mod pawnio;
 pub mod sim;
@@ -19,6 +20,9 @@ use std::{
 };
 
 pub type Res<T> = Result<T, String>;
+
+/// The CPU header of each motherboard chip. Nuvoton names its channel 1 CPUFAN.
+pub const CPU_FANS: [&str; 2] = ["ite/0", "nct/1"];
 
 /// `None` always means "invalid or unavailable". Never substitute 0.
 #[derive(Clone, Debug)]
@@ -92,6 +96,7 @@ enum Cpu {
 
 pub struct Real {
     pub ite: Option<ite::Ite>,
+    nct: Option<nct::Nct>,
     cpu: Option<Cpu>,
     pub gpu: Option<nvml::Nvml>,
     dog: Option<Watchdog>,
@@ -109,13 +114,16 @@ impl Real {
     pub fn open() -> Self {
         let mut problems = Vec::new();
         let mut keep = |what: &str, e: String| problems.push(format!("{what}: {e}"));
-        let ite = ite::Ite::open().map_err(|e| keep("Motherboard", e)).ok();
+        let (ite, nct) = match ite::Ite::open() {
+            Ok(i) => (Some(i), None),
+            Err(ite) => (None, nct::Nct::open().map_err(|e| keep("Motherboard", format!("{ite}; {e}"))).ok()),
+        };
         let cpu = match amd::Cpu::open() {
             Ok(c) => Some(Cpu::Amd(c)),
             Err(amd) => intel::Cpu::open().map(Cpu::Intel).map_err(|e| keep("CPU", format!("{amd}; {e}"))).ok(),
         };
         let gpu = nvml::Nvml::open().map_err(|e| keep("NVIDIA GPU", e)).ok();
-        Self { ite, cpu, gpu, dog: None, taken: BTreeMap::new(), note: None, stale: false, problems }
+        Self { ite, nct, cpu, gpu, dog: None, taken: BTreeMap::new(), note: None, stale: false, problems }
     }
 
     /// For the app. `note` is a file that says which fans rpm holds and how to give them back.
@@ -171,6 +179,10 @@ impl Real {
         self.ite.as_ref().ok_or_else(|| "no access to the motherboard fans".into())
     }
 
+    fn nuvoton(&self) -> Res<&nct::Nct> {
+        self.nct.as_ref().ok_or_else(|| "no access to the motherboard fans".into())
+    }
+
     fn card(&self) -> Res<&nvml::Nvml> {
         self.gpu.as_ref().ok_or_else(|| "no access to the GPU fans".into())
     }
@@ -186,6 +198,7 @@ impl Real {
         self.recover()?;
         let t = match parse(fan).ok_or_else(|| format!("no fan called {fan}"))? {
             Dev::Board(ch) => Taken::Board(self.board()?.save(ch)?),
+            Dev::Nct(ch) => Taken::Nct(self.nuvoton()?.save(ch)?),
             Dev::Gpu(gpu, fan) => {
                 self.card()?.range(gpu)?;
                 Taken::Gpu { gpu, fan }
@@ -218,6 +231,9 @@ impl Hw for Real {
         if let Some(i) = &self.ite {
             i.read(&mut s);
         }
+        if let Some(n) = &self.nct {
+            n.read(&mut s);
+        }
         s
     }
 
@@ -225,6 +241,7 @@ impl Hw for Real {
         self.take(fan)?;
         match parse(fan).unwrap() {
             Dev::Board(ch) => self.board()?.set(ch, percent),
+            Dev::Nct(ch) => self.nuvoton()?.set(ch, percent),
             Dev::Gpu(gpu, fan) => self.card()?.set(gpu, fan, percent),
         }
     }
@@ -233,6 +250,7 @@ impl Hw for Real {
         match self.taken.get(fan) {
             None => return Ok(()),
             Some(Taken::Board(s)) => self.board()?.restore(s)?,
+            Some(Taken::Nct(s)) => self.nuvoton()?.restore(s)?,
             Some(Taken::Gpu { gpu, fan }) => self.card()?.auto(*gpu, *fan)?,
         }
         self.taken.remove(fan);
@@ -256,6 +274,7 @@ impl Hw for Real {
 #[derive(Debug, PartialEq)]
 enum Dev {
     Board(usize),
+    Nct(usize),
     Gpu(usize, u32),
 }
 
@@ -264,12 +283,13 @@ fn held(note: &str, still: impl Fn(&str) -> bool) -> Vec<Taken> {
     note.lines().filter_map(Taken::parse).filter(|t| still(&t.fan())).collect()
 }
 
-/// Fan ids as made by `ite` and `nvml`.
+/// Fan ids as made by `ite`, `nct` and `nvml`.
 fn parse(fan: &str) -> Option<Dev> {
     let (dev, n) = fan.split_once('/')?;
     match dev.strip_prefix("nvml") {
         Some(gpu) => Some(Dev::Gpu(gpu.parse().ok()?, n.parse().ok()?)),
         None if dev == "ite" => Some(Dev::Board(n.parse().ok().filter(|&c| c < 6)?)),
+        None if dev == "nct" => Some(Dev::Nct(n.parse().ok().filter(|&c| c < 7)?)),
         None => None,
     }
 }
@@ -284,10 +304,12 @@ mod tests {
 gpu 0 0
 gpu 0 1
 board 9
+nct 1 64 80
+nct 1 15 80
 junk
 ";
         let got = held(note, |id| id != "nvml0/0");
-        assert_eq!(got.iter().map(Taken::fan).collect::<Vec<_>>(), ["ite/3", "nvml0/1"]);
+        assert_eq!(got.iter().map(Taken::fan).collect::<Vec<_>>(), ["ite/3", "nvml0/1", "nct/1"]);
         assert!(held(note, |_| false).is_empty());
     }
 
@@ -295,7 +317,8 @@ junk
     fn parses_fan_ids() {
         assert_eq!(parse("ite/3"), Some(Dev::Board(3)));
         assert_eq!(parse("nvml0/1"), Some(Dev::Gpu(0, 1)));
-        for bad in ["ite/6", "ite/temp4", "nvml/0", "cpu", ""] {
+        assert_eq!(parse("nct/6"), Some(Dev::Nct(6)));
+        for bad in ["ite/6", "ite/temp4", "nct/7", "nct/temp0", "nvml/0", "cpu", ""] {
             assert_eq!(parse(bad), None);
         }
     }
