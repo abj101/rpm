@@ -58,7 +58,7 @@ pub fn gpu(name: &str, own: Option<f32>) -> f32 {
 // ponytail: the config does not say which chip it was made for, so ceilings never go back up after an upgrade.
 pub fn fit(cfg: &mut Config, s: &Snapshot) -> bool {
     let before = cfg.clone();
-    let (cpu, gpu) = (s.limit("cpu"), s.limit("nvml0"));
+    let (cpu, gpu) = (s.limit("cpu"), s.limit("gpu0"));
     let built_in = Config::default().profiles;
     for p in &mut cfg.profiles {
         if let Some(d) = built_in.iter().find(|d| d.name == p.name) {

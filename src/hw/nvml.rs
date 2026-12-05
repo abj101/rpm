@@ -70,7 +70,7 @@ pub struct Nvml {
 }
 
 /// SAFETY: `T` must be the function pointer type that nvml.h declares for `name`.
-unsafe fn sym<T: Copy>(lib: HMODULE, name: &CStr) -> Res<T> {
+pub(super) unsafe fn sym<T: Copy>(lib: HMODULE, name: &CStr) -> Res<T> {
     const { assert!(size_of::<T>() == size_of::<usize>()) };
     unsafe { GetProcAddress(lib, PCSTR(name.as_ptr().cast())) }
         .map(|f| unsafe { std::mem::transmute_copy(&f) })
@@ -164,7 +164,7 @@ impl Nvml {
     }
 
     pub fn read(&self, s: &mut Snapshot) {
-        s.gpu_limit = self.gpus.first().map(|g| g.limit);
+        s.gpu_limit = s.gpu_limit.or(self.gpus.first().map(|g| g.limit));
         for (g, gpu) in self.gpus.iter().enumerate() {
             let get = |f: GetU32At, i: u32| {
                 let mut v = 0;
@@ -172,7 +172,7 @@ impl Nvml {
             };
             s.gpu_watts = s.gpu_watts.or_else(|| self.watts(gpu.dev));
             s.temps.push(Temp {
-                id: format!("nvml{g}"),
+                id: super::next_gpu(s),
                 name: gpu.name.clone(),
                 celsius: get(self.temperature, 0).filter(|t| (1..125).contains(t)).map(|t| t as f32),
             });

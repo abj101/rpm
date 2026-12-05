@@ -24,7 +24,7 @@ pub enum Fault {
 /// Sensors in the order `Real` reports them.
 const SENSORS: [(&str, &str); 8] = [
     ("cpu", "CPU"),
-    ("nvml0", "NVIDIA GeForce RTX 4060"),
+    ("gpu0", "NVIDIA GeForce RTX 4060"),
     ("ite/temp0", "System"),
     ("ite/temp1", "Chipset"),
     ("ite/temp2", "CPU socket"),
@@ -575,7 +575,7 @@ mod tests {
         let (cpu, gpu) = s.truth(75.0, 105.0, &rpm);
         // Sensor noise is 0.3 °C, so 1 °C is more than three sigma.
         assert!((temp(&snap, "cpu").unwrap() - cpu).abs() < 1.0);
-        assert!((temp(&snap, "nvml0").unwrap() - gpu).abs() < 1.0);
+        assert!((temp(&snap, "gpu0").unwrap() - gpu).abs() < 1.0);
     }
 
     #[test]
@@ -584,11 +584,11 @@ mod tests {
         s.fault(Fault::SensorMissing("ite/temp4".into()));
         assert_eq!(temp(&s.read(), "ite/temp4"), None);
 
-        s.fault(Fault::SensorStuck("nvml0".into()));
-        let frozen = temp(&s.read(), "nvml0");
+        s.fault(Fault::SensorStuck("gpu0".into()));
+        let frozen = temp(&s.read(), "gpu0");
         s.load(75.0, 105.0);
         s.advance(300.0);
-        assert_eq!(temp(&s.read(), "nvml0"), frozen);
+        assert_eq!(temp(&s.read(), "gpu0"), frozen);
 
         s.fault(Fault::Stalled("ite/1".into()));
         s.set("ite/1", 100.0).unwrap();

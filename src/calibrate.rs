@@ -333,7 +333,7 @@ type Loud = Option<[Vec<f32>; 2]>;
 
 const TICK_S: f32 = 0.5;
 /// Sensors with an abort limit, and their labels. A reading at or above `Snapshot::limit` stops the run.
-const LIMITS: [(&str, &str); 3] = [("cpu", "CPU"), ("nvml0", "GPU"), ("ite/temp4", "VRM")];
+const LIMITS: [(&str, &str); 3] = [("cpu", "CPU"), ("gpu0", "GPU"), ("ite/temp4", "VRM")];
 /// A limit sensor without a reading for this long stops the run.
 const SENSOR_LOST_S: f32 = 2.0;
 /// A fan that should turn but reads 0 RPM this long is stalled.
@@ -560,7 +560,7 @@ impl<'a, 'b> Cal<'a, 'b> {
         if self.tops.is_empty() {
             return;
         }
-        let Some((c, g)) = temp(&self.snap, "cpu").zip(temp(&self.snap, "nvml0")) else { return };
+        let Some((c, g)) = temp(&self.snap, "cpu").zip(temp(&self.snap, "gpu0")) else { return };
         let mut watts = self.snap.cpu_watts.zip(self.snap.gpu_watts).map_or(FALLBACK_W, |(c, g)| [c, g]);
         if !self.gpu_on {
             watts[1] = watts[1].min(GPU_IDLE_MAX_W);
@@ -720,7 +720,7 @@ impl<'a, 'b> Cal<'a, 'b> {
                 break;
             }
             let cpu = temp(&snap, "cpu").unwrap_or(f32::MAX);
-            let gpu = temp(&snap, "nvml0").unwrap_or(0.0);
+            let gpu = temp(&snap, "gpu0").unwrap_or(0.0);
             if cpu < COOL_CPU_C && gpu < COOL_GPU_C {
                 break;
             }
@@ -754,7 +754,7 @@ fn config_min(role: Role) -> f32 {
 /// Group key: the GPU fans of one card form one group ("nvml0/0" and "nvml0/1").
 fn group_key(id: &str) -> String {
     match id.split_once('/') {
-        Some((dev, _)) if dev.starts_with("nvml") => dev.to_string(),
+        Some((dev, _)) if crate::hw::is_gpu(dev) => dev.to_string(),
         _ => id.to_string(),
     }
 }
@@ -785,12 +785,12 @@ impl Cal<'_, '_> {
                 id: f.id.clone(),
                 name: match listed {
                     Some(c) => c.name.clone(),
-                    None if f.id.starts_with("nvml") => "GPU".into(),
+                    None if crate::hw::is_gpu(&f.id) => "GPU".into(),
                     None => f.name.clone(),
                 },
                 role: match listed {
                     Some(c) => c.role,
-                    None if f.id.starts_with("nvml") => Role::Gpu,
+                    None if crate::hw::is_gpu(&f.id) => Role::Gpu,
                     None if CPU_FANS.contains(&f.id.as_str()) => Role::Cpu,
                     None => Role::Case,
                 },
@@ -835,10 +835,10 @@ impl Cal<'_, '_> {
             units[a].members.extend(extra.members);
         }
         if !units.iter().any(|u| u.role == Role::Cpu) {
-            return fail("No CPU fan was found (ite/0 or nct/1). Calibration needs it to model the CPU.");
+            return fail("No CPU fan was found (ite/0, nct/1 or ec/0). Calibration needs it to model the CPU.");
         }
         if !units.iter().any(|u| u.role == Role::Gpu) {
-            return fail("No NVIDIA GPU fan was found. Calibration needs the GPU fans to model the GPU.");
+            return fail("No GPU fan was found. Calibration needs the GPU fans to model the GPU.");
         }
         self.total = FIXED_S + GROUP_S * units.len() as f32;
         Ok((units, loud.try_into().ok()))
@@ -1128,7 +1128,7 @@ impl Cal<'_, '_> {
         }
         let t0 = self.now;
         while self.now - t0 < COOL_MAX_S
-            && ["cpu", "nvml0"].iter().any(|id| temp(&self.snap, id).is_none_or(|t| t > self.snap.limit(id) - 10.0))
+            && ["cpu", "gpu0"].iter().any(|id| temp(&self.snap, id).is_none_or(|t| t > self.snap.limit(id) - 10.0))
         {
             self.tick()?;
         }
@@ -1155,7 +1155,7 @@ impl Cal<'_, '_> {
                 too_hot = true;
                 break;
             }
-            if hot("nvml0") && self.low[1] < 85.0 {
+            if hot("gpu0") && self.low[1] < 85.0 {
                 self.low[1] += 15.0;
                 too_hot = true;
                 break;
@@ -1377,7 +1377,7 @@ fn solve_and_check(
     let mut model =
         Model { room_db: room.unwrap_or(NO_MIC_ROOM_DB), heat: None, fans: fans(units), thermal: fit(&parts)? };
     let [cpu, gpu] = [0, 1].map(|i| [idle[i], full[i]]);
-    let heat = optimize::Heat { cpu, gpu, limit: ["cpu", "nvml0"].map(|id| c.snap.limit(id)) };
+    let heat = optimize::Heat { cpu, gpu, limit: ["cpu", "gpu0"].map(|id| c.snap.limit(id)) };
     model.heat = Some([cpu, gpu]);
     let (mut again, mut hot) = (true, 0);
     let (check, pcts, noise) = loop {
@@ -1443,7 +1443,7 @@ fn arm(c: &mut Cal) -> R<()> {
         return fail("The CPU temperature sensor gives no reading. Calibration needs it for its safety limit.");
     }
     c.sensors =
-        ["cpu", "nvml0", "ite/temp4"].into_iter().filter(|id| c.snap.temps.iter().any(|t| t.id == *id)).collect();
+        ["cpu", "gpu0", "ite/temp4"].into_iter().filter(|id| c.snap.temps.iter().any(|t| t.id == *id)).collect();
     Ok(())
 }
 
@@ -1477,7 +1477,7 @@ fn quick(c: &mut Cal, cfg: &Config) -> R<Vec<Found>> {
         let half = rpm_of(&seen[1], &f.id).unwrap_or(0.0);
         let name = match cfg.fans.iter().find(|x| x.id == f.id) {
             Some(x) => x.name.clone(),
-            None if f.id.starts_with("nvml") => "GPU".into(),
+            None if crate::hw::is_gpu(&f.id) => "GPU".into(),
             None => f.name.clone(),
         };
         let reacts = (top - half).abs() >= 0.05 * top;
@@ -1547,7 +1547,7 @@ fn apply(c: &mut Cal, cfg: &Config, start: &Snapshot, fan: &str, warm: bool) -> 
                 Some(x) if x.role == Role::Case && rpm <= PUMP_RPM => Some(30f32.max(x.min).max(x.start + 10.0)),
                 Some(x) => Some(50f32.max(x.min)),
                 // At the first start no fan is listed, and the card looks after its own.
-                None if f.id.starts_with("nvml") => None,
+                None if crate::hw::is_gpu(&f.id) => None,
                 None => Some(50.0),
             };
             // An empty header reads 0 rpm at any duty, and that must not end the search.

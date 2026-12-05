@@ -187,7 +187,7 @@ fn holds(
     arm(c)?;
     let mut units = units(m, cfg, &c.snap)?;
     c.tops = units.iter().map(|u| (u.id.clone(), u.max_rpm)).collect();
-    let limit = ["cpu", "nvml0"].map(|id| c.snap.limit(id));
+    let limit = ["cpu", "gpu0"].map(|id| c.snap.limit(id));
     let mut trials: Vec<Trial> = plans
         .iter()
         .map(|p| {

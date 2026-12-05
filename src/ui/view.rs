@@ -680,7 +680,7 @@ impl View {
             }
         }
         let temp = |pred: fn(&str) -> bool| snap.temps.iter().find(|t| pred(&t.id)).and_then(|t| finite(t.celsius));
-        self.temps = [temp(|id| id == "cpu"), temp(|id| is_card(id) && !id.contains('/'))];
+        self.temps = [temp(|id| id == "cpu"), temp(|id| id == crate::hw::GPU)];
         self.idle = s.idle;
         self.running = s.profile.clone();
         self.alerts = s.status.alerts.clone();
@@ -3129,7 +3129,7 @@ fn duty_text(row: &Row) -> String {
 }
 
 fn is_card(id: &str) -> bool {
-    id.starts_with("nvml")
+    crate::hw::is_gpu(id)
 }
 
 /// Fans of one card share a key: `nvml0/0` and `nvml0/1` are both `nvml0`.
@@ -3196,7 +3196,7 @@ fn guess(f: &Fan) -> FanCfg {
         Role::Gpu
     } else if f.name == "CPU Fan" {
         Role::Cpu
-    } else if f.name == "CPU Optional" {
+    } else if matches!(f.name.as_str(), "CPU Optional" | "Pump Fan") {
         Role::Pump // often one, and never stopping a fan is safe
     } else {
         Role::Case
@@ -3425,7 +3425,7 @@ mod tests {
         ];
         let temps = vec![
             crate::hw::Temp { id: "cpu".into(), name: "CPU".into(), celsius: Some(54.0) },
-            crate::hw::Temp { id: "nvml0".into(), name: "GPU".into(), celsius: Some(36.0) },
+            crate::hw::Temp { id: "gpu0".into(), name: "GPU".into(), celsius: Some(36.0) },
         ];
         Shared {
             status: Status { snapshot: Snapshot { temps, fans, ..Default::default() }, ..Default::default() },

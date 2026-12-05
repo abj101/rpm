@@ -247,7 +247,7 @@ fn ear(id: String) -> Receiver<Res<f32>> {
 
 /// Why the load has to stop now.
 fn danger(s: &Snapshot) -> Option<String> {
-    ["cpu", "nvml0", "ite/temp4"].into_iter().find_map(|id| {
+    ["cpu", "gpu0", "ite/temp4"].into_iter().find_map(|id| {
         match s.temps.iter().find(|t| t.id == id).and_then(|t| t.celsius) {
             None => Some(format!("no reading from {id}")),
             Some(t) if t >= s.limit(id) - CUT => Some(format!("{id} reached {t:.0} C")),
@@ -330,7 +330,7 @@ fn session(dir: &Path, profile: &str, sim: bool, log: &mut File) -> Res<String> 
                 if counts {
                     let t = |id: &str| s.temps.iter().find(|t| t.id == id).and_then(|t| t.celsius).unwrap_or(f32::NAN);
                     let w = |w: Option<f32>| w.unwrap_or(f32::NAN);
-                    rows.push([t("cpu"), t("nvml0"), w(s.cpu_watts), w(s.gpu_watts), t("ite/temp0")]);
+                    rows.push([t("cpu"), t("gpu0"), w(s.cpu_watts), w(s.gpu_watts), t("ite/temp0")]);
                 }
             }
         }

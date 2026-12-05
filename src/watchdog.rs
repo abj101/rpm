@@ -8,6 +8,9 @@ use crate::hw::{
     Res,
     ite::{Ite, Saved},
     nct::{self, Nct},
+    adl::Adl,
+    ec::{self, Ec},
+    igcl::Igcl,
     nvml::Nvml,
 };
 use std::{
@@ -35,7 +38,10 @@ pub const HUNG: u32 = 70;
 pub enum Taken {
     Board(Saved),
     Nct(nct::Saved),
+    Ec(ec::Saved),
     Gpu { gpu: usize, fan: u32 },
+    Amd { gpu: usize },
+    Intel { gpu: usize, fan: u32 },
 }
 
 impl Taken {
@@ -44,7 +50,10 @@ impl Taken {
         match self {
             Taken::Board(s) => format!("ite/{}", s.channel()),
             Taken::Nct(s) => format!("nct/{}", s.channel()),
+            Taken::Ec(s) => format!("ec/{}", s.channel()),
             Taken::Gpu { gpu, fan } => format!("nvml{gpu}/{fan}"),
+            Taken::Amd { gpu } => format!("adl{gpu}/0"),
+            Taken::Intel { gpu, fan } => format!("igcl{gpu}/{fan}"),
         }
     }
 
@@ -52,7 +61,10 @@ impl Taken {
         match self {
             Taken::Board(s) => format!("board {}", s.to_text()),
             Taken::Nct(s) => format!("nct {}", s.to_text()),
+            Taken::Ec(s) => format!("ec {}", s.to_text()),
             Taken::Gpu { gpu, fan } => format!("gpu {gpu} {fan}"),
+            Taken::Amd { gpu } => format!("amd {gpu}"),
+            Taken::Intel { gpu, fan } => format!("intel {gpu} {fan}"),
         }
     }
 
@@ -60,9 +72,15 @@ impl Taken {
         match line.split_once(' ')? {
             ("board", s) => Saved::parse(s).map(Taken::Board),
             ("nct", s) => nct::Saved::parse(s).map(Taken::Nct),
+            ("ec", s) => ec::Saved::parse(s).map(Taken::Ec),
             ("gpu", s) => {
                 let (gpu, fan) = s.split_once(' ')?;
                 Some(Taken::Gpu { gpu: gpu.parse().ok()?, fan: fan.parse().ok()? })
+            }
+            ("amd", s) => Some(Taken::Amd { gpu: s.parse().ok()? }),
+            ("intel", s) => {
+                let (gpu, fan) = s.split_once(' ')?;
+                Some(Taken::Intel { gpu: gpu.parse().ok()?, fan: fan.parse().ok()? })
             }
             _ => None,
         }
@@ -219,18 +237,24 @@ fn watch(rx: &Receiver<String>, tick: Duration, reply: impl Fn(&str)) -> (Vec<Ta
 /// Opens the devices only now: NVML costs 19 MB, and handles from before a sleep may be dead.
 pub fn restore(mut taken: Vec<Taken>) -> Res<()> {
     // The CPU fan must not wait for the graphics driver.
-    taken.sort_by_key(|t| matches!(t, Taken::Gpu { .. }));
+    taken.sort_by_key(|t| !matches!(t, Taken::Board(_) | Taken::Nct(_) | Taken::Ec(_)));
     let mut last = String::new();
     for _ in 0..100 {
-        let (ite, nct, nvml) = (OnceCell::new(), OnceCell::new(), OnceCell::new());
+        let (ite, nct, ec, nvml, adl, igcl) =
+            (OnceCell::new(), OnceCell::new(), OnceCell::new(), OnceCell::new(), OnceCell::new(), OnceCell::new());
         taken.retain(|t| {
             let r = match t {
                 Taken::Board(s) => {
                     ite.get_or_init(Ite::open).as_ref().map_err(String::clone).and_then(|i| i.restore(s))
                 }
                 Taken::Nct(s) => nct.get_or_init(Nct::open).as_ref().map_err(String::clone).and_then(|n| n.restore(s)),
+                Taken::Ec(s) => ec.get_or_init(Ec::open).as_ref().map_err(String::clone).and_then(|e| e.restore(s)),
                 Taken::Gpu { gpu, fan } => {
                     nvml.get_or_init(Nvml::open).as_ref().map_err(String::clone).and_then(|n| n.auto(*gpu, *fan))
+                }
+                Taken::Amd { gpu } => adl.get_or_init(Adl::open).as_ref().map_err(String::clone).and_then(|a| a.auto(*gpu)),
+                Taken::Intel { gpu, fan } => {
+                    igcl.get_or_init(Igcl::open).as_ref().map_err(String::clone).and_then(|i| i.auto(*gpu, *fan))
                 }
             };
             r.map_err(|e| last = e).is_err()

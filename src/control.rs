@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // Sensors (section 5.8, invariant 4).
 const CPU_ID: &str = "cpu";
-const GPU_ID: &str = "nvml0";
+const GPU_ID: &str = crate::hw::GPU;
 const VRM_ID: &str = "ite/temp4";
 /// Readings outside this range count as missing.
 const TEMP_MIN_C: f32 = -20.0;
@@ -314,7 +314,7 @@ impl Control {
         let name = if fan.name.is_empty() { id } else { fan.name.as_str() };
         let cfg = self.cfg.fans.iter().find(|f| f.id == id).cloned();
         let role = cfg.as_ref().map(|c| c.role);
-        let gpu = id.starts_with("nvml") || role == Some(Role::Gpu);
+        let gpu = crate::hw::is_gpu(id) || role == Some(Role::Gpu);
         let may_stop = match role {
             Some(Role::Case) => ctx.stop_case,
             Some(Role::Gpu) => ctx.stop_gpu,
@@ -1520,7 +1520,7 @@ mod tests {
                 s = c.tick(&mut sim, 1.0);
                 sim.advance(1.0);
             }
-            let gpu = s.snapshot.temps.iter().find(|t| t.id == "nvml0").and_then(|t| t.celsius).unwrap();
+            let gpu = s.snapshot.temps.iter().find(|t| t.id == "gpu0").and_then(|t| t.celsius).unwrap();
             assert!(gpu < 45.0, "the card must be cold for this test, not {gpu}");
             for f in s.snapshot.fans.iter().filter(|f| f.id.starts_with("nvml")) {
                 assert_eq!(f.duty, want, "{} set to {hand}%", f.id);

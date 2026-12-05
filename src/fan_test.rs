@@ -23,7 +23,7 @@ const FRONT: usize = 3;
 const STEPS: [(f32, f32); 2] = [(40.0, 791.0), (70.0, 1192.0)];
 const HOLD: f32 = 60.0;
 /// Sensor id and the temperature that ends the test.
-const LIMITS: [(&str, f32); 3] = [("cpu", 85.0), ("nvml0", 80.0), ("ite/temp4", 95.0)];
+const LIMITS: [(&str, f32); 3] = [("cpu", 85.0), ("gpu0", 80.0), ("ite/temp4", 95.0)];
 
 fn saved_path(dir: &str) -> PathBuf {
     Path::new(dir).join("front-fan.saved")
@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn limits_need_valid_and_cool_sensors() {
         let snap = |cpu| Snapshot {
-            temps: [("cpu", cpu), ("nvml0", Some(40.0)), ("ite/temp4", Some(40.0))]
+            temps: [("cpu", cpu), ("gpu0", Some(40.0)), ("ite/temp4", Some(40.0))]
                 .map(|(id, celsius)| Temp { id: id.into(), name: String::new(), celsius })
                 .into(),
             ..Default::default()

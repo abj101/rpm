@@ -110,7 +110,7 @@ fn latch_test(log: &mut File) -> Res<()> {
     for _ in 0..18 {
         let s = hw.read();
         check_limits(&s)?;
-        let temp = s.temps.iter().find(|t| t.id == "nvml0").and_then(|t| t.celsius);
+        let temp = s.temps.iter().find(|t| t.id == "gpu0").and_then(|t| t.celsius);
         let f = fans(&s).map_or("no reading".into(), |f| show(&f));
         let _ = writeln!(log, "+{:>3} s  GPU {temp:?} C  {f}", killed.elapsed().as_secs());
         sleep(Duration::from_secs(10));
