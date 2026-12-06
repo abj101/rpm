@@ -371,7 +371,7 @@ fn session(dir: &Path, log: &RefCell<File>, plans: &[Plan]) -> Res<()> {
     fs::write(dir.join("model.toml"), &text).map_err(|e| e.to_string())?;
     let mic = audio::list().unwrap_or_default().into_iter().find(|m| m.refuse.is_none());
     let _ = writeln!(log.borrow_mut(), "mic: {mic:?}");
-    let mut hw = Real::open_with_note(data.join("held.txt"));
+    let mut hw = Real::open();
     let mut rig = LiveRig::new(&mut hw, mic.map(|m| m.id));
     let (t0, mut last) = (Instant::now(), 0);
     let mut progress = |p: &Progress, s: &Snapshot| {

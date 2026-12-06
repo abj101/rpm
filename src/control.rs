@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // Sensors (section 5.8, invariant 4).
 const CPU_ID: &str = "cpu";
 const GPU_ID: &str = crate::hw::GPU;
-const VRM_ID: &str = "ite/temp4";
+const VRM_ID: &str = "vrm";
 /// Readings outside this range count as missing.
 const TEMP_MIN_C: f32 = -20.0;
 const TEMP_MAX_C: f32 = 120.0;

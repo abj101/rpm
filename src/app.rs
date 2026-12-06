@@ -9,7 +9,6 @@ use crate::{
     shell,
 };
 use std::{
-    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
         mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
@@ -79,14 +78,13 @@ pub struct App {
 }
 
 impl App {
-    /// `note` is where to remember the fans that rpm holds, see `Real::open_with_note`. `None` runs on a
-    /// simulated PC and touches no hardware.
-    pub fn start(cfg: Config, model: Option<Model>, note: Option<PathBuf>) -> Self {
+    /// `real: false` runs on a simulated PC and touches no hardware.
+    pub fn start(cfg: Config, model: Option<Model>, real: bool) -> Self {
         let (tx, rx) = channel();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let out = shared.clone();
         // The hardware handles must be opened and dropped on the thread that uses them.
-        let thread = spawn(move || run(cfg, model, note, &rx, &out));
+        let thread = spawn(move || run(cfg, model, real, &rx, &out));
         Self { tx: Some(tx), shared, thread: Some(thread) }
     }
 
@@ -160,15 +158,12 @@ enum Pc {
     Sim(Box<Sim>),
 }
 
-fn open(note: &Option<PathBuf>) -> Pc {
-    match note {
-        Some(n) => Pc::Real(Box::new(Real::open_with_note(n.clone()))),
-        None => Pc::Sim(Box::new(Sim::new(1))),
-    }
+fn open(real: bool) -> Pc {
+    if real { Pc::Real(Box::new(Real::open())) } else { Pc::Sim(Box::new(Sim::new(1))) }
 }
 
-fn run(mut cfg: Config, mut model: Option<Model>, note: Option<PathBuf>, rx: &Receiver<Cmd>, out: &Mutex<Shared>) {
-    let mut pc = open(&note);
+fn run(mut cfg: Config, mut model: Option<Model>, real: bool, rx: &Receiver<Cmd>, out: &Mutex<Shared>) {
+    let mut pc = open(real);
     let mut active = cfg.active.clone();
     let mut control = Control::new(&cfg, model.as_ref());
     let (mut paused, mut rival) = (false, None);
@@ -193,7 +188,7 @@ fn run(mut cfg: Config, mut model: Option<Model>, note: Option<PathBuf>, rx: &Re
                     if let Pc::Real(old) = pc {
                         // Handles may be dead after a sleep. The old value goes first, it gives back what it holds.
                         drop(old);
-                        pc = open(&note);
+                        pc = open(real);
                     }
                 }
                 Ok(Cmd::Resume | Cmd::StopCalibration) => {}
@@ -285,7 +280,7 @@ fn run(mut cfg: Config, mut model: Option<Model>, note: Option<PathBuf>, rx: &Re
         next = (next + TICK).max(Instant::now());
         if n.is_multiple_of(PROCESSES) {
             let names = shell::processes().unwrap_or_default();
-            let now = if note.is_none() { None } else { shell::rival(&names) };
+            let now = if !real { None } else { shell::rival(&names) };
             if now.is_some() && rival.is_none() {
                 give_back(&mut control, &mut pc);
             }
@@ -477,7 +472,7 @@ mod tests {
 
     #[test]
     fn calibrates_the_simulated_pc_and_stops_for_a_pause() {
-        let app = App::start(Config::default(), None, None);
+        let app = App::start(Config::default(), None, false);
         let wait = |what: &str, ok: &dyn Fn(&Shared) -> bool| {
             let t = Instant::now();
             while !ok(&app.shared()) {
@@ -532,7 +527,7 @@ mod tests {
     #[test]
     fn finds_and_spins_fans_and_a_pause_gives_them_back() {
         use crate::hw::Mode;
-        let app = App::start(Config::default(), None, None);
+        let app = App::start(Config::default(), None, false);
         app.check_fans();
         until(&app, "the fans", |s| matches!(s.setup, Some(Setup::Found(_))));
         let Some(Setup::Found(found)) = app.shared().setup else { unreachable!() };
@@ -579,7 +574,7 @@ mod tests {
         use crate::{config::Drive, hw::Mode};
         let mut cfg = Config::default();
         cfg.profiles[1].fans = [("ite/3".to_string(), Drive::Manual(60.0))].into();
-        let app = App::start(cfg, None, None);
+        let app = App::start(cfg, None, false);
         let mode_is = |want: Mode| {
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(8) {

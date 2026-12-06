@@ -138,7 +138,7 @@ pub fn run(sim: bool, hidden: bool) {
     let w = width(dir.as_deref(), cfg.scale);
     let ui = Ui {
         view,
-        app: Some(App::start(cfg, model, dir.as_ref().map(|d| d.join("held.txt")))),
+        app: Some(App::start(cfg, model, dir.is_some())),
         dir,
         tray: None,
         taskbar: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },

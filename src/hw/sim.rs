@@ -29,7 +29,7 @@ const SENSORS: [(&str, &str); 8] = [
     ("ite/temp1", "Chipset"),
     ("ite/temp2", "CPU socket"),
     ("ite/temp3", "PCIe x16"),
-    ("ite/temp4", "VRM"),
+    ("vrm", "VRM"),
     ("ite/temp5", "SoC VRM"),
 ];
 
@@ -581,8 +581,8 @@ mod tests {
     #[test]
     fn each_fault_is_visible() {
         let mut s = Sim::new(2);
-        s.fault(Fault::SensorMissing("ite/temp4".into()));
-        assert_eq!(temp(&s.read(), "ite/temp4"), None);
+        s.fault(Fault::SensorMissing("vrm".into()));
+        assert_eq!(temp(&s.read(), "vrm"), None);
 
         s.fault(Fault::SensorStuck("gpu0".into()));
         let frozen = temp(&s.read(), "gpu0");

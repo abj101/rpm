@@ -247,7 +247,7 @@ fn ear(id: String) -> Receiver<Res<f32>> {
 
 /// Why the load has to stop now.
 fn danger(s: &Snapshot) -> Option<String> {
-    ["cpu", "gpu0", "ite/temp4"].into_iter().find_map(|id| {
+    ["cpu", "gpu0", "vrm"].into_iter().find_map(|id| {
         match s.temps.iter().find(|t| t.id == id).and_then(|t| t.celsius) {
             None => Some(format!("no reading from {id}")),
             Some(t) if t >= s.limit(id) - CUT => Some(format!("{id} reached {t:.0} C")),
@@ -271,7 +271,7 @@ fn session(dir: &Path, profile: &str, sim: bool, log: &mut File) -> Res<String> 
     let app = App::start(
         sets[0].0.clone(),
         Some(sets[0].1.clone()),
-        if sim { None } else { Some(shell::data_dir()?.join("held.txt")) },
+        !sim,
     );
     sleep(Duration::from_secs(4));
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());

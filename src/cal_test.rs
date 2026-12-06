@@ -85,7 +85,7 @@ fn calibrate(dir: &Path, log: &mut File) -> Result<(), String> {
         let _ = writeln!(log, "{s}");
     };
     say(format!("mic: {mic:?}"));
-    let app = App::start(cfg, None, Some(data.join("held.txt")));
+    let app = App::start(cfg, None, true);
     for _ in 0..8 {
         sleep(Duration::from_secs(1));
         let s = app.shared();

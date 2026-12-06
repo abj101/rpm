@@ -8,8 +8,6 @@ mod calibrate;
 mod config;
 mod control;
 mod dsp;
-mod fan_test;
-mod gpu_test;
 mod hw;
 mod limits;
 mod load;
@@ -21,8 +19,6 @@ mod rig;
 mod shell;
 mod ui;
 mod unmix;
-mod watchdog;
-mod watchdog_test;
 
 use hw::Hw;
 use std::{fmt::Write, time::Duration};
@@ -40,14 +36,6 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        ["--fan-test", dir] => std::process::exit(fan_test::run(dir, false)),
-        ["--fan-test", dir, "sleep"] => std::process::exit(fan_test::run(dir, true)),
-        ["--fan-hold", dir] => std::process::exit(fan_test::hold(dir)),
-        ["--restore", dir] => std::process::exit(fan_test::restore_only(dir)),
-        ["--gpu-test", dir] => std::process::exit(gpu_test::run(dir)),
-        ["--gpu-latch", dir] => std::process::exit(gpu_test::latch(dir)),
-        ["--gpu-hold"] => std::process::exit(gpu_test::hold()),
-        ["--gpu-restore", dir] => std::process::exit(gpu_test::restore_only(dir)),
         ["--calibrate", dir] => std::process::exit(cal_test::run(dir)),
         ["--validate", dir] => std::process::exit(calibrate::validate::run(dir, false)),
         ["--validate-cpu", dir] => std::process::exit(calibrate::validate::run(dir, true)),
@@ -56,9 +44,6 @@ fn main() {
         ["--ab", dir] => std::process::exit(ab_test::run(dir, "Balanced", false)),
         ["--ab", dir, "sim"] => std::process::exit(ab_test::run(dir, "Balanced", true)),
         ["--ab", dir, profile] => std::process::exit(ab_test::run(dir, profile, false)),
-        ["--watchdog", pid] => std::process::exit(watchdog::run(pid)),
-        ["--watchdog-test", dir] => std::process::exit(watchdog_test::run(dir)),
-        ["--watchdog-victim", how] => std::process::exit(watchdog_test::victim(how)),
         _ => std::process::exit(2),
     }
 }

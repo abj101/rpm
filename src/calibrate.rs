@@ -4,7 +4,7 @@ use crate::{
     audio::Capture,
     config::{Config, Drive, FanCfg, Profile, Role},
     dsp,
-    hw::{CPU_FANS, Fan, Hw, Mode, Res, Snapshot, sim::Sim},
+    hw::{Fan, Hw, Mode, Res, Snapshot, sim::Sim},
     limits,
     load::Load,
     model::{FanModel, Model, NoiseLaw, Run, Sample, Thermal},
@@ -333,7 +333,7 @@ type Loud = Option<[Vec<f32>; 2]>;
 
 const TICK_S: f32 = 0.5;
 /// Sensors with an abort limit, and their labels. A reading at or above `Snapshot::limit` stops the run.
-const LIMITS: [(&str, &str); 3] = [("cpu", "CPU"), ("gpu0", "GPU"), ("ite/temp4", "VRM")];
+const LIMITS: [(&str, &str); 3] = [("cpu", "CPU"), ("gpu0", "GPU"), ("vrm", "VRM")];
 /// A limit sensor without a reading for this long stops the run.
 const SENSOR_LOST_S: f32 = 2.0;
 /// A fan that should turn but reads 0 RPM this long is stalled.
@@ -751,12 +751,12 @@ fn config_min(role: Role) -> f32 {
     }
 }
 
-/// Group key: the GPU fans of one card form one group ("nvml0/0" and "nvml0/1").
+/// Group key: the GPU fans of one card form one group ("/gpu-nvidia/0/control/1" and ".../2" are "/gpu-nvidia/0").
 fn group_key(id: &str) -> String {
-    match id.split_once('/') {
-        Some((dev, _)) if crate::hw::is_gpu(dev) => dev.to_string(),
-        _ => id.to_string(),
+    if !crate::hw::is_gpu(id) {
+        return id.to_string();
     }
+    id.rsplit_once('/').map_or(id, |(card, _)| card).trim_end_matches("/control").to_string()
 }
 
 /// Starting from a list of fan ids, what each board fan does: its role and whether it reacts at all.
@@ -791,7 +791,7 @@ impl Cal<'_, '_> {
                 role: match listed {
                     Some(c) => c.role,
                     None if crate::hw::is_gpu(&f.id) => Role::Gpu,
-                    None if CPU_FANS.contains(&f.id.as_str()) => Role::Cpu,
+                    None if crate::hw::is_cpu_fan(&f.name) => Role::Cpu,
                     None => Role::Case,
                 },
                 members: vec![f.id.clone()],
@@ -835,7 +835,7 @@ impl Cal<'_, '_> {
             units[a].members.extend(extra.members);
         }
         if !units.iter().any(|u| u.role == Role::Cpu) {
-            return fail("No CPU fan was found (ite/0, nct/1 or ec/0). Calibration needs it to model the CPU.");
+            return fail("No CPU fan was found. Mark one as the CPU fan in My Rig: calibration needs it to model the CPU.");
         }
         if !units.iter().any(|u| u.role == Role::Gpu) {
             return fail("No GPU fan was found. Calibration needs the GPU fans to model the GPU.");
@@ -1443,7 +1443,7 @@ fn arm(c: &mut Cal) -> R<()> {
         return fail("The CPU temperature sensor gives no reading. Calibration needs it for its safety limit.");
     }
     c.sensors =
-        ["cpu", "gpu0", "ite/temp4"].into_iter().filter(|id| c.snap.temps.iter().any(|t| t.id == *id)).collect();
+        ["cpu", "gpu0", "vrm"].into_iter().filter(|id| c.snap.temps.iter().any(|t| t.id == *id)).collect();
     Ok(())
 }
 
